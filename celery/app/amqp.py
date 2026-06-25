@@ -383,6 +383,8 @@ class AMQP:
             raise TypeError('task args must be a list or tuple')
         if not isinstance(kwargs, Mapping):
             raise TypeError('task keyword arguments must be a mapping')
+        if isinstance(countdown, timedelta):
+            countdown = countdown.total_seconds()
         if countdown:  # convert countdown to ETA
             self._verify_seconds(countdown, 'countdown')
             now = now or self.app.now()
@@ -390,13 +392,25 @@ class AMQP:
             eta = maybe_make_aware(
                 add_seconds_to_datetime(now, countdown), tz=timezone,
             )
-        if isinstance(expires, numbers.Real):
+        if isinstance(expires, timedelta):
+            expires_seconds = expires.total_seconds()
+            self._verify_seconds(expires_seconds, 'expires')
+            now = now or self.app.now()
+            timezone = timezone or self.app.timezone
+            expires = maybe_make_aware(
+                add_seconds_to_datetime(now, expires_seconds), tz=timezone,
+            )
+        elif isinstance(expires, numbers.Real):
             self._verify_seconds(expires, 'expires')
             now = now or self.app.now()
             timezone = timezone or self.app.timezone
             expires = maybe_make_aware(
                 add_seconds_to_datetime(now, expires), tz=timezone,
             )
+        if isinstance(time_limit, timedelta):
+            time_limit = time_limit.total_seconds()
+        if isinstance(soft_time_limit, timedelta):
+            soft_time_limit = soft_time_limit.total_seconds()
         if not isinstance(eta, str):
             eta = eta and eta.isoformat()
         # If we retry a task `expires` will already be ISO8601-formatted.
@@ -476,14 +490,25 @@ class AMQP:
             raise TypeError('task args must be a list or tuple')
         if not isinstance(kwargs, Mapping):
             raise TypeError('task keyword arguments must be a mapping')
+        if isinstance(countdown, timedelta):
+            countdown = countdown.total_seconds()
         if countdown:  # convert countdown to ETA
             self._verify_seconds(countdown, 'countdown')
             now = now or self.app.now()
             eta = add_seconds_to_datetime(now, countdown)
-        if isinstance(expires, numbers.Real):
+        if isinstance(expires, timedelta):
+            expires_seconds = expires.total_seconds()
+            self._verify_seconds(expires_seconds, 'expires')
+            now = now or self.app.now()
+            expires = add_seconds_to_datetime(now, expires_seconds)
+        elif isinstance(expires, numbers.Real):
             self._verify_seconds(expires, 'expires')
             now = now or self.app.now()
             expires = add_seconds_to_datetime(now, expires)
+        if isinstance(time_limit, timedelta):
+            time_limit = time_limit.total_seconds()
+        if isinstance(soft_time_limit, timedelta):
+            soft_time_limit = soft_time_limit.total_seconds()
         if not isinstance(eta, str):
             eta = eta and eta.isoformat()
         if not isinstance(expires, str):
