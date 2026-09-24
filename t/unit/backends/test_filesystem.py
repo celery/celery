@@ -170,6 +170,10 @@ class test_FilesystemBackend:
         tb.forget(tid)
         tb.forget(tid)
 
+    def test_delete_missing_key_is_idempotent(self):
+        tb = FilesystemBackend(app=self.app, url=self.url)
+        tb.delete(tb.get_key_for_task(uuid()))
+
     @pytest.mark.usefixtures('depends_on_current_app')
     def test_pickleable(self):
         tb = FilesystemBackend(app=self.app, url=self.url, serializer='pickle')
