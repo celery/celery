@@ -121,3 +121,12 @@ def test_simple_format_unknown_key():
 ])
 def test_remove_repeating_from_task(task_name, s, expected):
     assert remove_repeating_from_task(task_name, s) == expected
+
+
+def test_truncate_leaves_fitting_text_unchanged():
+    # a string exactly at maxlen was needlessly truncated and GREW by the
+    # suffix: truncate("hello", maxlen=5) returned "hello..."
+    assert truncate("hello", maxlen=5) == "hello"
+    assert truncate("hello", maxlen=6) == "hello"
+    assert truncate("hello!", maxlen=5) == "hello..."  # prefix semantics kept
+    assert truncate("hello", maxlen=0) == "hello"  # 0 disables truncation
