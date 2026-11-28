@@ -259,6 +259,128 @@ copy-on-write sharing), and the requirement that your app and task arguments
 are picklable and that your worker entry point is guarded by
 ``if __name__ == '__main__':``.
 
+.. _optimizing-prefork-memory-sharing:
+
+Memory sharing with the prefork pool
+------------------------------------
+
+The prefork pool starts its children with ``fork()`` when
+:setting:`worker_pool_start_method` is ``"fork"``. Each child begins with a
+copy-on-write view of the master, so the modules and objects imported before
+the fork stay shared until a page is written to.
+
+The cyclic garbage collector works against this sharing. A full collection in
+a child walks the garbage-collector header of every tracked object, including
+long-lived objects inherited from the master. Updating those headers dirties
+the pages that hold them, and the child gets a private copy even when it is
+idle.
+
+:func:`gc.freeze` moves the objects that exist at the time of the call to a
+permanent generation that later collections do not walk. Calling it in the
+master before the pool forks keeps those objects out of the collector's way
+in every child.
+
+Collect and freeze in the worker
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+The smallest change is to collect and freeze from :signal:`worker_init`:
+
+.. code-block:: python
+
+    import gc
+
+    from celery.signals import worker_init
+
+    @worker_init.connect
+    def freeze_gc_before_fork(**kwargs):
+        gc.collect()
+        gc.freeze()
+
+Define the receiver in a module that the app imports before the worker
+starts, for example next to the app definition.
+
+:signal:`worker_init` is sent in the master after the app and task modules are
+imported and before the pool starts, so the children inherit the frozen
+objects. Children created later to replace workers that reach
+:setting:`worker_max_tasks_per_child` or
+:setting:`worker_max_memory_per_child` also inherit them, but objects created
+in the master after ``worker_init`` are not frozen.
+
+The collector may free objects during ``gc.collect()``, and a child can reuse
+the pages that held them. Writing to those pages causes copy-on-write, so this
+option only preserves part of the sharing.
+
+Use the pattern from the gc documentation
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+The :mod:`gc` documentation recommends a stronger sequence: disable automatic
+collection early in the master, freeze right before the fork, and enable
+collection in each child. Put the disable in a module that only the worker
+process imports, so a web process that imports the app is not affected:
+
+.. code-block:: python
+
+    # worker.py -- imported only by the worker process
+    import gc
+
+    gc.disable()  # before the app and task modules are imported
+
+    from celery.signals import (
+        worker_before_create_process,
+        worker_init,
+        worker_process_init,
+    )
+    from proj.celery import app  # noqa: F401
+
+    @worker_init.connect
+    def freeze_gc_after_imports(**kwargs):
+        gc.freeze()
+
+    @worker_before_create_process.connect
+    def freeze_gc_before_fork(**kwargs):
+        gc.freeze()
+
+    @worker_process_init.connect
+    def enable_gc_in_child(**kwargs):
+        gc.enable()
+
+Start the worker with ``celery -A worker worker``. :signal:`worker_init`
+freezes the objects loaded with the app and tasks.
+:signal:`worker_before_create_process` runs in the master immediately before
+each prefork child is created and freezes the objects created since the
+previous call, including the objects created while the pool is being set up.
+
+Celery's asynchronous prefork pool (``AsynPool``) calls ``gc.collect()`` right
+after sending :signal:`worker_before_create_process`. Freezing in that
+receiver puts the existing objects in the permanent generation before the
+explicit collection runs. ``gc.disable()`` only stops automatic collections;
+it does not skip explicit ``gc.collect()`` calls.
+
+The blocking prefork pool (``BlockingPool``, used when the worker does not use
+its event loop) does not send :signal:`worker_before_create_process`. There,
+the ``worker_init`` freeze is the available hook, and objects created after it
+are not frozen before the fork.
+
+This pattern is only for the prefork pool with the ``fork`` start method.
+:signal:`worker_process_init` is sent in each prefork child, but not by the
+threads, gevent or eventlet pools. The master keeps collection disabled, so
+cycles created in the master are not collected; that keeps its pages stable
+for replacement children. Do not put ``gc.disable()`` in a module that
+non-worker processes also import.
+
+Measure the effect with PSS, the ``Pss`` field of
+``/proc/<pid>/smaps_rollup``, not RSS. RSS counts the shared pages in every
+process and overstates what the sharing saves.
+
+.. note::
+
+    ``gc.freeze()`` only reduces writes made by the garbage collector.
+    Reference-count updates, allocator metadata, and native extensions can
+    still modify shared pages, so no pattern here removes copy-on-write
+    completely. Frozen objects are not collected again: collect before
+    freezing when using the first pattern, and accept that cycles present at
+    freeze time remain in the second.
+
 
 .. rubric:: Footnotes
 
