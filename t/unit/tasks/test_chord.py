@@ -861,3 +861,31 @@ class test_Chord_task(ChordCase):
         result = Chord(group1, body)
 
         self.app.backend.set_chord_size.assert_called_once_with(result.parent.id, group_size)
+
+    @patch('celery.Celery.backend', new=PropertyMock(name='backend'))
+    def test_run__chord_size_in_header_request(self):
+        # #11045: the header tasks carry the chord size in the body, so
+        # backends counting with incr needn't restore the group to learn it.
+        header = group([
+            self.add.s(1, 1),
+            canvas.chain(self.add.s(1, 1), group(self.add.si(2, 2),
+                                                 self.add.si(3, 3))),
+        ])
+        body = self.add.s(0)
+        with patch.object(group, 'apply_async') as apply_async:
+            canvas.chord(header, body).run(header, body, ())
+        apply_async.assert_called_once()
+        assert body['chord_size'] == 3
+        for task in header.tasks:
+            last = task.tasks[-1] if isinstance(task, canvas._chain) else task
+            for sig in getattr(last, 'tasks', [last]):
+                assert sig.options['chord']['chord_size'] == 3
+
+    @patch('celery.Celery.backend', new=PropertyMock(name='backend'))
+    def test_run__chord_size_not_set_for_generator_header(self):
+        # A generator header stays lazy (#3021): leave the size unset.
+        header = group(self.add.s(i, i) for i in range(3))
+        body = self.add.s(0)
+        with patch.object(group, 'apply_async'):
+            canvas.chord(header, body).run(header, body, ())
+        assert 'chord_size' not in body

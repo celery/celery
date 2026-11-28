@@ -2142,11 +2142,13 @@ class test_KeyValueStoreBackend:
     def test_chord_part_return_restore_raises(self, maybe_signature,
                                               GroupResult):
         self.b.implements_incr = True
+        self.b.incr = Mock(return_value=1)
         GroupResult.restore.side_effect = KeyError()
         self.b.chord_error_from_stack = Mock()
         callback = Mock(name='callback')
         request = Mock(name='request')
         request.group = 'gid'
+        request.chord = {}
         maybe_signature.return_value = callback
         self.b.on_chord_part_return(request, states.SUCCESS, 10)
         self.b.chord_error_from_stack.assert_called_with(
@@ -2158,16 +2160,106 @@ class test_KeyValueStoreBackend:
     def test_chord_part_return_restore_empty(self, maybe_signature,
                                              GroupResult):
         self.b.implements_incr = True
+        self.b.incr = Mock(return_value=1)
         GroupResult.restore.return_value = None
         self.b.chord_error_from_stack = Mock()
         callback = Mock(name='callback')
         request = Mock(name='request')
         request.group = 'gid'
+        request.chord = {}
         maybe_signature.return_value = callback
         self.b.on_chord_part_return(request, states.SUCCESS, 10)
         self.b.chord_error_from_stack.assert_called_with(
             callback, ANY,
         )
+
+    @patch('celery.backends.base.GroupResult')
+    def test_chord_part_return_sized_skips_restore_until_last(self, GroupResult):
+        # #11045: with the size in the request, only the part completing
+        # the chord restores the group, not every part.
+        self.b.implements_incr = self.b.implements_add = True
+        self.b._chord_keys_exist = Mock(return_value=[False])
+        self.b._chord_part_returns = Mock(return_value=True)
+        self.b.incr = Mock(side_effect=[1, 2])
+        self.b.expire = Mock()
+        self.b.chord_error_from_stack = Mock()
+        request = Mock(name='request')
+        request.group = 'gid'
+        request.id = 'tid'
+        request.chord = {'chord_size': 3}
+
+        self.b.on_chord_part_return(request, states.SUCCESS, 10)
+        self.b.on_chord_part_return(request, states.SUCCESS, 10)
+
+        GroupResult.restore.assert_not_called()
+        self.b.chord_error_from_stack.assert_not_called()
+        self.b.expire.assert_has_calls([
+            call(self.b.get_key_for_chord('gid'), self.b.chord_expires),
+            call(self.b.get_key_for_group('gid'),
+                 self.b._chord_result_expires),
+            call(self.b.get_key_for_task('tid'),
+                 self.b._chord_result_expires),
+        ] * 2)
+
+    @patch('celery.backends.base.GroupResult')
+    @patch('celery.backends.base.maybe_signature')
+    def test_chord_part_return_sized_last_part_restores(self, maybe_signature,
+                                                        GroupResult):
+        self.b.implements_incr = self.b.implements_add = True
+        self.b._chord_keys_exist = Mock(return_value=[False])
+        self.b._chord_part_returns = Mock(return_value=True)
+        self.b._claim_chord = Mock(return_value=True)
+        self.b.incr = Mock(return_value=3)
+        GroupResult.restore.return_value = None
+        self.b.chord_error_from_stack = Mock()
+        callback = maybe_signature.return_value = Mock(name='callback')
+        request = Mock(name='request')
+        request.group = 'gid'
+        request.chord = {'chord_size': 3}
+
+        self.b.on_chord_part_return(request, states.SUCCESS, 10)
+
+        GroupResult.restore.assert_called_once_with('gid', backend=self.b)
+        self.b.chord_error_from_stack.assert_called_once_with(callback, ANY)
+
+    @patch('celery.backends.base.GroupResult')
+    @patch('celery.backends.base.maybe_signature')
+    def test_chord_part_return_sized_without_add_restores_first(
+            self, maybe_signature, GroupResult):
+        # Without implements_add there's no done key: as before, the group
+        # restored before counting stops a copy after the chord completed.
+        self.b.implements_incr = True
+        self.b.incr = Mock()
+        GroupResult.restore.return_value = None
+        self.b.chord_error_from_stack = Mock()
+        request = Mock(name='request')
+        request.group = 'gid'
+        request.chord = {'chord_size': 3}
+
+        self.b.on_chord_part_return(request, states.SUCCESS, 10)
+
+        GroupResult.restore.assert_called_once_with('gid', backend=self.b)
+        self.b.incr.assert_not_called()
+
+    @patch('celery.backends.base.GroupResult')
+    def test_chord_part_return_sized_copy_after_completion(self, GroupResult):
+        # The counter is gone once the chord completed: its done key stops
+        # a later copy of a header task before it counts.
+        self.b.implements_incr = self.b.implements_add = True
+        self.b._chord_keys_exist = Mock(return_value=[True])
+        self.b._chord_part_returns = Mock()
+        self.b.incr = Mock()
+        request = Mock(name='request')
+        request.group = 'gid'
+        request.chord = {'chord_size': 3}
+
+        self.b.on_chord_part_return(request, states.SUCCESS, 10)
+
+        self.b._chord_keys_exist.assert_called_once_with(
+            [self.b._get_key_for_chord_done('gid')])
+        self.b._chord_part_returns.assert_not_called()
+        self.b.incr.assert_not_called()
+        GroupResult.restore.assert_not_called()
 
     def test_filter_ready(self):
         self.b.decode_result = Mock()

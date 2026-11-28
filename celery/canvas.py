@@ -2695,6 +2695,13 @@ class _chord(Signature):
         options.pop('task_id', None)
 
         header.options['task_id'] = group_id
+        # Tell the header tasks how many parts the chord waits for, so
+        # backends counting with ``incr`` don't restore the whole group on
+        # every part just to learn its size (#11045).  A header built from
+        # a generator is left lazy (#3021): those backends fall back to
+        # the size of the restored group.
+        if not isinstance(header.tasks, _regen):
+            body['chord_size'] = self._descend(header)
         # Reattach the callback stripped by _strip_chord_header_links before
         # publishing the header.
         header_result_args = header._freeze_group_tasks(group_id=group_id, chord=body, root_id=root_id)

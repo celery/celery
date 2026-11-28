@@ -1445,8 +1445,7 @@ class BaseKeyValueStoreBackend(Backend):
 
     def _claim_chord(self, group_id):
         """Return :const:`True` for the one run that completes or fails it."""
-        return self._add_chord_key(
-            self.get_key_for_chord(group_id, '.done'), uuid())
+        return self._add_chord_key(self._get_key_for_chord_done(group_id), uuid())
 
     def _fail_chord_once(self, request, message):
         if self._claim_chord(request.group):
@@ -1484,6 +1483,10 @@ class BaseKeyValueStoreBackend(Backend):
     def _delete_keys(self, keys):
         for key in keys:
             self.delete(key)
+
+    def _get_key_for_chord_done(self, group_id):
+        # As a str, so that every backend reads it back with mget().
+        return bytes_to_str(self.get_key_for_chord(group_id, '.done'))
 
     def _get_key_for_chord_part(self, group_id, task_id):
         # As a str, so that every backend reads it back with mget().
@@ -1715,35 +1718,34 @@ class BaseKeyValueStoreBackend(Backend):
         if not gid:
             return
         key = self.get_key_for_chord(gid)
-        try:
-            deps = GroupResult.restore(gid, backend=self)
-        except Exception as exc:  # pylint: disable=broad-except
-            callback = maybe_signature(request.chord, app=app)
-            logger.exception('Chord %r raised: %r', gid, exc)
-            return self.chord_error_from_stack(
-                callback,
-                ChordError(f'Cannot restore group: {exc!r}'),
-            )
-        if deps is None:
-            # A copy that returns after the chord completed finds it claimed.
-            # Otherwise the group expired: fail the chord, once.
-            if self.implements_add and not self._claim_chord(gid):
+        # The chord size is set in the request when the chord is applied.
+        # Restoring the group loads every header result, so with the size
+        # only the part completing the chord restores it, else a chord of
+        # N tasks loads the group N times (#11045).  Before counting, the
+        # done key stops a copy of a header task returning after the chord
+        # completed, as the restored group does without the size.
+        size = request.chord.get("chord_size")
+        sized = size is not None and self.implements_add
+        if sized:
+            if self._chord_keys_exist([self._get_key_for_chord_done(gid)])[0]:
                 return
-            try:
-                raise ValueError(gid)
-            except ValueError as exc:
-                callback = maybe_signature(request.chord, app=app)
-                logger.exception('Chord callback %r raised: %r', gid, exc)
-                return self.chord_error_from_stack(
-                    callback,
-                    ChordError(f'GroupResult {gid} no longer exists'),
-                )
+        else:
+            deps = self._restore_chord_group(request)
+            if deps is None:
+                return
         if not self._chord_part_returns(request):
             return
         val = self.incr(key)
-        # Set the chord size to the value defined in the request, or fall back
-        # to the number of dependencies we can see from the restored result
-        size = request.chord.get("chord_size")
+        if sized:
+            if val < size:
+                self._expire_chord_part(gid, request)
+                return
+            deps = self._restore_chord_group(request)
+            if deps is None:
+                return
+        # Fall back to the number of dependencies in the restored group
+        # for chords applied without a size (a generator header, or a
+        # message from an older version).
         if size is None:
             size = len(deps)
         if val > size and not self.implements_add:  # pragma: no cover
@@ -1791,11 +1793,44 @@ class BaseKeyValueStoreBackend(Backend):
                 for dep in deps.results:
                     self.expire(self.get_key_for_task(dep.id), self.expires)
         else:
-            self.expire(key, self.chord_expires)
-            # The last part joins every header result, so keep this one too.
-            self.expire(self.get_key_for_group(gid), self._chord_result_expires)
-            self.expire(self.get_key_for_task(request.id),
-                        self._chord_result_expires)
+            self._expire_chord_part(gid, request)
+
+    def _restore_chord_group(self, request):
+        """Return the chord's header group, or :const:`None` once handled."""
+        gid = request.group
+        try:
+            deps = GroupResult.restore(gid, backend=self)
+        except Exception as exc:  # pylint: disable=broad-except
+            callback = maybe_signature(request.chord, app=self.app)
+            logger.exception('Chord %r raised: %r', gid, exc)
+            self.chord_error_from_stack(
+                callback,
+                ChordError(f'Cannot restore group: {exc!r}'),
+            )
+            return None
+        if deps is None:
+            # A copy that returns after the chord completed finds it claimed.
+            # Otherwise the group expired: fail the chord, once.
+            if self.implements_add and not self._claim_chord(gid):
+                return None
+            try:
+                raise ValueError(gid)
+            except ValueError as exc:
+                callback = maybe_signature(request.chord, app=self.app)
+                logger.exception('Chord callback %r raised: %r', gid, exc)
+                self.chord_error_from_stack(
+                    callback,
+                    ChordError(f'GroupResult {gid} no longer exists'),
+                )
+        return deps
+
+    def _expire_chord_part(self, gid, request):
+        """Keep the chord alive after a part that doesn't complete it."""
+        self.expire(self.get_key_for_chord(gid), self.chord_expires)
+        # The last part joins every header result, so keep this one too.
+        self.expire(self.get_key_for_group(gid), self._chord_result_expires)
+        self.expire(self.get_key_for_task(request.id),
+                    self._chord_result_expires)
 
 
 class KeyValueStoreBackend(BaseKeyValueStoreBackend, SyncBackendMixin):

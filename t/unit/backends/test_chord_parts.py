@@ -31,6 +31,9 @@ class Killed(BaseException):
 class ChordParts:
     """A chord whose body and errback record what they were called with."""
 
+    #: Whether the body carries the header's size, as _chord.run sets it.
+    sized = False
+
     def __init__(self, app, backend, size=2, task_ids=None):
         # Header results restore with the app's backend, as in a worker.
         app._backend = self.backend = backend
@@ -51,6 +54,8 @@ class ChordParts:
         task_ids = task_ids or [uuid() for _ in range(size)]
         self.headers = [app.AsyncResult(task_id) for task_id in task_ids]
         self.body = body.s().on_error(errback.s())
+        if self.sized:
+            self.body['chord_size'] = len(self.headers)
         self.body.freeze()
         backend.apply_chord((self.group_id, self.headers), self.body)
 
@@ -169,6 +174,14 @@ class FakeFirestore:
         return SimpleNamespace(
             delete=deletes.append,
             commit=lambda: [doc.delete() for doc in deletes])
+
+
+@pytest.fixture(autouse=True, params=[False, True], ids=['unsized', 'sized'])
+def sized(request, monkeypatch):
+    # _chord.run puts the header's size in the body (#11045). A body from a
+    # generator header, or from an earlier version, has none.
+    monkeypatch.setattr(ChordParts, 'sized', request.param)
+    return request.param
 
 
 @pytest.fixture(params=['memory', 'pymemcache', 'dynamodb', 'gcs'])
