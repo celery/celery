@@ -4592,6 +4592,15 @@ meaningful for the prefork pool; ignored by the eventlet/gevent/solo pools.
   ``if __name__ == '__main__':``. A replacement child has to finish importing
   your application within :setting:`worker_proc_alive_timeout`, so raise that
   setting for applications that take longer to import.
+- ``"forkserver"``: a separate server process forks children without
+  inheriting state such as the worker parent's open connections. Available on
+  Linux and macOS. Like ``"spawn"``, it requires a picklable app and task
+  arguments and a guarded worker entry point.
+
+  .. versionchanged:: next
+      Added the ``"forkserver"`` choice.
+
+You can also select the start method using ``--pool-start-method``.
 
 .. setting:: worker_autoscaler
 
