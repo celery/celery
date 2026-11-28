@@ -271,6 +271,12 @@ def detach(path, argv, logfile=None, pidfile=None, uid=None,
                    "'spawn' starts each child in a fresh interpreter; "
                    "'forkserver' starts children from a separate server "
                    "process (Linux and macOS).")
+@click.option('--forkserver-preload',
+              type=COMMA_SEPARATED_LIST,
+              cls=CeleryOption,
+              help_group="Pool Options",
+              help="Comma-separated modules to import in the fork server. "
+                   "Requires the 'forkserver' pool start method.")
 @click.option('--max-memory-per-child',
               type=int,
               cls=CeleryOption,

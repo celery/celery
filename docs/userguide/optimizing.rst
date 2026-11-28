@@ -264,10 +264,16 @@ On Linux and macOS, ``"forkserver"`` is another opt-in choice:
 .. code-block:: python
 
     worker_pool_start_method = "forkserver"
+    worker_forkserver_preload = ["myapp.models"]
 
-The fork server starts in a separate process, so the pool children don't
-inherit the running worker's open connections or other runtime state.
-Each child imports the application itself.
+Pool children inherit memory from a separate fork server. Preloading
+fork-safe modules lets the children share that memory copy-on-write without
+inheriting the running worker parent's state. With an empty
+:setting:`worker_forkserver_preload`, the children import the application
+themselves.
+
+The fork server keeps its preloaded modules when the pool is restarted.
+Restart the whole worker to pick up changes to those modules.
 
 
 .. rubric:: Footnotes

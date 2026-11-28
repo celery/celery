@@ -153,7 +153,8 @@ class Pool(bootsteps.StartStopStep):
         allow_restart = w.pool_restarts
         pool_options = {}
         if w.pool_start_method == 'forkserver':
-            pool_options['start_method'] = 'forkserver'
+            pool_options.update(start_method='forkserver',
+                                forkserver_preload=w.forkserver_preload)
         pool = w.pool = self.instantiate(
             w.pool_cls, w.min_concurrency,
             initargs=(w.app, w.hostname),

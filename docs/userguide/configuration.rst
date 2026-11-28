@@ -4602,6 +4602,25 @@ meaningful for the prefork pool; ignored by the eventlet/gevent/solo pools.
 
 You can also select the start method using ``--pool-start-method``.
 
+.. setting:: worker_forkserver_preload
+
+``worker_forkserver_preload``
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+.. versionadded:: next
+
+Default: ``[]`` (no modules preloaded).
+
+List of module names to import in the fork server before it creates any
+children, for example ``["myapp.models", "myapp.tasks"]``. A non-empty list
+requires :setting:`worker_pool_start_method` to be set to ``"forkserver"``.
+On the command line, pass a comma-separated list to
+``--forkserver-preload=myapp.models,myapp.tasks``.
+
+Only preload modules that are safe to import before forking. For example, if
+a module starts threads or creates network clients on import, initialize those
+resources in the child using :signal:`worker_process_init` instead.
+
 .. setting:: worker_autoscaler
 
 ``worker_autoscaler``

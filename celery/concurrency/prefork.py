@@ -155,14 +155,15 @@ class TaskPool(BasePool):
     uses_semaphore = True
     write_stats = None
 
-    def __init__(self, *args, start_method=None, **kwargs):
+    def __init__(self, *args, start_method=None, forkserver_preload=(), **kwargs):
         super().__init__(*args, **kwargs)
         self.start_method = start_method
+        self.forkserver_preload = forkserver_preload
 
     def on_start(self):
         if self.start_method == 'forkserver':
             os.environ['FORKED_BY_MULTIPROCESSING'] = '1'
-            set_forkserver_preload([])
+            set_forkserver_preload(list(self.forkserver_preload))
             set_start_method('forkserver', force=True)
         elif self.forking_enable:
             forking_enable(True)

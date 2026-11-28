@@ -1811,15 +1811,16 @@ class test_TaskPool:
         # re-run setup_worker_optimizations in process_initializer.
         assert os.environ.get('FORKED_BY_MULTIPROCESSING') == '1'
 
+    @pytest.mark.parametrize('modules', [(), ['app.tasks']])
     @patch.dict(os.environ, clear=False)
     @patch('celery.concurrency.prefork.set_start_method')
     @patch('celery.concurrency.prefork.set_forkserver_preload')
-    def test_on_start_forkserver(self, preload, set_start_method):
+    def test_on_start_forkserver(self, preload, set_start_method, modules):
         os.environ.pop('FORKED_BY_MULTIPROCESSING', None)
-        pool = TaskPool(4, start_method='forkserver')
+        pool = TaskPool(4, start_method='forkserver', forkserver_preload=modules)
 
         def create_pool(*args, **kwargs):
-            preload.assert_called_once_with([])
+            preload.assert_called_once_with(list(modules))
             set_start_method.assert_called_once_with('forkserver', force=True)
             assert os.environ['FORKED_BY_MULTIPROCESSING'] == '1'
             return Mock()

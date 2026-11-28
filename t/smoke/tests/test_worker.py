@@ -11,7 +11,7 @@ from celery.canvas import chain, group
 from celery.exceptions import TimeLimitExceeded
 from t.integration.tasks import add, identity
 from t.smoke.conftest import SuiteOperations, WorkerKill, WorkerRestart
-from t.smoke.tasks import long_running_task
+from t.smoke.tasks import imported_by_parent_process, long_running_task
 from t.smoke.workers import alias as alias_worker_app
 from t.smoke.workers.dev import SmokeWorkerContainer
 
@@ -73,6 +73,18 @@ class test_pool_start_method_forkserver:
         results = [task.delay(value) for value in range(8)]
         assert [result.get(RESULT_TIMEOUT) for result in results] == list(range(8))
         celery_setup.worker.assert_log_exists("ForkServerPoolWorker-")
+
+
+class test_forkserver_preload:
+    @pytest.fixture
+    def default_worker_app(self, default_worker_app: Celery) -> Celery:
+        default_worker_app.conf.worker_pool_start_method = "forkserver"
+        default_worker_app.conf.worker_forkserver_preload = ["t.smoke.tasks"]
+        return default_worker_app
+
+    def test_worker_inherits_preloaded_module(self, celery_setup: CeleryTestSetup):
+        result = imported_by_parent_process.apply_async(queue=celery_setup.worker.worker_queue)
+        assert result.get(RESULT_TIMEOUT) is True
 
 
 @pytest.mark.parametrize("method", list(WorkerRestart.Method))

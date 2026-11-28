@@ -450,7 +450,8 @@ class WorkController:
                        prefetch_multiplier=None, disable_rate_limits=None,
                        worker_lost_wait=None,
                        max_memory_per_child=None,
-                       pool_start_method=None, **_kw):
+                       pool_start_method=None, forkserver_preload=None,
+                       **_kw):
         either = self.app.either
         self.loglevel = loglevel
         self.logfile = logfile
@@ -480,6 +481,20 @@ class WorkController:
         ):
             raise ImproperlyConfigured(
                 "The 'forkserver' pool start method is unavailable on this platform.")
+        self.forkserver_preload = either(
+            'worker_forkserver_preload', forkserver_preload,
+        )
+        if not isinstance(self.forkserver_preload, (list, tuple)) or not all(
+            isinstance(module, str) and module.strip()
+            for module in self.forkserver_preload
+        ):
+            raise ImproperlyConfigured(
+                "worker_forkserver_preload must be a list of module names.")
+        if self.forkserver_preload and self.pool_start_method != 'forkserver':
+            raise ImproperlyConfigured(
+                "worker_forkserver_preload requires "
+                "worker_pool_start_method to be 'forkserver', "
+                f"got {self.pool_start_method!r}.")
         self.statedb = either('worker_state_db', statedb, state_db)
         self.schedule_filename = either(
             'beat_schedule_filename', schedule_filename,
