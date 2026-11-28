@@ -929,6 +929,11 @@ class test_chain(CanvasCase):
         assert [t.task for t in prepared] == [self.add.name, self.add.name]
         assert c.apply().get() == 6
 
+    def test_piped_chain_skips_empty_group_between_tasks(self):
+        c = self.add.s(3, 4) | group(app=self.app) | self.mul.s(2)
+
+        assert c.apply().get() == 14
+
     def test_empty_group_is_skipped_in_directly_constructed_chain_apply(self):
         # _chain.__or__ drops empty groups, so only a directly constructed or
         # deserialized chain still carries one into the eager path.
