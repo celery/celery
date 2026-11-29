@@ -475,7 +475,13 @@ class Task:
                     )
 
         if cls.typing is None:
-            cls.typing = app.strict_typing
+            # ``strict_typing`` can be provided either as an app argument
+            # or through the configuration. An explicitly configured value
+            # takes precedence over the argument passed to the app.
+            if conf.value_set_for('strict_typing'):
+                cls.typing = conf.strict_typing
+            else:
+                cls.typing = app.strict_typing
 
         for attr_name, config_name in cls.from_config:
             if getattr(cls, attr_name, None) is None:

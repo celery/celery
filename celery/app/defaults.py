@@ -67,6 +67,7 @@ NAMESPACES = Namespace(
     accept_content=Option(DEFAULT_ACCEPT_CONTENT, type='list', old=OLD_NS),
     result_accept_content=Option(None, type='list'),
     enable_utc=Option(True, type='bool'),
+    strict_typing=Option(True, type='bool'),
     imports=Option((), type='tuple', old=OLD_NS),
     include=Option((), type='tuple', old=OLD_NS),
     timezone=Option(type='string', old=OLD_NS),
