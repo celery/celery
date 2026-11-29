@@ -116,14 +116,15 @@ class FilesystemBackend(KeyValueStoreBackend):
             # os.replace() fail with PermissionError (CPython opens files
             # without FILE_SHARE_DELETE); retry briefly so a concurrent
             # read doesn't turn a harmless race into a failed store_result.
-            for attempt in range(5):
+            for _ in range(4):
                 try:
                     os.replace(tmp_name, filename)
                     break
                 except PermissionError:
-                    if attempt == 4:
-                        raise
                     time.sleep(0.01)
+            else:
+                # last attempt: let the PermissionError propagate
+                os.replace(tmp_name, filename)
         except BaseException:
             try:
                 os.unlink(tmp_name)
