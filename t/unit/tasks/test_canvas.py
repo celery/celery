@@ -2850,6 +2850,15 @@ class test_chord(CanvasCase):
             assert task.options["custom"] == "header"
         assert x.body.options["custom"] == "header"
 
+    def test_stamp_without_body_stamps_header(self):
+        x = chord(group(self.add.s(2, 2), self.add.s(4, 4)))
+        assert x.body is None
+        x.stamp(custom="header")
+        tasks = x.tasks.tasks if isinstance(x.tasks, group) else x.tasks
+        for task in tasks:
+            assert task.options["custom"] == "header"
+        assert x.body is None
+
     def test_stamp_with_visitor_stamps_body(self):
         class _Visitor:
             def on_signature(self, sig, **headers):
