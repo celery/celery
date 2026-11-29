@@ -934,6 +934,8 @@ class Signature(dict):
             return _chain(seq_concat_seq(
                 (self,), other.unchain_tasks()), app=self._app)
         elif isinstance(other, group):
+            if _is_empty_group(other):
+                return _chain(self, app=self.app)
             # unroll group with one member
             other = maybe_unroll_group(other)
             # task | group() -> chain
