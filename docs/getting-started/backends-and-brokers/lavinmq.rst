@@ -1,0 +1,1 @@
+.. _broker-rabbitmq:
