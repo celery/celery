@@ -18,8 +18,8 @@ from celery import current_app, signals, states
 from celery.app.task import Context
 from celery.app.trace import fast_trace_task, task_has_custom, trace_task, trace_task_ret
 from celery.concurrency.base import BasePool
-from celery.exceptions import (BackendGetMetaError, Ignore, InvalidTaskError, Reject, Retry, TaskRevokedError,
-                               Terminated, TimeLimitExceeded, WorkerLostError)
+from celery.exceptions import (BackendGetMetaError, Ignore, InvalidTaskError, Reject, Replaced, Retry,
+                               TaskRevokedError, Terminated, TimeLimitExceeded, WorkerLostError)
 from celery.platforms import signals as _signals
 from celery.utils.functional import maybe, maybe_list, noop
 from celery.utils.log import get_logger
@@ -74,6 +74,7 @@ class Request:
     time_limits = (None, None)
     _already_revoked = False
     _already_cancelled = False
+    _time_limit_failure_handled = False
     _terminate_on_ack = None
     _apply_result = None
     _tzlocal = None
@@ -600,12 +601,18 @@ class Request:
             # the cold shutdown process.
             if not state.should_terminate:
                 error('Hard time limit (%ss) exceeded for %s[%s]', timeout, self.name, self.id)
+                # on_failure() may already have stored the failure, run the
+                # errbacks and sent task_failure/task-failed for this same hard
+                # limit; only skip those here. Task.on_failure and after_return
+                # are not called from Request.on_failure, so they still run.
+                already_handled = self._time_limit_failure_handled
                 exc = TimeLimitExceeded(timeout)
 
-                self.task.backend.mark_as_failure(
-                    self.id, exc, request=self._context,
-                    store_result=self.store_errors,
-                )
+                if not already_handled:
+                    self.task.backend.mark_as_failure(
+                        self.id, exc, request=self._context,
+                        store_result=self.store_errors,
+                    )
 
                 # Invoke the same failure hooks that a normal task failure
                 # triggers so that on_failure callbacks, errbacks, and
@@ -624,21 +631,22 @@ class Request:
                             states.FAILURE, exc, self.id, self.args, self.kwargs, None,
                         )
 
-                    signals.task_failure.send(
-                        sender=self.task,
-                        task_id=self.id,
-                        exception=exc,
-                        args=self.args,
-                        kwargs=self.kwargs,
-                        traceback=exc.__traceback__,
-                        einfo=einfo,
-                    )
+                    if not already_handled:
+                        signals.task_failure.send(
+                            sender=self.task,
+                            task_id=self.id,
+                            exception=exc,
+                            args=self.args,
+                            kwargs=self.kwargs,
+                            traceback=exc.__traceback__,
+                            einfo=einfo,
+                        )
 
-                    self.send_event(
-                        'task-failed',
-                        exception=safe_repr(get_pickled_exception(einfo.exception)),
-                        traceback=einfo.traceback,
-                    )
+                        self.send_event(
+                            'task-failed',
+                            exception=safe_repr(get_pickled_exception(einfo.exception)),
+                            traceback=einfo.traceback,
+                        )
                 finally:
                     # Break the exc → traceback → frame reference cycle
                     # (this frame's own `exc` local points at exc, and
@@ -755,6 +763,10 @@ class Request:
                     )
             return self.reject(requeue=exc.requeue)
         elif isinstance(exc, Ignore):
+            if not isinstance(exc, Replaced):
+                # A replaced task continues under the same id: its
+                # replacement sends the last event.
+                self.send_event('task-ignored')
             return self.acknowledge()
         elif isinstance(exc, Retry):
             return self.on_retry(exc_info)
@@ -846,6 +858,13 @@ class Request:
                                           einfo=exc_info)
             finally:
                 self.task.request_stack.pop()
+
+            if isinstance(exc, TimeLimitExceeded):
+                # A hard time limit makes the pool call on_timeout() for
+                # this same exception right after on_failure(); the failure
+                # handling above (backend store, errbacks, task_failure)
+                # must not run a second time there.
+                self._time_limit_failure_handled = True
 
         if send_failed_event:
             self.send_event(
