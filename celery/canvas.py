@@ -1743,10 +1743,13 @@ class chunks(Signature):
         call_options = {k: v for k, v in opts.items() if v is not None}
         _merged_args, _merged_kwargs, options = self._merge(options=call_options)
         # A group cannot carry link/link_error (a chord is the group
-        # equivalent of a callback); keep the previous behavior of ignoring
-        # them instead of failing the publish.
-        options.pop('link', None)
-        options.pop('link_error', None)
+        # equivalent of a callback). A link stored on the signature was
+        # always ignored here, so keep ignoring it; one given to the call
+        # must still reach the group so that it raises as it always did,
+        # instead of being dropped and the callback never running.
+        for name in ('link', 'link_error'):
+            if name not in call_options:
+                options.pop(name, None)
         route_name = options.pop('route_name', None) or task_name_from(self.kwargs.get('task'))
         return self.group().apply_async(
             args, kwargs,

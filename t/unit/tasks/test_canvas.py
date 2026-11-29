@@ -558,8 +558,14 @@ class test_chunks(CanvasCase):
         assert call_kwargs['task_id'] == task_id
         assert call_kwargs['route_name'] == self.add.name
 
-    def test_apply_async_does_not_pass_link_to_group(self):
-        """A group cannot carry link/link_error; publishing must not fail."""
+    def test_apply_async_stored_link_is_not_passed_to_group(self):
+        """A link stored on the signature was always ignored; keep that.
+
+        A group cannot carry link/link_error (a chord is the group equivalent
+        of a callback), but silently ignoring a link *given to the call* would
+        change the error the caller gets on main, so only the stored one is
+        dropped - see test_apply_async_call_link_raises.
+        """
         s = self.add.chunks(zip(range(100), range(100)), 10)
         s.link(self.add.s(1))
         s.link_error(self.add.s(2))
@@ -569,6 +575,36 @@ class test_chunks(CanvasCase):
         _, call_kwargs = s.group.return_value.apply_async.call_args
         assert 'link' not in call_kwargs
         assert 'link_error' not in call_kwargs
+
+    def test_apply_async_call_link_raises_as_on_group(self):
+        """A link passed to the call must keep reaching the group.
+
+        On main, ``add.chunks(...).apply_async(link=...)`` raises
+        ``TypeError`` from ``group.apply_async``; dropping the option here
+        would silently disable the callback instead.
+        """
+        s = self.add.chunks(zip(range(100), range(100)), 10)
+        s.group = Mock(name='group')
+        s.group.return_value.apply_async.side_effect = TypeError(
+            'Cannot add link to group: use a chord'
+        )
+
+        with pytest.raises(TypeError):
+            s.apply_async(link=self.add.s(1))
+        _, call_kwargs = s.group.return_value.apply_async.call_args
+        assert call_kwargs['link'] is not None
+
+    def test_apply_async_call_link_error_raises_as_on_group(self):
+        s = self.add.chunks(zip(range(100), range(100)), 10)
+        s.group = Mock(name='group')
+        s.group.return_value.apply_async.side_effect = TypeError(
+            'Cannot add link to group: do that on individual tasks'
+        )
+
+        with pytest.raises(TypeError):
+            s.apply_async(link_error=self.add.s(2))
+        _, call_kwargs = s.group.return_value.apply_async.call_args
+        assert call_kwargs['link_error'] is not None
 
     def test_apply_async_call_route_name_takes_precedence(self):
         s = self.add.chunks(zip(range(100), range(100)), 10)
