@@ -1,5 +1,6 @@
 import time
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 
@@ -79,3 +80,23 @@ def test_chord_counts_a_header_task_once(manager):
         states.PENDING)
     backend.mark_as_done(headers[1].id, 2, request=requests[1])
     assert AsyncResult(body.id).get(timeout=10) == 3
+
+
+@memcached
+def test_chord_restores_its_group_once(manager):
+    # Only the header task that completes the chord restores the group
+    # (#11045). Before, every header task did.
+    backend = manager.app.backend
+    group_id = uuid()
+    headers = [AsyncResult(uuid()) for _ in range(5)]
+    body = tsum.s()
+    body.freeze()
+    body['chord_size'] = len(headers)
+    backend.apply_chord((group_id, headers), body)
+    with patch.object(GroupResult, 'restore',
+                      wraps=GroupResult.restore) as restore:
+        for index, header in enumerate(headers):
+            backend.mark_as_done(header.id, index, request=Context(
+                id=header.id, group=group_id, group_index=index, chord=body))
+    assert AsyncResult(body.id).get(timeout=10) == 10
+    assert restore.call_count == 1
