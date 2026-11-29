@@ -1,4 +1,5 @@
 import pickle
+from datetime import datetime
 from decimal import Decimal
 from itertools import count
 from random import shuffle
@@ -224,6 +225,19 @@ class test_Worker:
             worker.event(None, time() + (HEARTBEAT_DRIFT_MAX * 2), time())
             warn.assert_called()
             assert 'Substantial drift' in warn.call_args[0][0]
+
+    def test_drift_warning_labels_orig_and_recv(self):
+        # the message reads "[orig: %s recv: %s]": orig is the timestamp the
+        # worker sent, recv is when this process received the event.
+        worker = Worker(hostname='drift-labels@host')
+        sent = 1_000_000.0
+        received = sent + HEARTBEAT_DRIFT_MAX * 2
+        with patch('celery.events.state.warn') as warn:
+            worker.event(None, sent, received)
+        args = warn.call_args[0]
+        assert '[orig: %s recv: %s]' in args[0]
+        assert args[3:] == (datetime.fromtimestamp(sent),
+                            datetime.fromtimestamp(received))
 
     def test_updates_heartbeat(self):
         worker = Worker(hostname='foo')
