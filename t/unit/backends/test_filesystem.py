@@ -249,10 +249,9 @@ class test_FilesystemBackend:
         original_stat = os.stat
 
         def racy_stat(path, *args, **kwargs):
-            result = original_stat(path, *args, **kwargs)
             if os.path.abspath(path) == os.path.abspath(victim):
-                os.unlink(victim)
-            return result
+                os.unlink(victim)  # removed after listdir(), before stat()
+            return original_stat(path, *args, **kwargs)
 
         with patch.object(tb, 'expires', 10), patch('os.stat', side_effect=racy_stat):
             tb.cleanup()  # must not raise FileNotFoundError
@@ -278,13 +277,14 @@ class test_FilesystemBackend:
 
         def racy_unlink(path, *args, **kwargs):
             if os.path.abspath(path) == os.path.abspath(victim):
-                os.unlink(victim)  # gone before the real unlink runs
-                raise FileNotFoundError(victim)
+                original_unlink(victim)  # gone before our unlink runs
             return original_unlink(path, *args, **kwargs)
 
+        # the backend keeps its own reference to unlink, so patch that one
         with patch.object(tb, 'expires', 10), \
-                patch('os.unlink', side_effect=racy_unlink):
+                patch.object(tb, 'unlink', side_effect=racy_unlink) as unlink:
             tb.cleanup()  # must not raise FileNotFoundError
+        unlink.assert_called_once_with(victim)
         assert not os.path.exists(victim)
         for tid in tids[2:]:
             assert os.path.exists(os.path.join(tb.path, tb.get_key_for_task(tid)))
