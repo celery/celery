@@ -108,8 +108,8 @@ Callable.register(CallableDefaultdict)
 def _warn_drift(hostname, drift, local_received, timestamp):
     # we use memoize here so the warning is only logged once per hostname
     warn(DRIFT_WARNING, hostname, drift,
-         datetime.fromtimestamp(local_received),
-         datetime.fromtimestamp(timestamp))
+         datetime.fromtimestamp(timestamp),
+         datetime.fromtimestamp(local_received))
 
 
 def heartbeat_expires(timestamp, freq=60,
