@@ -379,13 +379,17 @@ class test_FilesystemBackend:
     def test_set_raises_after_replace_retries_exhausted(self):
         tb = FilesystemBackend(app=self.app, url=self.url)
 
+        attempts = []
+
         def always_denied(src, dst):
+            attempts.append(1)
             raise PermissionError(dst)
 
         key = tb.get_key_for_task(uuid())
         with patch('celery.backends.filesystem.os.replace', always_denied):
             with pytest.raises(PermissionError):
                 tb.set(key, ensure_bytes('{"a": 1}'))
+        assert len(attempts) == 5
         # the temp file is cleaned up on the final failure
         import glob
         assert glob.glob(os.path.join(self.directory, 'celery-result-*')) == []
