@@ -932,7 +932,18 @@ class test_chain(CanvasCase):
     def test_piped_chain_skips_empty_group_between_tasks(self):
         c = self.add.s(3, 4) | group(app=self.app) | self.mul.s(2)
 
+        prepared, _ = c.prepare_steps((), {}, c.tasks)
+        assert [task.task for task in prepared] == [self.mul.name, self.add.name]
         assert c.apply().get() == 14
+
+    def test_piped_chord_skips_empty_group_before_task(self):
+        c = (
+            chord([self.add.s(1, 1), self.add.s(2, 2)], self.xsum.s(), app=self.app)
+            | group(app=self.app)
+            | self.mul.s(2)
+        )
+
+        assert c.apply().get() == 12
 
     def test_empty_group_is_skipped_in_directly_constructed_chain_apply(self):
         # _chain.__or__ drops empty groups, so only a directly constructed or
