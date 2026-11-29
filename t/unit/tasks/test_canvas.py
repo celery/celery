@@ -549,6 +549,88 @@ class test_chunks(CanvasCase):
         isinstance(chunks_subclass.from_dict(d), chunks_subclass)
         isinstance(chunks_subclass.from_dict(d).clone(), chunks_subclass)
 
+    def test_apply_async_uses_signature_options(self):
+        s = self.add.chunks(zip(range(100), range(100)), 10)
+        callback = self.add.s(1)
+        s.set(queue='q1', countdown=3)
+        s.link(callback)
+        s.freeze()
+        task_id = s.options['task_id']
+
+        s.group = Mock(name='group')
+        s.apply_async()
+        _, call_kwargs = s.group.return_value.apply_async.call_args
+        assert call_kwargs['queue'] == 'q1'
+        assert call_kwargs['countdown'] == 3
+        assert call_kwargs['task_id'] == task_id
+        assert call_kwargs['route_name'] == self.add.name
+
+    def test_apply_async_stored_link_is_not_passed_to_group(self):
+        """A link stored on the signature was always ignored; keep that.
+
+        A group cannot carry link/link_error (a chord is the group equivalent
+        of a callback), but silently ignoring a link *given to the call* would
+        change the error the caller gets on main, so only the stored one is
+        dropped - see test_apply_async_call_link_raises.
+        """
+        s = self.add.chunks(zip(range(100), range(100)), 10)
+        s.link(self.add.s(1))
+        s.link_error(self.add.s(2))
+
+        s.group = Mock(name='group')
+        s.apply_async()
+        _, call_kwargs = s.group.return_value.apply_async.call_args
+        assert 'link' not in call_kwargs
+        assert 'link_error' not in call_kwargs
+
+    def test_apply_async_call_link_raises_as_on_group(self):
+        """A link passed to the call must keep reaching the group.
+
+        On main, ``add.chunks(...).apply_async(link=...)`` raises
+        ``TypeError`` from ``group.apply_async``; dropping the option here
+        would silently disable the callback instead.
+        """
+        s = self.add.chunks(zip(range(100), range(100)), 10)
+        s.group = Mock(name='group')
+        s.group.return_value.apply_async.side_effect = TypeError(
+            'Cannot add link to group: use a chord'
+        )
+
+        with pytest.raises(TypeError):
+            s.apply_async(link=self.add.s(1))
+        _, call_kwargs = s.group.return_value.apply_async.call_args
+        assert call_kwargs['link'] is not None
+
+    def test_apply_async_call_link_error_raises_as_on_group(self):
+        s = self.add.chunks(zip(range(100), range(100)), 10)
+        s.group = Mock(name='group')
+        s.group.return_value.apply_async.side_effect = TypeError(
+            'Cannot add link to group: do that on individual tasks'
+        )
+
+        with pytest.raises(TypeError):
+            s.apply_async(link_error=self.add.s(2))
+        _, call_kwargs = s.group.return_value.apply_async.call_args
+        assert call_kwargs['link_error'] is not None
+
+    def test_apply_async_call_route_name_takes_precedence(self):
+        s = self.add.chunks(zip(range(100), range(100)), 10)
+
+        s.group = Mock(name='group')
+        s.apply_async(route_name='custom-route')
+        _, call_kwargs = s.group.return_value.apply_async.call_args
+        assert call_kwargs['route_name'] == 'custom-route'
+
+    def test_apply_async_call_options_override_signature_options(self):
+        s = self.add.chunks(zip(range(100), range(100)), 10)
+        s.set(queue='q1', countdown=3)
+
+        s.group = Mock(name='group')
+        s.apply_async(queue='q2', countdown=None)
+        _, call_kwargs = s.group.return_value.apply_async.call_args
+        assert call_kwargs['queue'] == 'q2'
+        assert call_kwargs['countdown'] == 3
+
     def test_chunks(self):
         x = self.add.chunks(range(100), 10)
         assert dict(chunks.from_dict(dict(x), app=self.app)) == dict(x)
