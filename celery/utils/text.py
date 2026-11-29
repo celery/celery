@@ -89,8 +89,10 @@ def indent(t: str, indent: int = 0, sep: str = '\n') -> str:
 def truncate(s: str, maxlen: int = 128, suffix: str = '...') -> str:
     """Truncate text to a maximum number of characters.
 
-    The result never exceeds ``maxlen`` characters including the suffix;
-    strings that already fit are returned unchanged.
+    Strings of up to ``maxlen`` characters are returned unchanged.
+    Longer strings are cut to at most ``maxlen`` characters, at the last
+    space if there is one, and ``suffix`` is appended, so the result
+    can be up to ``len(suffix)`` characters longer than ``maxlen``.
     """
     if maxlen and len(s) > maxlen:
         return s[:maxlen].rsplit(' ', 1)[0] + suffix
