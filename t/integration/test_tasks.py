@@ -641,7 +641,6 @@ class test_tasks:
         res = return_properties.apply_async(app_id="1234")
         assert res.get(timeout=TIMEOUT)["app_id"] == "1234"
 
-    @flaky
     def test_router_fun__returned_dict_is_not_modified(self, manager):
         # A router may return the same dict for every call, e.g. a value
         # looked up in a settings mapping.
