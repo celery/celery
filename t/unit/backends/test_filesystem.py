@@ -356,6 +356,50 @@ class test_FilesystemBackend:
         assert os.path.exists(fresh)
 
     @pytest.mark.usefixtures('depends_on_current_app')
+    def test_cleanup_skips_temp_file_removed_concurrently(self):
+        tb = FilesystemBackend(app=self.app, url=self.url)
+        stale = os.path.join(self.directory, f'celery-result-{uuid()}.tmp')
+        with open(stale, 'wb') as f:
+            f.write(b'partial')
+        old = time.time() - 3600
+        os.utime(stale, (old, old))
+
+        def gone(path):
+            os.unlink(path)  # another worker removed it first
+            raise FileNotFoundError(path)
+
+        with patch.object(tb, 'expires', 10), \
+                patch.object(tb, 'unlink', side_effect=gone):
+            tb.cleanup()  # must not raise FileNotFoundError
+        assert not os.path.exists(stale)
+
+    @pytest.mark.usefixtures('depends_on_current_app')
+    def test_cleanup_handles_group_keys_and_ignores_other_files(self):
+        tb = FilesystemBackend(app=self.app, url=self.url)
+        group_file = os.path.join(tb.path, tb.get_key_for_group(uuid()))
+        other_file = os.path.join(self.directory, 'not-a-celery-result')
+        for name in (group_file, other_file):
+            with open(name, 'wb') as f:
+                f.write(b'x')
+            old = time.time() - 3600
+            os.utime(name, (old, old))
+        with patch.object(tb, 'expires', 10):
+            tb.cleanup()
+        assert not os.path.exists(group_file)
+        assert os.path.exists(other_file)
+
+    @pytest.mark.usefixtures('depends_on_current_app')
+    def test_set_with_str_path(self):
+        tb = FilesystemBackend(app=self.app, url=self.url)
+        tb.path = tb.path.decode()
+        tb.sep = tb.sep.decode()
+        key = tb.get_key_for_task(uuid()).decode()
+        tb.set(key, b'value')
+        assert tb.get(key) == b'value'
+        import glob
+        assert glob.glob(os.path.join(self.directory, 'celery-result-*')) == []
+
+    @pytest.mark.usefixtures('depends_on_current_app')
     def test_set_retries_replace_on_permission_error(self):
         tb = FilesystemBackend(app=self.app, url=self.url)
         real_replace = os.replace
