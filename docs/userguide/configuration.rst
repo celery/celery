@@ -1526,6 +1526,8 @@ Cache backend settings
     Upgrade the workers of a chord together, or let running chords finish
     first. While workers with and without this change share a chord, a
     header task delivered twice can leave it pending or run its body twice.
+    So can a chord with a group in its header, such as a chain that ends in
+    a group.
 
 .. note::
 
@@ -2356,6 +2358,8 @@ GCS backend settings
     Upgrade the workers of a chord together, or let running chords finish
     first. While workers with and without this change share a chord, a
     header task delivered twice can leave it pending or run its body twice.
+    So can a chord with a group in its header, such as a chain that ends in
+    a group.
 
 .. note::
 
@@ -2528,6 +2532,8 @@ AWS DynamoDB backend settings
     Upgrade the workers of a chord together, or let running chords finish
     first. While workers with and without this change share a chord, a
     header task delivered twice can leave it pending or run its body twice.
+    So can a chord with a group in its header, such as a chain that ends in
+    a group.
 
 .. note::
 
