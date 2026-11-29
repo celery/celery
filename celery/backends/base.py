@@ -61,9 +61,11 @@ COMPRESSED_PAYLOAD_MAGIC = b'\x00celery-compressed\x00'
 logger = get_logger(__name__)
 
 #: How long :meth:`Backend.store_result` keeps retrying an error that is safe
-#: to retry: a ``(timeout, not_after)`` tuple, where ``not_after`` is a
-#: :func:`time.monotonic` time it must give up by, or :const:`None` to raise at
-#: once. The worker sets it while it stores a task's state (see
+#: to retry: a ``(timeout, limits)`` tuple, or :const:`None` to raise at
+#: once. ``limits`` has a ``(not_after, fired_by)`` pair of
+#: :func:`time.monotonic` times for each time limit of the task, in the order
+#: they fire: a store gives up by the ``not_after`` of the next limit to
+#: fire. The worker sets it while it stores a task's state (see
 #: :func:`celery.app.trace.build_tracer`), so stores made from the worker's
 #: main process, or from the task body, still fail fast.
 _store_retry = ContextVar('store_retry', default=None)
@@ -901,10 +903,15 @@ class Backend:
         deadline = None
         retry = _store_retry.get()
         if retry is not None:
-            timeout, not_after = retry
-            deadline = time.monotonic() + timeout
-            if not_after is not None:
-                deadline = min(deadline, not_after)
+            timeout, limits = retry
+            now = time.monotonic()
+            deadline = now + timeout
+            for not_after, fired_by in limits:
+                # A limit that fired was the soft one: the hard one, if
+                # any, is the next to interrupt the task.
+                if now < fired_by:
+                    deadline = min(deadline, not_after)
+                    break
 
         # Pass the values by position, as 5.6 did: backends outside Celery,
         # such as django-celery-results, name these parameters differently.

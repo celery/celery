@@ -19,7 +19,10 @@ Unreleased
   reports as safe to retry. A task with :setting:`task_track_started` that
   still can't store ``STARTED`` is requeued, with a warning, instead of being
   acknowledged without running. Before, such tasks were lost, and a result
-  that failed to store was lost too (#8588).
+  that failed to store was lost too (#8588). The wait also stops before the
+  worker's own ``--time-limit`` and ``--soft-time-limit``, which tasks
+  without a limit of their own get, and once a soft time limit has fired it
+  stops before the hard one (#11014).
 
 
 .. _version-5.7.0:
