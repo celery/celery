@@ -31,7 +31,8 @@ class Killed(BaseException):
 class ChordParts:
     """A chord whose body and errback record what they were called with."""
 
-    def __init__(self, app, backend, size=2, task_ids=None, headers=None):
+    def __init__(self, app, backend, size=2, task_ids=None, headers=None,
+                 shape=None):
         # Header results restore with the app's backend, as in a worker.
         app._backend = self.backend = backend
         self.bodies, self.errors = [], []
@@ -49,15 +50,24 @@ class ChordParts:
 
         self.group_id = uuid()
         task_ids = task_ids or [uuid() for _ in range(size)]
-        self.headers = headers or [
-            app.AsyncResult(task_id) for task_id in task_ids]
+        #: The header tasks. ``shape`` puts some of them in groups, as a
+        #: chain that ends in a group does: ``[0, [1, 2]]``.
+        self.tasks = [app.AsyncResult(task_id) for task_id in task_ids]
+
+        def entries(shape):
+            return [app.GroupResult(uuid(), entries(part))
+                    if isinstance(part, list) else self.tasks[part]
+                    for part in shape]
+
+        self.headers = headers or (
+            entries(shape) if shape else list(self.tasks))
         self.body = body.s().on_error(errback.s())
         self.body.freeze()
         backend.apply_chord((self.group_id, self.headers), self.body)
 
     def returns(self, index, ignore_result=False, task_id=None):
         """Report header task ``index`` as done, with its index as result."""
-        request = Context(id=task_id or self.headers[index].id,
+        request = Context(id=task_id or self.tasks[index].id,
                           group=self.group_id,
                           group_index=index, chord=self.body,
                           task='header', ignore_result=ignore_result)
@@ -65,7 +75,7 @@ class ChordParts:
 
     def fails(self, index, ignore_result=False):
         """Report header task ``index`` as failed, with its failure stored."""
-        request = Context(id=self.headers[index].id, group=self.group_id,
+        request = Context(id=self.tasks[index].id, group=self.group_id,
                           group_index=index, chord=self.body,
                           task='header', ignore_result=ignore_result)
         self.backend.mark_as_failure(
@@ -100,7 +110,7 @@ class ChordParts:
 
     def retries(self, index):
         """Report header task ``index`` as retrying, with the same task id."""
-        task_id = self.headers[index].id
+        task_id = self.tasks[index].id
         self.backend.mark_as_retry(task_id, KeyError(index))
 
     def expire_group(self):
@@ -491,6 +501,29 @@ def random_chord_events(rng):
     return size, events
 
 
+def random_header_shape(rng, size, depth=0):
+    """Return the header tasks, some of them in groups: ``[0, [1, [2, 3]]]``.
+
+    A chain in the header that ends in a group puts the group in the header.
+    """
+    shape, index = [], 0
+    while index < size:
+        if depth < 2 and rng.random() < 0.4:
+            length = rng.randint(1, size - index)
+            group = random_header_shape(rng, length, depth + 1)
+            shape.append(_shifted(group, index))
+            index += length
+        else:
+            shape.append(index)
+            index += 1
+    return shape
+
+
+def _shifted(shape, by):
+    return [_shifted(part, by) if isinstance(part, list) else part + by
+            for part in shape]
+
+
 def test_random_chords(app, backend):
     """Check random chords against a model of the chord's bookkeeping.
 
@@ -502,8 +535,11 @@ def test_random_chords(app, backend):
     """
     gcs = type(backend).__name__ == 'GCSBackend'
     for seed in range(300 if isinstance(backend, CacheBackend) else 50):
-        size, events = random_chord_events(random.Random(seed))
-        chord = ChordParts(app, backend, size)
+        rng = random.Random(seed)
+        size, events = random_chord_events(rng)
+        # Every other chord has groups in its header.
+        shape = random_header_shape(rng, size) if seed % 2 else list(range(size))
+        chord = ChordParts(app, backend, size, shape=shape)
         stored, count = set(), 0
         completed = expired = done = False
         errors = 0
@@ -540,6 +576,6 @@ def test_random_chords(app, backend):
                 if run(arg[1]):
                     check()
                 check()
-        context = f'seed={seed} size={size} events={events}'
-        assert chord.bodies == ([list(range(size))] if completed else []), context
+        context = f'seed={seed} shape={shape} events={events}'
+        assert chord.bodies == ([shape] if completed else []), context
         assert len(chord.errors) == errors, context
