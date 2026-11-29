@@ -1,9 +1,8 @@
 import time
-from types import SimpleNamespace
 
 import pytest
 
-from celery import chord, states, uuid
+from celery import chain, chord, group, states, uuid
 from celery.app.task import Context
 from celery.result import AsyncResult, GroupResult
 
@@ -23,7 +22,7 @@ def test_chord_expires(app):
     backend = app.backend
     group_id, task_id = uuid(), uuid()
     header = GroupResult(group_id, [AsyncResult(task_id), AsyncResult(uuid())])
-    request = SimpleNamespace(id=task_id, group=group_id, chord={})
+    request = Context(id=task_id, group=group_id, chord={})
     try:
         backend.apply_chord((group_id, header.results), None)
         backend.store_result(task_id, 1, states.SUCCESS)
@@ -79,3 +78,12 @@ def test_chord_counts_a_header_task_once(manager):
         states.PENDING)
     backend.mark_as_done(headers[1].id, 2, request=requests[1])
     assert AsyncResult(body.id).get(timeout=10) == 3
+
+
+@memcached
+def test_chord_with_a_header_chain_ending_in_a_group(manager):
+    # The header entry of that chain is the group, and no result is stored
+    # under the id of a group.
+    header = [chain(identity.si(1), group(identity.si(2), identity.si(3))),
+              identity.si(4)]
+    assert chord(header)(identity.s()).get(timeout=20) == [[2, 3], 4]

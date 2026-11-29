@@ -31,7 +31,7 @@ class Killed(BaseException):
 class ChordParts:
     """A chord whose body and errback record what they were called with."""
 
-    def __init__(self, app, backend, size=2, task_ids=None):
+    def __init__(self, app, backend, size=2, task_ids=None, headers=None):
         # Header results restore with the app's backend, as in a worker.
         app._backend = self.backend = backend
         self.bodies, self.errors = [], []
@@ -49,14 +49,16 @@ class ChordParts:
 
         self.group_id = uuid()
         task_ids = task_ids or [uuid() for _ in range(size)]
-        self.headers = [app.AsyncResult(task_id) for task_id in task_ids]
+        self.headers = headers or [
+            app.AsyncResult(task_id) for task_id in task_ids]
         self.body = body.s().on_error(errback.s())
         self.body.freeze()
         backend.apply_chord((self.group_id, self.headers), self.body)
 
-    def returns(self, index, ignore_result=False):
+    def returns(self, index, ignore_result=False, task_id=None):
         """Report header task ``index`` as done, with its index as result."""
-        request = Context(id=self.headers[index].id, group=self.group_id,
+        request = Context(id=task_id or self.headers[index].id,
+                          group=self.group_id,
                           group_index=index, chord=self.body,
                           task='header', ignore_result=ignore_result)
         self.backend.mark_as_done(request.id, index, request=request)
@@ -346,6 +348,103 @@ def test_header_entries_sharing_a_task_id(app, backend):
     chord.returns(1)
     assert len(chord.bodies) == 1
     assert chord.errors == []
+
+
+def test_a_header_chain_ending_in_a_group(app, backend):
+    # Its header entry is the group: the tasks of the group return to the
+    # chord, and no result is stored under the id of the group.
+    group_tasks = [app.AsyncResult(uuid()), app.AsyncResult(uuid())]
+    chord = ChordParts(app, backend, headers=[
+        app.GroupResult(uuid(), group_tasks), app.AsyncResult(uuid())])
+    chord.returns(0, task_id=group_tasks[0].id)
+    chord.returns(1, task_id=group_tasks[1].id)
+    assert chord.bodies == []
+    chord.returns(2, task_id=chord.headers[1].id)
+    assert chord.bodies == [[[0, 1], 2]]
+    assert chord.errors == []
+    # The keys of its header tasks are deleted with the others.
+    assert not any(backend._chord_keys_exist([
+        backend._get_key_for_chord_part(chord.group_id, result.id)
+        for result in (*group_tasks, chord.headers[1])]))
+
+
+def test_a_header_group_with_a_group_in_it(app, backend):
+    # chain(a, group(b, chain(c, group(d, e)))) in a header.
+    inner = [app.AsyncResult(uuid()), app.AsyncResult(uuid())]
+    outer = [app.AsyncResult(uuid()), app.GroupResult(uuid(), inner)]
+    chord = ChordParts(app, backend, headers=[
+        app.GroupResult(uuid(), outer), app.AsyncResult(uuid())])
+    chord.returns(0, task_id=outer[0].id)
+    chord.returns(1, task_id=inner[0].id)
+    chord.returns(2, task_id=chord.headers[1].id)
+    assert chord.bodies == []
+    chord.returns(3, task_id=inner[1].id)
+    assert chord.bodies == [[[0, [1, 3]], 2]]
+    assert chord.errors == []
+
+
+def test_a_task_of_a_header_group_returning_twice_counts_once(app, backend):
+    group_tasks = [app.AsyncResult(uuid()), app.AsyncResult(uuid())]
+    chord = ChordParts(app, backend, headers=[
+        app.GroupResult(uuid(), group_tasks), app.AsyncResult(uuid())])
+    chord.returns(0, task_id=group_tasks[0].id)
+    chord.returns(0, task_id=group_tasks[0].id)
+    chord.returns(2, task_id=chord.headers[1].id)
+    assert chord.bodies == []
+    chord.returns(1, task_id=group_tasks[1].id)
+    chord.returns(1, task_id=group_tasks[1].id)
+    assert chord.bodies == [[[0, 1], 2]]
+    assert chord.errors == []
+
+
+def test_a_header_group_is_checked_once_all_its_tasks_returned(app, backend):
+    # The chord waits for each task of the group: checking for the results
+    # on every part after the first few reads them all again each time.
+    group_tasks = [app.AsyncResult(uuid()) for _ in range(5)]
+    chord = ChordParts(app, backend, headers=[
+        app.GroupResult(uuid(), group_tasks), app.AsyncResult(uuid())])
+    with patch.object(backend, '_complete_chord_once',
+                      wraps=backend._complete_chord_once) as complete:
+        for index, result in enumerate(group_tasks):
+            chord.returns(index, task_id=result.id)
+        assert complete.call_count == 0
+        chord.returns(5, task_id=chord.headers[1].id)
+    assert complete.call_count == 1
+    assert chord.bodies == [[[0, 1, 2, 3, 4], 5]]
+
+
+@pytest.mark.parametrize('backend', ['memory'], indirect=True)
+def test_the_results_of_a_header_group_expire_as_the_others(app, backend):
+    backend.expires, backend._chord_expires = 100, 600
+    group_tasks = [app.AsyncResult(uuid()), app.AsyncResult(uuid())]
+    chord = ChordParts(app, backend, headers=[
+        app.GroupResult(uuid(), group_tasks), app.AsyncResult(uuid())])
+    keys = [backend.get_key_for_task(result.id) for result in group_tasks]
+    with patch.object(backend, 'expire') as expire:
+        chord.returns(0, task_id=group_tasks[0].id)
+        chord.returns(1, task_id=group_tasks[1].id)
+        # Each part keeps its result for as long as the chord can take.
+        for key in keys:
+            expire.assert_any_call(key, 600)
+        expire.reset_mock()
+        chord.returns(2, task_id=chord.headers[1].id)
+    # The chord is done: back to the lifetime of any result.
+    for key in keys:
+        expire.assert_any_call(key, 100)
+
+
+def test_a_lost_result_in_a_header_group_fails_the_chord_once(app, backend):
+    group_tasks = [app.AsyncResult(uuid()), app.AsyncResult(uuid())]
+    chord = ChordParts(app, backend, headers=[
+        app.GroupResult(uuid(), group_tasks), app.AsyncResult(uuid())])
+    chord.returns(0, task_id=group_tasks[0].id)
+    chord.returns(1, task_id=group_tasks[1].id)
+    backend.delete(backend.get_key_for_task(group_tasks[0].id))
+    chord.returns(2, task_id=chord.headers[1].id)
+    chord.returns(2, task_id=chord.headers[1].id)
+    assert chord.bodies == []
+    assert len(chord.errors) == 1
+    assert group_tasks[0].id in str(chord.errors[0])
 
 
 def test_add_chord_key_counts_a_retried_write_as_its_own(backend):
