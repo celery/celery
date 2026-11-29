@@ -128,5 +128,7 @@ def test_truncate_leaves_fitting_text_unchanged():
     # suffix: truncate("hello", maxlen=5) returned "hello..."
     assert truncate("hello", maxlen=5) == "hello"
     assert truncate("hello", maxlen=6) == "hello"
+    # a fitting string with a space must not lose its last word
+    assert truncate("hello world", maxlen=11) == "hello world"
     assert truncate("hello!", maxlen=5) == "hello..."  # prefix semantics kept
     assert truncate("hello", maxlen=0) == "hello"  # 0 disables truncation
