@@ -16,6 +16,7 @@ from celery.canvas import (Signature, _chain, _clear_chord_option, _fold_chain, 
                            maybe_signature, maybe_unroll_group, signature, xmap, xstarmap)
 from celery.exceptions import CPendingDeprecationWarning, Ignore, Reject
 from celery.result import AsyncResult, EagerResult, GroupResult, result_from_tuple
+from celery.utils.functional import _regen
 from t.canvas_helpers import ids_in_as_tuple
 
 SIG = Signature({
@@ -194,6 +195,13 @@ class test_Signature(CanvasCase):
         assert SIG.kwargs == {'K1': 'V1'}
         assert SIG.options == {'task_id': 'TASK_ID'}
         assert SIG.subtask_type == ''
+
+    def test_init_preserves_kwargs_when_caller_mutates_dict(self):
+        kwargs = {'y': 1}
+        sig = self.add.signature(args=(10,), kwargs=kwargs)
+        kwargs['y'] = 2
+
+        assert sig() == 11
 
     def test_call(self):
         x = Signature('foo', (1, 2), {'arg1': 33}, app=self.app)
@@ -468,6 +476,69 @@ class test_xmap_xstarmap(CanvasCase):
             assert type.from_dict(dict(s)) == s
             assert repr(s)
 
+    @pytest.mark.parametrize('attr', ['map', 'starmap'])
+    def test_apply_async_uses_signature_options(self, attr):
+        args = [(i, i) for i in range(3)]
+        s = getattr(self.add, attr)(args)
+        s.type = Mock()
+        callback = self.add.s(1)
+        s.set(queue='q1', countdown=3)
+        s.link(callback)
+        s.freeze()
+        task_id = s.options['task_id']
+
+        s.apply_async()
+        call_args, call_kwargs = s.type.apply_async.call_args
+        assert call_args == ((), {'task': self.add.s(), 'it': args})
+        assert call_kwargs['route_name'] == self.add.name
+        assert call_kwargs['queue'] == 'q1'
+        assert call_kwargs['countdown'] == 3
+        assert call_kwargs['link'] == [callback]
+        assert call_kwargs['task_id'] == task_id
+
+    @pytest.mark.parametrize('attr', ['map', 'starmap'])
+    def test_apply_async_call_options_override_signature_options(self, attr):
+        args = [(i, i) for i in range(3)]
+        s = getattr(self.add, attr)(args)
+        s.type = Mock()
+        s.set(queue='q1', countdown=3)
+
+        s.apply_async(queue='q2', countdown=None)
+        _, call_kwargs = s.type.apply_async.call_args
+        assert call_kwargs['queue'] == 'q2'
+        assert call_kwargs['countdown'] == 3
+
+    @pytest.mark.parametrize('attr', ['map', 'starmap'])
+    def test_apply_async_with_route_name_option(self, attr):
+        s = getattr(self.add, attr)([(1, 1)])
+        s.type = Mock()
+        s.set(route_name='custom.route')
+
+        s.apply_async()
+        _, call_kwargs = s.type.apply_async.call_args
+        assert call_kwargs['route_name'] == 'custom.route'
+        # the stored option must survive, so a second call routes the same way
+        assert s.options['route_name'] == 'custom.route'
+
+    @pytest.mark.parametrize('attr', ['map', 'starmap'])
+    def test_apply_async_with_route_name_call_option(self, attr):
+        s = getattr(self.add, attr)([(1, 1)])
+        s.type = Mock()
+
+        s.apply_async(route_name='custom.route')
+        _, call_kwargs = s.type.apply_async.call_args
+        assert call_kwargs['route_name'] == 'custom.route'
+
+    @pytest.mark.parametrize('attr', ['map', 'starmap'])
+    def test_apply_async_keeps_a_frozen_group_id(self, attr):
+        # call options go through _merge, which keeps a stored group_id
+        s = getattr(self.add, attr)([(1, 1)])
+        s.type = Mock()
+        s.freeze(group_id='g1')
+
+        s.apply_async(group_id='g2')
+        assert s.type.apply_async.call_args[1]['group_id'] == 'g1'
+
 
 class test_chunks(CanvasCase):
 
@@ -477,6 +548,88 @@ class test_chunks(CanvasCase):
         d['subtask_type'] = "chunks_subclass"
         isinstance(chunks_subclass.from_dict(d), chunks_subclass)
         isinstance(chunks_subclass.from_dict(d).clone(), chunks_subclass)
+
+    def test_apply_async_uses_signature_options(self):
+        s = self.add.chunks(zip(range(100), range(100)), 10)
+        callback = self.add.s(1)
+        s.set(queue='q1', countdown=3)
+        s.link(callback)
+        s.freeze()
+        task_id = s.options['task_id']
+
+        s.group = Mock(name='group')
+        s.apply_async()
+        _, call_kwargs = s.group.return_value.apply_async.call_args
+        assert call_kwargs['queue'] == 'q1'
+        assert call_kwargs['countdown'] == 3
+        assert call_kwargs['task_id'] == task_id
+        assert call_kwargs['route_name'] == self.add.name
+
+    def test_apply_async_stored_link_is_not_passed_to_group(self):
+        """A link stored on the signature was always ignored; keep that.
+
+        A group cannot carry link/link_error (a chord is the group equivalent
+        of a callback), but silently ignoring a link *given to the call* would
+        change the error the caller gets on main, so only the stored one is
+        dropped - see test_apply_async_call_link_raises.
+        """
+        s = self.add.chunks(zip(range(100), range(100)), 10)
+        s.link(self.add.s(1))
+        s.link_error(self.add.s(2))
+
+        s.group = Mock(name='group')
+        s.apply_async()
+        _, call_kwargs = s.group.return_value.apply_async.call_args
+        assert 'link' not in call_kwargs
+        assert 'link_error' not in call_kwargs
+
+    def test_apply_async_call_link_raises_as_on_group(self):
+        """A link passed to the call must keep reaching the group.
+
+        On main, ``add.chunks(...).apply_async(link=...)`` raises
+        ``TypeError`` from ``group.apply_async``; dropping the option here
+        would silently disable the callback instead.
+        """
+        s = self.add.chunks(zip(range(100), range(100)), 10)
+        s.group = Mock(name='group')
+        s.group.return_value.apply_async.side_effect = TypeError(
+            'Cannot add link to group: use a chord'
+        )
+
+        with pytest.raises(TypeError):
+            s.apply_async(link=self.add.s(1))
+        _, call_kwargs = s.group.return_value.apply_async.call_args
+        assert call_kwargs['link'] is not None
+
+    def test_apply_async_call_link_error_raises_as_on_group(self):
+        s = self.add.chunks(zip(range(100), range(100)), 10)
+        s.group = Mock(name='group')
+        s.group.return_value.apply_async.side_effect = TypeError(
+            'Cannot add link to group: do that on individual tasks'
+        )
+
+        with pytest.raises(TypeError):
+            s.apply_async(link_error=self.add.s(2))
+        _, call_kwargs = s.group.return_value.apply_async.call_args
+        assert call_kwargs['link_error'] is not None
+
+    def test_apply_async_call_route_name_takes_precedence(self):
+        s = self.add.chunks(zip(range(100), range(100)), 10)
+
+        s.group = Mock(name='group')
+        s.apply_async(route_name='custom-route')
+        _, call_kwargs = s.group.return_value.apply_async.call_args
+        assert call_kwargs['route_name'] == 'custom-route'
+
+    def test_apply_async_call_options_override_signature_options(self):
+        s = self.add.chunks(zip(range(100), range(100)), 10)
+        s.set(queue='q1', countdown=3)
+
+        s.group = Mock(name='group')
+        s.apply_async(queue='q2', countdown=None)
+        _, call_kwargs = s.group.return_value.apply_async.call_args
+        assert call_kwargs['queue'] == 'q2'
+        assert call_kwargs['countdown'] == 3
 
     def test_chunks(self):
         x = self.add.chunks(range(100), 10)
@@ -857,6 +1010,22 @@ class test_chain(CanvasCase):
 
         assert [t.task for t in prepared] == [self.add.name, self.add.name]
         assert c.apply().get() == 6
+
+    def test_piped_chain_skips_empty_group_between_tasks(self):
+        c = self.add.s(3, 4) | group(app=self.app) | self.mul.s(2)
+
+        prepared, _ = c.prepare_steps((), {}, c.tasks)
+        assert [task.task for task in prepared] == [self.mul.name, self.add.name]
+        assert c.apply().get() == 14
+
+    def test_piped_chord_skips_empty_group_before_task(self):
+        c = (
+            chord([self.add.s(1, 1), self.add.s(2, 2)], self.xsum.s(), app=self.app)
+            | group(app=self.app)
+            | self.mul.s(2)
+        )
+
+        assert c.apply().get() == 12
 
     def test_empty_group_is_skipped_in_directly_constructed_chain_apply(self):
         # _chain.__or__ drops empty groups, so only a directly constructed or
@@ -1425,6 +1594,22 @@ class test_chain(CanvasCase):
     def test_empty_chain_returns_none(self):
         assert chain(app=self.app)() is None
         assert chain(app=self.app).apply_async() is None
+
+    @pytest.mark.parametrize('compose', [
+        lambda first, empty: first | empty,
+        lambda first, empty: chain(first, first) | empty,
+        lambda first, empty: empty | first,
+    ], ids=['task_or_empty', 'chain_or_empty', 'empty_or_task'])
+    def test_compose_empty_chain_with_callback(self, compose):
+        # An empty chain never calls its callbacks when run on its own,
+        # so composing it with a success callback must not fail (#11162).
+        empty = chain(app=self.app)
+        empty.link(self.add.s(100))
+        empty.link_error(self.add.s(200))
+        c = compose(self.add.si(2, 2), empty)
+        assert c.apply().get() == 4
+        assert all(not t.options.get('link') for t in c.tasks)
+        assert all(not t.options.get('link_error') for t in c.tasks)
 
     def test_call_no_tasks(self):
         x = chain()
@@ -2075,6 +2260,45 @@ class test_group(CanvasCase):
     def test_maybe_group_sig(self):
         assert _maybe_group(self.add.s(2, 2), self.app) == [self.add.s(2, 2)]
 
+    def test_maybe_group_without_options_keeps_tasks(self):
+        g = group(self.add.s(2, 2), self.add.s(4, 4), app=self.app)
+        tasks = _maybe_group(g, self.app)
+        assert list(tasks) == [self.add.s(2, 2), self.add.s(4, 4)]
+        assert [t.options for t in tasks] == [{}, {}]
+
+    def test_maybe_group_gives_group_options_to_tasks(self):
+        s1, s2 = self.add.s(2, 2), self.add.s(4, 4).set(queue='own')
+        g = group(s1, s2, app=self.app).set(
+            countdown=15, queue='q', task_id='gid', group_id='outer',
+        )
+        tasks = _maybe_group(g, self.app)
+        assert [t.options for t in tasks] == [
+            {'countdown': 15, 'queue': 'q'},
+            {'countdown': 15, 'queue': 'q'},
+        ]
+        # The signatures in the group are left as they were.
+        assert s1.options == {}
+        assert s2.options == {'queue': 'own'}
+
+    def test_maybe_group_gives_group_options_to_lazy_tasks(self):
+        g = group((self.add.s(i, i) for i in range(3)), app=self.app)
+        g.set(countdown=15)
+        tasks = _maybe_group(g, self.app)
+        assert isinstance(tasks, _regen)
+        assert [t.options.get('countdown') for t in tasks] == [15, 15, 15]
+
+    def test_maybe_group_gives_group_options_to_nested_group_tasks(self):
+        inner = group(self.add.s(1, 1), self.add.s(2, 2).set(queue='own'))
+        g = group(inner, self.add.s(3, 3), app=self.app).set(queue='q')
+        tasks = _maybe_group(g, self.app)
+        assert isinstance(tasks[0], group)
+        assert [t.options for t in tasks[0].tasks] == [
+            {'queue': 'q'}, {'queue': 'q'},
+        ]
+        assert tasks[1].options == {'queue': 'q'}
+        # The nested group is left as it was.
+        assert [t.options for t in inner.tasks] == [{}, {'queue': 'own'}]
+
     def test_apply(self):
         x = group([self.add.s(4, 4), self.add.s(8, 8)])
         res = x.apply()
@@ -2660,6 +2884,60 @@ class test_chord(CanvasCase):
                 assert apply_call.kwargs.get(key) == value
         # chord.unlock retries keep their own default countdown
         assert mock_apply_chord.call_args.kwargs.get("countdown") == 1
+
+    @pytest.mark.parametrize("make_canvas", [
+        lambda header, body: chord(header, body),
+        lambda header, body: header | body,
+    ], ids=["chord", "group | task"])
+    def test_header_group_options_reach_header_tasks(self, make_canvas):
+        header = group(self.add.s(1, 2), self.add.s(3, 4), app=self.app)
+        canvas = make_canvas(header.set(countdown=15, queue='q'), self.mul.s(2))
+        sent = []
+
+        def capture(sig, *args, **kwargs):
+            sent.append({**sig.options, **kwargs})
+            return Mock(id=sig.id)
+
+        with patch.object(self.app.backend, "apply_chord"), patch(
+            "celery.canvas.Signature.apply_async", autospec=True,
+            side_effect=capture,
+        ):
+            canvas.apply_async()
+        assert [(o.get('countdown'), o.get('queue')) for o in sent] == [
+            (15, 'q'), (15, 'q'),
+        ]
+
+    @pytest.mark.parametrize("make_header", [
+        lambda s: group(s(1), s(2)),
+        lambda s: group([group(s(1), s(2))]),
+        lambda s: group([group([group(s(1)), s(2)])]),
+        lambda s: group([group(s(1)), chain(s(2), s(3))]),
+    ], ids=["flat", "nested group", "deeply nested", "group and chain"])
+    def test_header_group_options_match_group_apply_async(self, make_header):
+        sent = []
+
+        def capture(sig, *args, **kwargs):
+            opts = {**sig.options, **kwargs}
+            sent.append((sig.args, opts.get('countdown'), opts.get('queue')))
+            return Mock(id=sig.id)
+
+        def send(canvas):
+            sent.clear()
+            with patch.object(self.app.backend, "apply_chord"), patch(
+                "celery.canvas.Signature.apply_async", autospec=True,
+                side_effect=capture,
+            ):
+                canvas.apply_async()
+            return sorted(sent)
+
+        def header():
+            return make_header(
+                lambda i: self.add.s(i, i).set(queue='own'),
+            ).set(countdown=15, queue='q')
+
+        expected = send(header())
+        assert all(o[1:] == (15, 'q') for o in expected)
+        assert send(chord(header(), self.mul.s(2))) == expected
 
     def test_group_body_does_not_take_the_header_id(self):
         res = chord(
