@@ -112,6 +112,15 @@ def self_termination_delay_timeout():
     sleep(4)
 
 
+@shared_task(bind=True, time_limit=2, acks_late=True, acks_on_timeout=False)
+def exceeds_time_limit_on_first_delivery(self):
+    """Exceeds its hard time limit on the first delivery, then returns."""
+    if not self.request.delivery_info.get("redelivered"):
+        sleep(4)
+        return "first delivery"
+    return "second delivery"
+
+
 @shared_task
 def self_termination_exhaust_memory():
     """Continuously allocates memory to simulate memory exhaustion."""
