@@ -597,10 +597,15 @@ class Request:
                  timeout, self.name, self.id)
         else:
             task_ready(self)
+            # A message that is requeued below runs the task again, so the
+            # task has not failed: store no result and run no failure hooks,
+            # as on_failure() does when it requeues.
+            requeue = self.task.acks_late and not self.task.acks_on_timeout
             # This is a special case where the task timeout handling is done during
             # the cold shutdown process.
             if not state.should_terminate:
                 error('Hard time limit (%ss) exceeded for %s[%s]', timeout, self.name, self.id)
+            if not state.should_terminate and not requeue:
                 # on_failure() may already have stored the failure, run the
                 # errbacks and sent task_failure/task-failed for this same hard
                 # limit; only skip those here. Task.on_failure and after_return

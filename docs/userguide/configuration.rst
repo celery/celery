@@ -718,6 +718,25 @@ Configuring this setting only applies to tasks that are
 acknowledged **after** they have been executed and only if
 :setting:`task_acks_late` is enabled.
 
+.. versionchanged:: 5.7.1
+
+    A task whose message is requeued after a hard time limit is no longer
+    stored as ``FAILURE`` for that run. Its errbacks,
+    :meth:`~celery.app.task.Task.on_failure` and
+    :meth:`~celery.app.task.Task.after_return` are not called, and the
+    :signal:`task_failure` signal and the ``task-failed`` event are not
+    sent. The task runs again, and that run stores the result. To get a
+    ``FAILURE`` for each run that exceeds its limit, leave this setting
+    enabled.
+
+.. note::
+
+    A task that exceeds its hard time limit on every run is requeued each
+    time. On RabbitMQ 4.0 and later, quorum queues drop a message (or
+    dead-letter it) after 20 redeliveries by default, and nothing is then
+    stored for the task. See :ref:`quorum-queues-delivery-limit` for
+    details.
+
 .. setting:: task_reject_on_worker_lost
 
 ``task_reject_on_worker_lost``
