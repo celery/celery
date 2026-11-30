@@ -153,7 +153,7 @@ def sleep_with_slow_ack(self, seconds: float = 60, ack_delay: float = 1):
     """
     from celery.worker.state import active_requests
 
-    (request,) = [r for r in active_requests if r.id == self.request.id]
+    (request,) = (r for r in active_requests if r.id == self.request.id)
     ack = request._on_ack
 
     def slow_ack(*args, **kwargs):
