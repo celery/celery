@@ -1491,8 +1491,29 @@ class BaseKeyValueStoreBackend(Backend):
         # Header entries can share a task id, and so a key.
         if self.implements_add:
             self._delete_keys(list(dict.fromkeys(
-                self._get_key_for_chord_part(group_id, result.id)
-                for result in deps.results)))
+                self._get_key_for_chord_part(group_id, task_id)
+                for task_id in self._chord_header_task_ids(deps))))
+
+    def _chord_header_task_ids(self, deps):
+        """Return the ids of the tasks that return to the chord.
+
+        A header entry is a group when a chain in the header ends in one:
+        the tasks of the group return to the chord, each with its own
+        result, and the group stores none.
+        """
+        def task_ids(results):
+            for result in results:
+                if isinstance(result, ResultSet):
+                    yield from task_ids(result.results)
+                else:
+                    yield result.id
+        return list(task_ids(deps.results))
+
+    def _chord_header_size(self, deps):
+        """Return the number of header tasks that return to the chord."""
+        # A group in the header is one entry, and each of its tasks returns.
+        return len(deps) + (
+            len(self._chord_header_task_ids(deps)) - len(deps.results))
 
     def _delete_keys(self, keys):
         for key in keys:
@@ -1513,7 +1534,7 @@ class BaseKeyValueStoreBackend(Backend):
 
         A missing result whose header returned was lost: fail the chord.
         """
-        missing = self._missing_results([r.id for r in deps.results])
+        missing = self._missing_results(self._chord_header_task_ids(deps))
         if missing and all(self._chord_keys_exist([
                 self._get_key_for_chord_part(request.group, task_id)
                 for task_id in missing])):
@@ -1767,7 +1788,7 @@ class BaseKeyValueStoreBackend(Backend):
         # to the number of dependencies we can see from the restored result
         size = request.chord.get("chord_size")
         if size is None:
-            size = len(deps)
+            size = self._chord_header_size(deps)
         if val > size and not self.implements_add:  # pragma: no cover
             logger.warning('Chord counter incremented too many times for %r',
                            gid)
@@ -1810,8 +1831,8 @@ class BaseKeyValueStoreBackend(Backend):
                 self._delete_chord_part_keys(gid, deps)
                 # The chord is done: give the header results back their
                 # normal lifetime.
-                for dep in deps.results:
-                    self.expire(self.get_key_for_task(dep.id), self.expires)
+                for task_id in self._chord_header_task_ids(deps):
+                    self.expire(self.get_key_for_task(task_id), self.expires)
         else:
             self.expire(key, self.chord_expires)
             # The last part joins every header result, so keep this one too.
