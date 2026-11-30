@@ -203,6 +203,14 @@ class test_Signature(CanvasCase):
 
         assert sig() == 11
 
+    def test_init_from_dict_preserves_kwargs_when_caller_mutates_dict(self):
+        d = {'task': self.add.name, 'args': (10,), 'kwargs': {'y': 1},
+             'options': {}, 'subtask_type': '', 'immutable': False}
+        sig = Signature(d, app=self.app)
+        d['kwargs']['y'] = 2
+
+        assert sig() == 11
+
     def test_call(self):
         x = Signature('foo', (1, 2), {'arg1': 33}, app=self.app)
         x.type = Mock(name='type')
@@ -477,6 +485,14 @@ class test_xmap_xstarmap(CanvasCase):
             assert repr(s)
 
     @pytest.mark.parametrize('attr', ['map', 'starmap'])
+    def test_init_preserves_it_when_caller_mutates_list(self, attr):
+        it = [1, 2, 3]
+        s = getattr(self.add, attr)(it)
+        it.append(4)
+
+        assert len(list(s['kwargs']['it'])) == 3
+
+    @pytest.mark.parametrize('attr', ['map', 'starmap'])
     def test_apply_async_uses_signature_options(self, attr):
         args = [(i, i) for i in range(3)]
         s = getattr(self.add, attr)(args)
@@ -548,6 +564,13 @@ class test_chunks(CanvasCase):
         d['subtask_type'] = "chunks_subclass"
         isinstance(chunks_subclass.from_dict(d), chunks_subclass)
         isinstance(chunks_subclass.from_dict(d).clone(), chunks_subclass)
+
+    def test_init_preserves_it_when_caller_mutates_list(self):
+        it = [1, 2, 3]
+        ch = self.add.chunks(it, 2)
+        it.append(4)
+
+        assert len(list(ch['kwargs']['it'])) == 3
 
     def test_apply_async_uses_signature_options(self):
         s = self.add.chunks(zip(range(100), range(100)), 10)
@@ -2231,6 +2254,20 @@ class test_group(CanvasCase):
     def test_repr_empty_group(self):
         x = group([])
         assert repr(x) == 'group(<empty>)'
+
+    def test_init_preserves_tasks_when_caller_mutates_list(self):
+        tasks = [self.add.s(1, 2), self.add.s(3, 4)]
+        g = group(tasks)
+        tasks.append(self.add.s(5, 6))
+
+        assert len(list(g.tasks)) == 2
+
+    def test_init_from_group_preserves_tasks_when_source_mutates(self):
+        g = group([self.add.s(1, 2), self.add.s(3, 4)])
+        g2 = group(g)
+        g.tasks.append(self.add.s(5, 6))
+
+        assert len(list(g2.tasks)) == 2
 
     def test_reverse(self):
         x = group([self.add.s(2, 2), self.add.s(4, 4)])
