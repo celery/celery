@@ -14,6 +14,9 @@ import pytest
 
 from celery import Celery, Task
 from celery.signals import task_failure
+from celery.utils.log import get_logger
+
+logger = get_logger(__name__)
 
 
 def _eager_app():
@@ -118,9 +121,9 @@ def test_eager_success_runs_after_return_once():
 
 if __name__ == '__main__':
     # Allow running these tests standalone for debugging.
-    print('Running eager failure handler integration tests...')
+    logger.info('Running eager failure handler integration tests...')
     test_eager_propagate_delay_runs_on_failure_and_after_return()
     test_eager_propagate_delay_runs_link_error_errback()
     test_eager_propagate_delay_fires_task_failure_signal()
     test_eager_success_runs_after_return_once()
-    print('Eager failure handler integration tests completed')
+    logger.info('Eager failure handler integration tests completed')
