@@ -11,7 +11,7 @@ import pytest
 from pytest_celery import RESULT_TIMEOUT, CeleryBackendCluster, CeleryTestSetup, MemcachedTestBackend
 
 from celery import Celery, states
-from celery.canvas import chord, group
+from celery.canvas import chain, chord, group
 from t.integration.tasks import add, identity, sleeping, tsum
 
 # Larger than the default memcached item size limit (1 MB).
@@ -38,6 +38,18 @@ class test_memcached_backend:
         sig = chord(header, tsum.s().set(queue=queue))
         res = sig.apply_async(queue=queue)
         assert res.get(timeout=RESULT_TIMEOUT) == sum(i + i for i in range(5))
+
+    def test_chord_with_a_header_chain_ending_in_a_group(self, celery_setup: CeleryTestSetup):
+        # The header entry of that chain is the group, and no result is
+        # stored under the id of a group.
+        queue = celery_setup.worker.worker_queue
+        header = [
+            chain(identity.si(1).set(queue=queue),
+                  group(identity.si(2).set(queue=queue), identity.si(3).set(queue=queue))),
+            identity.si(4).set(queue=queue),
+        ]
+        res = chord(header, identity.s().set(queue=queue)).apply_async(queue=queue)
+        assert res.get(timeout=RESULT_TIMEOUT) == [[2, 3], 4]
 
     def test_too_large_result_is_not_silently_dropped(self, celery_setup: CeleryTestSetup):
         queue = celery_setup.worker.worker_queue
