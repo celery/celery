@@ -14,7 +14,7 @@ from datetime import timezone as datetime_timezone
 from logging import LogRecord
 from pickle import dumps, loads
 from typing import Optional
-from unittest.mock import ANY, DEFAULT, MagicMock, Mock, patch
+from unittest.mock import ANY, DEFAULT, MagicMock, Mock, call, patch
 
 import pytest
 from kombu import Exchange, Queue
@@ -1897,6 +1897,42 @@ class test_App:
         self.app.start()
         mocked_celery.main.assert_called()
 
+    @patch('celery.app.base.maybe_patch_concurrency')
+    @patch('celery.bin.celery.celery')
+    def test_start_patches_concurrency_before_running(self, mocked_celery,
+                                                      mocked_patch):
+        # Issue #8168: the eventlet/gevent monkey patches must be applied
+        # before the command runs, or the pool never executes tasks.
+        argv = ['worker', '-P', 'gevent']
+        manager = Mock()
+        manager.attach_mock(mocked_patch, 'patch')
+        manager.attach_mock(mocked_celery.main, 'main')
+
+        self.app.start(argv)
+
+        assert manager.mock_calls == [
+            call.patch(argv),
+            call.main(args=argv, standalone_mode=False),
+        ]
+
+    @patch('celery.app.base.maybe_patch_concurrency')
+    @patch('celery.bin.celery.celery')
+    def test_start_multi_does_not_patch_concurrency(self, mocked_celery,
+                                                    mocked_patch):
+        self.app.start(['multi', 'start', 'w1', '-P', 'gevent'])
+
+        mocked_patch.assert_not_called()
+        mocked_celery.main.assert_called()
+
+    @patch('celery.app.base.maybe_patch_concurrency')
+    @patch('celery.bin.celery.celery')
+    def test_worker_main_patches_concurrency(self, mocked_celery,
+                                             mocked_patch):
+        argv = ['worker', '--pool=gevent', '-c', '4']
+        self.app.worker_main(argv)
+
+        mocked_patch.assert_called_once_with(argv)
+
     @pytest.mark.parametrize('url,expected_fields', [
         ('pyamqp://', {
             'hostname': 'localhost',
@@ -2118,6 +2154,13 @@ class test_App:
         self.app.amqp.send_task_message.assert_called_with(
             self.app.amqp.Producer(), 'foo',
             self.app.amqp.create_task_message())
+
+    def test_send_task_without_ignore_result_sends_none_header(self):
+        with self.app.producer_or_acquire() as producer:
+            with patch.object(producer, 'publish') as publish:
+                self.app.send_task('foo', producer=producer)
+
+        assert publish.call_args.kwargs['headers']['ignore_result'] is None
 
     @patch('celery.app.base.detect_quorum_queues', return_value=[False, ""])
     def test_send_task_honours_task_serializer(self, detect_quorum_queues):
@@ -2516,6 +2559,25 @@ class test_App:
         thread_oid = future.result()
         uuid.UUID(thread_oid)
         assert main_oid != thread_oid
+
+    def test_thread_oid_not_reused_with_thread_ident(self):
+        # The OS hands the ident of a finished thread to the next one,
+        # which must still get its own thread_oid (Issue #4039).
+        from concurrent.futures import ThreadPoolExecutor
+
+        def oids_in_new_thread():
+            with ThreadPoolExecutor(max_workers=1) as executor:
+                future = executor.submit(
+                    lambda: (self.app.thread_oid, self.app.thread_oid))
+            return future.result()
+
+        with patch('kombu.common.threading') as threading:
+            threading.get_ident.return_value = 1234
+            first = oids_in_new_thread()
+            second = oids_in_new_thread()
+        assert first[0] == first[1]
+        assert second[0] == second[1]
+        assert first[0] != second[0]
 
     def test_thread_backend_thread_safe(self):
         # Should share the backend object across threads
