@@ -20,6 +20,12 @@ Unreleased
   still can't store ``STARTED`` is requeued, with a warning, instead of being
   acknowledged without running. Before, such tasks were lost, and a result
   that failed to store was lost too (#8588).
+- The database result backend no longer fails to start when the database
+  is unreachable. Since 5.5, it creates its tables when it is set up
+  (:setting:`database_create_tables_at_setup`), so during a short outage a
+  client couldn't send tasks and a worker exited with "Unrecoverable error".
+  It now logs a warning and creates the tables when the database is first
+  used, as before 5.5 (#11189).
 
 - A task's errbacks no longer run beside a link or next chain step that was
   already sent (#10954). A prefork pool process now writes a marker on the
