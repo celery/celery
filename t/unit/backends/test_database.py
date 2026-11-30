@@ -594,6 +594,31 @@ class test_DatabaseBackend:
         inspect(engine).has_table("celery_taskmeta")
         inspect(engine).has_table("celery_tasksetmeta")
 
+    def test_table_creation_at_setup_waits_out_an_unreachable_database(self):
+        from sqlalchemy import inspect
+
+        from celery.backends.database import DatabaseError
+
+        self.app.conf.database_create_tables_at_setup = True
+        self.app.conf.result_backend_max_retries = 0
+        down = DatabaseError('connection refused', None, None)
+        with patch.object(SessionManager, 'prepare_models', side_effect=down), \
+                patch('celery.backends.database.logger') as logger:
+            tb = DatabaseBackend(self.uri, app=self.app)
+
+        logger.warning.assert_called_once()
+        assert not tb.session_manager.prepared
+        # The tables are created when the database is first used.
+        tb.store_result('setup-outage', 42, states.SUCCESS)
+        assert tb.get_task_meta('setup-outage', cache=False)['status'] == states.SUCCESS
+        assert inspect(tb.session_manager.get_engine(tb.url)).has_table('celery_taskmeta')
+
+    def test_table_creation_at_setup_raises_other_errors(self):
+        self.app.conf.database_create_tables_at_setup = True
+        with patch.object(SessionManager, 'prepare_models', side_effect=ValueError('bad')), \
+                pytest.raises(ValueError):
+            DatabaseBackend(self.uri, app=self.app)
+
     def test_missing_task_id_is_PENDING(self):
         tb = DatabaseBackend(self.uri, app=self.app)
         assert tb.get_state('xxx-does-not-exist') == states.PENDING
