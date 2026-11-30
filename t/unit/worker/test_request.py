@@ -2444,6 +2444,41 @@ class test_Request(RequestCase):
         job.reject(requeue=True)
         job.on_reject.assert_not_called()
 
+    def test_acknowledge_reject_race_delivers_once(self):
+        # https://github.com/celery/celery/issues/11140
+        import threading
+
+        for first, second in (
+            ('acknowledge', 'acknowledge'),
+            ('acknowledge', 'reject'),
+            ('reject', 'acknowledge'),
+        ):
+            job = self.xRequest(id=uuid())
+            job.send_event = Mock(name='send_event')
+            barrier = threading.Barrier(2)
+            deliveries = []
+
+            def hook(name):
+                def _hook(*args):
+                    deliveries.append(name)
+                    try:
+                        barrier.wait(timeout=5)
+                    except threading.BrokenBarrierError:
+                        pass
+                return _hook
+
+            job._on_ack = hook('ack')
+            job._on_reject = hook('reject')
+            threads = [
+                threading.Thread(target=getattr(job, first)),
+                threading.Thread(target=getattr(job, second)),
+            ]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(15)
+            assert len(deliveries) == 1
+
     def test_group(self):
         gid = uuid()
         job = self.xRequest(id=uuid(), group=gid)
