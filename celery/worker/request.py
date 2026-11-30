@@ -6,6 +6,7 @@ how tasks are executed.
 import logging
 import sys
 from datetime import datetime
+from threading import Lock
 from time import monotonic, time
 from weakref import ref
 
@@ -79,6 +80,11 @@ class Request:
     _apply_result = None
     _tzlocal = None
 
+    #: Guards the check-and-set on :attr:`acknowledged` so that
+    #: concurrent :meth:`acknowledge`/:meth:`reject` calls from
+    #: different threads cannot both deliver the ack/reject.
+    _delivery_lock = None
+
     #: Weak reference to the timer entry for this request's pending
     #: ETA/countdown callback, set by
     #: :mod:`celery.worker.strategy` when the request is scheduled so that
@@ -133,6 +139,7 @@ class Request:
         self._kwargsrepr = self._request_dict.get('kwargsrepr', '')
         self._on_ack = on_ack
         self._on_reject = on_reject
+        self._delivery_lock = Lock()
         self._hostname = hostname or gethostname()
         self._eventer = eventer
         self._connection_errors = connection_errors or ()
@@ -972,15 +979,17 @@ class Request:
 
     def acknowledge(self):
         """Acknowledge task."""
-        if not self.acknowledged:
-            self._on_ack(logger, self._connection_errors)
-            self.acknowledged = True
+        with self._delivery_lock:
+            if not self.acknowledged:
+                self._on_ack(logger, self._connection_errors)
+                self.acknowledged = True
 
     def reject(self, requeue=False):
-        if not self.acknowledged:
-            self._on_reject(logger, self._connection_errors, requeue)
-            self.acknowledged = True
-            self.send_event('task-rejected', requeue=requeue)
+        with self._delivery_lock:
+            if not self.acknowledged:
+                self._on_reject(logger, self._connection_errors, requeue)
+                self.acknowledged = True
+                self.send_event('task-rejected', requeue=requeue)
 
     def info(self, safe=False):
         return {
