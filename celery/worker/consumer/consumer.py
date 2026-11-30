@@ -404,13 +404,16 @@ class Consumer:
         # No slot is needed without a prefetch limit (value 0), and none is
         # taken past worker_eta_task_limit: QoS clamps that increment, and
         # giving back a slot that was never added would push the prefetch
-        # count below its baseline.
+        # count below its baseline.  There is no QoS to count against before
+        # the Tasks step starts.
         qos = self.qos
-        with qos._mutex:
-            request._holds_prefetch_slot = bool(qos.value) and (
-                qos.max_prefetch is None or qos.value < qos.max_prefetch)
-            if request._holds_prefetch_slot:
-                qos.increment_eventually()
+        request._holds_prefetch_slot = False
+        if qos is not None:
+            with qos._mutex:
+                request._holds_prefetch_slot = bool(qos.value) and (
+                    qos.max_prefetch is None or qos.value < qos.max_prefetch)
+                if request._holds_prefetch_slot:
+                    qos.increment_eventually()
         bucket.add((request, tokens))
         return self._schedule_bucket_request(bucket)
 
