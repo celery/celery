@@ -911,6 +911,29 @@ They do not delay the body callback, and they do not change the
 ``chord_unlock`` retry interval (that remains the ``countdown`` argument of
 :meth:`~celery.chord.run`).
 
+On backends without native chord support the body is dispatched by the
+``celery.chord_unlock`` task. If a worker is lost after dispatching the
+body but before acknowledging the task (with :setting:`task_acks_late`),
+the broker redelivers ``chord_unlock``. To stop the redelivered copy from
+dispatching the body a second time, the backend first records a dispatch
+claim under the synthetic result id ``chord-unlock-claim-<group_id>``, and
+only the copy holding the claim finishes the chord.
+
+A claim is leased: if the worker holding it has not finished within
+``chord_unlock_claim_lease`` seconds (a result backend attribute,
+60 seconds by default), the claim counts as abandoned and a redelivered
+``chord_unlock`` may take it over and finish the chord. The trade-off is
+deliberate: a worker killed while it holds the claim delays the body by
+up to the lease, where the body used to be dispatched again almost
+immediately. Each chord also leaves one extra stored result (the claim)
+until results expire.
+
+The database backend decides claims and lease takeovers atomically.
+Backends without such a primitive, such as the filesystem backend, use
+the base read-after-write claim instead: each copy stores its claim and
+reads it back, and a copy whose token is no longer the stored one treats
+the chord as already claimed by another copy.
+
 Let's calculate the sum of the expression
 :math:`1 + 1 + 2 + 2 + 3 + 3 ... n + n` up to a hundred digits.
 
@@ -1036,6 +1059,26 @@ or errbacks just once if any task in the chord header or body fails.
 This behavior can be manipulated to allow error handling of the chord header
 using the :setting:`task_allow_error_cb_on_chord_header` flag.
 Enabling this flag will cause the chord header to invoke the errback for the body (default behavior) *and* any task in the chord's header that fails.
+
+.. versionchanged:: 5.7
+
+    You can also pass ``link`` and ``link_error`` to ``chord.apply_async()``.
+    ``link`` is linked to the body the same way ``chord.link()`` links it.
+    ``link_error`` is added to the body's options or, when the body is a
+    group, to each of its tasks, the same way ``chord.link_error()`` links
+    it, so the tasks keep their own errbacks. If the group has its own
+    ``link_error``, which replaces those of its tasks when it runs, it's
+    added there instead, and runs wherever the group's own errbacks run.
+    The :setting:`task_allow_error_cb_on_chord_header` setting doesn't
+    apply to ``link_error``, so an errback passed this way isn't added to
+    the header tasks. Previously, passing them raised :exc:`TypeError`.
+
+    When a header task fails and the body is a group, each task of the
+    group now calls its own errbacks as well as those of the group, each
+    errback once, so an errback linked with ``chord.link_error()`` or
+    passed as ``link_error`` runs once for each task of the group. A chord
+    in the group calls those of its body, and a chain those linked to the
+    chain itself.
 
 .. _chord-important-notes:
 
