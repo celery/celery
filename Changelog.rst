@@ -12,6 +12,15 @@ an overview of what's new in Celery 5.7.0.
 Unreleased
 ==========
 
+- A worker no longer loses ``acks_late`` tasks during a short result backend
+  outage. While a task runs, a pool process now retries storing its state
+  (``STARTED``, the result or the failure) for up to 20 seconds, stopping a
+  second before the task's time limit, when the error is one the backend
+  reports as safe to retry. A task with :setting:`task_track_started` that
+  still can't store ``STARTED`` is requeued, with a warning, instead of being
+  acknowledged without running. Before, such tasks were lost, and a result
+  that failed to store was lost too (#8588).
+
 - When a pool child is lost after publishing a task's link or next chain step
   but before storing ``SUCCESS``, the parent now promotes a short-lived
   callbacks-sent marker to ``SUCCESS`` instead of recording ``FAILURE`` and
