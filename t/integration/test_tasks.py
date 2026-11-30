@@ -10,6 +10,8 @@ import pytest
 
 import celery
 from celery import chain, chord, group
+from celery.app.routes import Router
+from celery.backends.base import SyncBackendMixin
 from celery.canvas import StampingVisitor
 from celery.signals import before_task_publish, task_received
 from celery.utils.serialization import UnpickleableExceptionWrapper
@@ -17,12 +19,13 @@ from celery.worker import state as worker_state
 
 from .conftest import TEST_BACKEND, get_active_redis_channels, get_redis_connection
 from .tasks import (AddParameterModel, ClassBasedAutoRetryTask, ExpectedException, add, add_ignore_result,
-                    add_not_typed, add_pydantic, add_pydantic_string_annotations, fail, fail_unpickleable,
-                    print_unicode, record_replaced_task_nesting, reject_then_succeed, reject_without_requeue, retry,
-                    retry_once, retry_once_headers, retry_once_priority, retry_unpickleable,
-                    retry_with_args_after_kwargs, retry_with_kwargs_after_args, return_properties,
-                    return_request_time_limits, second_order_replace1, sleeping,
-                    soft_time_limit_must_exceed_time_limit, task_with_declared_time_limits)
+                    add_not_typed, add_pydantic, add_pydantic_string_annotations, add_with_result, fail,
+                    fail_unpickleable, print_unicode, record_replaced_task_nesting, reject_then_succeed,
+                    reject_without_requeue, retry, retry_once, retry_once_headers, retry_once_ignore_result,
+                    retry_once_priority, retry_once_with_result, retry_unpickleable, retry_with_args_after_kwargs,
+                    retry_with_kwargs_after_args, return_properties, return_request_time_limits,
+                    second_order_replace1, sleeping, soft_time_limit_must_exceed_time_limit,
+                    task_with_declared_time_limits)
 
 TIMEOUT = 10
 
@@ -160,6 +163,32 @@ class test_tasks:
         time.sleep(1)
         assert result.result is None
 
+    def test_send_task_without_ignore_result_uses_task_ignore_result(self, app, manager):
+        result = app.send_task(add_ignore_result.name, args=(1, 2))
+
+        def assert_completed():
+            assert result.id in worker_state.successful_requests
+
+        manager.wait_for(assert_completed, catch=(AssertionError,))
+        meta = app.backend.get_task_meta(result.id)
+
+        assert add_ignore_result.ignore_result is True
+        assert meta['status'] == celery.states.PENDING
+        assert meta['result'] is None
+
+    def test_send_task_without_ignore_result_stores_result(self, app, manager):
+        result = app.send_task(add_with_result.name, args=(1, 2))
+
+        def assert_completed():
+            assert result.id in worker_state.successful_requests
+
+        manager.wait_for(assert_completed, catch=(AssertionError,))
+        meta = app.backend.get_task_meta(result.id)
+
+        assert add_with_result.ignore_result is False
+        assert meta['status'] == celery.states.SUCCESS
+        assert meta['result'] == 3
+
     @flaky
     def test_reject_without_requeue_stores_failure(self, manager):
         result = reject_without_requeue.delay()
@@ -229,6 +258,44 @@ class test_tasks:
         result = sleeping.delay(10)
         with pytest.raises(celery.exceptions.TimeoutError):
             result.get(timeout=5)
+
+    def test_wait_for_timeout_with_slow_backend(self, manager, monkeypatch):
+        """A slow backend poll must count against the wait_for timeout (#11111).
+
+        The fake clock advances 0.5s inside counting_get_task_meta, so
+        each poll costs 0.5s against a 1s timeout: the wait must raise
+        after exactly 2 polls. Without the fix the poll time is ignored
+        and the wait only times out after 6 polls (one per 0.2s sleep).
+        Advancing the clock in the mocked backend call, rather than on
+        every monotonic() call, keeps the test independent of how the
+        implementation reads the clock. The poll-interval sleep is
+        patched out too, so the test never really sleeps. Everything
+        else (real backend, real round-trip) is live. wait_for is called
+        directly: AsyncResult.get() takes the async consumer path on
+        backends that have one, which never polls. Skipped on backends
+        without a polling wait_for (e.g. redis, rpc).
+        """
+        backend = manager.app.backend
+        if not isinstance(backend, SyncBackendMixin):
+            raise pytest.skip('Backend has no polling wait_for')
+        polls = []
+        orig_get_task_meta = backend.get_task_meta
+        clock = [0.0]
+
+        def counting_get_task_meta(*args, **kwargs):
+            polls.append(1)
+            clock[0] += 0.5
+            return orig_get_task_meta(*args, **kwargs)
+
+        def fake_monotonic():
+            return clock[0]
+
+        monkeypatch.setattr(backend, 'get_task_meta', counting_get_task_meta)
+        monkeypatch.setattr('celery.backends.base.monotonic', fake_monotonic)
+        monkeypatch.setattr('time.sleep', lambda s: None)
+        with pytest.raises(celery.exceptions.TimeoutError):
+            backend.wait_for(str(uuid4()), timeout=1, interval=0.2)
+        assert len(polls) == 2
 
     @pytest.mark.timeout(60)
     @flaky
@@ -613,14 +680,25 @@ class test_tasks:
         res = return_properties.apply_async(app_id="1234")
         assert res.get(timeout=TIMEOUT)["app_id"] == "1234"
 
-    @flaky
+    def test_router_fun__returned_dict_is_not_modified(self, manager):
+        # A router may return the same dict for every call, e.g. a value
+        # looked up in a settings mapping.
+        route = {'queue': 'celery'}
+        router = Router([lambda *args, **kwargs: route],
+                        manager.app.amqp.queues, app=manager.app)
+        first = return_properties.apply_async(router=router,
+                                              priority=7, expires=60)
+        second = return_properties.apply_async(router=router)
+        assert first.get(timeout=TIMEOUT)['priority'] == 7
+        properties = second.get(timeout=TIMEOUT)
+        assert not properties.get('priority')
+        assert 'expiration' not in properties
+        assert route == {'queue': 'celery'}
+
     def test_soft_time_limit_exceeding_time_limit(self):
 
         with pytest.raises(ValueError, match='soft_time_limit must be less than or equal to time_limit'):
-            result = soft_time_limit_must_exceed_time_limit.apply_async()
-            result.get(timeout=5)
-
-            assert result.status == 'FAILURE'
+            soft_time_limit_must_exceed_time_limit.apply_async()
 
     @flaky
     def test_request_time_limits_set_via_apply_async(self, manager):
@@ -806,6 +884,38 @@ class test_task_redis_result_backend:
 
         new_channels = [channel for channel in get_active_redis_channels() if channel not in channels_before_test]
         assert new_channels == []
+
+    def test_retry_preserves_ignore_result_false(self, manager):
+        # Explicitly request that the task result is not ignored.
+        result = retry_once_ignore_result.apply_async(ignore_result=False)
+
+        def assert_completed():
+            assert result.id in worker_state.successful_requests
+
+        try:
+            manager.wait_for(assert_completed, catch=(AssertionError,))
+            meta = result.backend.get_task_meta(result.id)
+
+            assert meta['status'] == celery.states.SUCCESS
+            assert meta['result'] == 1
+        finally:
+            result.forget()
+
+    def test_retry_preserves_ignore_result_true(self, manager):
+        # Explicitly request that the task result is ignored.
+        result = retry_once_with_result.apply_async(ignore_result=True)
+
+        def assert_completed():
+            assert result.id in worker_state.successful_requests
+
+        try:
+            manager.wait_for(assert_completed, catch=(AssertionError,))
+            meta = result.backend.get_task_meta(result.id)
+
+            assert meta['status'] == celery.states.PENDING
+            assert meta['result'] is None
+        finally:
+            result.forget()
 
     @flaky
     def test_asyncresult_forget_cancels_subscription(self, manager):

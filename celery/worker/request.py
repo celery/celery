@@ -18,8 +18,8 @@ from celery import current_app, signals, states
 from celery.app.task import Context
 from celery.app.trace import fast_trace_task, task_has_custom, trace_task, trace_task_ret
 from celery.concurrency.base import BasePool
-from celery.exceptions import (Ignore, InvalidTaskError, Reject, Retry, TaskRevokedError, Terminated,
-                               TimeLimitExceeded, WorkerLostError)
+from celery.exceptions import (BackendGetMetaError, Ignore, InvalidTaskError, Reject, Replaced, Retry,
+                               TaskRevokedError, Terminated, TimeLimitExceeded, WorkerLostError)
 from celery.platforms import signals as _signals
 from celery.utils.functional import maybe, maybe_list, noop
 from celery.utils.log import get_logger
@@ -74,14 +74,19 @@ class Request:
     time_limits = (None, None)
     _already_revoked = False
     _already_cancelled = False
+    _time_limit_failure_handled = False
     _terminate_on_ack = None
     _apply_result = None
     _tzlocal = None
 
-    #: Timer entry for this request's pending ETA/countdown callback, set by
+    #: Weak reference to the timer entry for this request's pending
+    #: ETA/countdown callback, set by
     #: :mod:`celery.worker.strategy` when the request is scheduled so that
     #: :meth:`celery.worker.consumer.Consumer.on_close` can cancel it on
-    #: connection loss.  ``None`` for requests without an ETA.
+    #: connection loss.  It must be a weak reference: the entry's args hold
+    #: this request, so a strong one would create a reference cycle that
+    #: keeps the request (and its message body) alive until a full GC run.
+    #: ``None`` for requests without an ETA.
     _eta_timer_entry = None
 
     if not IS_PYPY:  # pragma: no cover
@@ -361,17 +366,20 @@ class Request:
             raise TaskRevokedError(task_id)
 
         time_limit, soft_time_limit = self.time_limits
+        soft_timeout = soft_time_limit or task.soft_time_limit
+        timeout = time_limit or task.time_limit
         trace = fast_trace_task if self._app.use_fast_trace_task else trace_task_ret
         result = pool.apply_async(
             trace,
-            args=(self._type, task_id, self._request_dict, self._body,
-                  self._content_type, self._content_encoding),
+            args=(self._type, task_id,
+                  _with_time_limits(self._request_dict, pool, timeout, soft_timeout),
+                  self._body, self._content_type, self._content_encoding),
             accept_callback=self.on_accepted,
             timeout_callback=self.on_timeout,
             callback=self.on_success,
             error_callback=self.on_failure,
-            soft_timeout=soft_time_limit or task.soft_time_limit,
-            timeout=time_limit or task.time_limit,
+            soft_timeout=soft_timeout,
+            timeout=timeout,
             correlation_id=task_id,
         )
         # cannot create weakref to None
@@ -447,6 +455,55 @@ class Request:
         task_ready(self)
         self.send_event('task-cancelled')
 
+        if emit_retry and self.acknowledged:
+            # The message has already been acknowledged (the default
+            # early-ack case: on_accepted() acks when the task starts),
+            # so the broker will not redeliver it and nothing will run
+            # this task again.  Storing RETRY would claim otherwise and
+            # leave a caller waiting on the result until its timeout,
+            # so store a terminal FAILURE instead, as the worker-lost
+            # path does (#11079).  Unacknowledged requests keep the
+            # RETRY behaviour below: their message is redelivered, so
+            # the task really will run again (e.g. acks_late tasks
+            # cancelled on connection loss).
+            exc = WorkerLostError('cancelled by Celery')
+            self.task.backend.mark_as_failure(
+                self.id, exc, request=self._context,
+                store_result=self.store_errors,
+            )
+            # Like the other terminal-FAILURE paths in this file (the
+            # worker-lost branch of on_failure(), Reject(requeue=False),
+            # the hard time-limit path), fire the task_failure signal
+            # so that alerting (Sentry and similar) sees the failure.
+            # The RETRY branch this replaces fired on_retry/task_retry
+            # instead, but those do not apply here: the message is
+            # already acknowledged, so this task will never run again.
+            einfo = None
+            try:
+                try:
+                    raise exc
+                except WorkerLostError:
+                    einfo = ExceptionInfo()
+                # Temporarily add the context to the request stack so
+                # that the task_failure handlers can access it.
+                self.task.request_stack.push(self._context)
+                try:
+                    signals.task_failure.send(
+                        sender=self.task, task_id=self.id, exception=exc,
+                        args=self.args, kwargs=self.kwargs,
+                        traceback=einfo.traceback, einfo=einfo,
+                    )
+                finally:
+                    self.task.request_stack.pop()
+            finally:
+                # Break the exc -> traceback -> frame reference cycle
+                # so this frame can be garbage-collected promptly.
+                if einfo is not None:
+                    del einfo
+                exc.__traceback__ = None
+            self._already_cancelled = True
+            return
+
         if emit_retry:
             reason = 'cancelled by Celery'
             exc = Retry(message=reason)
@@ -488,7 +545,9 @@ class Request:
             for stamp in self.stamped_headers:
                 if stamp in revoked_stamps:
                     revoked_header = revoked_stamps[stamp]
-                    stamped_header = self._message.headers['stamps'][stamp]
+                    stamped_header = self.stamps.get(stamp)
+                    if stamped_header is None:
+                        continue
 
                     if isinstance(stamped_header, (list, tuple)):
                         for stamped_value in stamped_header:
@@ -502,7 +561,8 @@ class Request:
                             stamped_header == revoked_header,  # When the header is a single set value
                         ])
                         revoking_header = {stamp: stamped_header}
-                    break
+                    if revoked_by_header:
+                        break
 
         if any((expired, revoked_by_id, revoked_by_header)):
             log_msg = 'Discarding revoked task: %s[%s]'
@@ -540,16 +600,27 @@ class Request:
                  timeout, self.name, self.id)
         else:
             task_ready(self)
+            # A message that is requeued below runs the task again, so the
+            # task has not failed: store no result and run no failure hooks,
+            # as on_failure() does when it requeues.
+            requeue = self.task.acks_late and not self.task.acks_on_timeout
             # This is a special case where the task timeout handling is done during
             # the cold shutdown process.
             if not state.should_terminate:
                 error('Hard time limit (%ss) exceeded for %s[%s]', timeout, self.name, self.id)
+            if not state.should_terminate and not requeue:
+                # on_failure() may already have stored the failure, run the
+                # errbacks and sent task_failure/task-failed for this same hard
+                # limit; only skip those here. Task.on_failure and after_return
+                # are not called from Request.on_failure, so they still run.
+                already_handled = self._time_limit_failure_handled
                 exc = TimeLimitExceeded(timeout)
 
-                self.task.backend.mark_as_failure(
-                    self.id, exc, request=self._context,
-                    store_result=self.store_errors,
-                )
+                if not already_handled:
+                    self.task.backend.mark_as_failure(
+                        self.id, exc, request=self._context,
+                        store_result=self.store_errors,
+                    )
 
                 # Invoke the same failure hooks that a normal task failure
                 # triggers so that on_failure callbacks, errbacks, and
@@ -568,21 +639,22 @@ class Request:
                             states.FAILURE, exc, self.id, self.args, self.kwargs, None,
                         )
 
-                    signals.task_failure.send(
-                        sender=self.task,
-                        task_id=self.id,
-                        exception=exc,
-                        args=self.args,
-                        kwargs=self.kwargs,
-                        traceback=exc.__traceback__,
-                        einfo=einfo,
-                    )
+                    if not already_handled:
+                        signals.task_failure.send(
+                            sender=self.task,
+                            task_id=self.id,
+                            exception=exc,
+                            args=self.args,
+                            kwargs=self.kwargs,
+                            traceback=exc.__traceback__,
+                            einfo=einfo,
+                        )
 
-                    self.send_event(
-                        'task-failed',
-                        exception=safe_repr(get_pickled_exception(einfo.exception)),
-                        traceback=einfo.traceback,
-                    )
+                        self.send_event(
+                            'task-failed',
+                            exception=safe_repr(get_pickled_exception(einfo.exception)),
+                            traceback=einfo.traceback,
+                        )
                 finally:
                     # Break the exc → traceback → frame reference cycle
                     # (this frame's own `exc` local points at exc, and
@@ -699,12 +771,22 @@ class Request:
                     )
             return self.reject(requeue=exc.requeue)
         elif isinstance(exc, Ignore):
+            if not isinstance(exc, Replaced):
+                # A replaced task continues under the same id: its
+                # replacement sends the last event.
+                self.send_event('task-ignored')
             return self.acknowledge()
         elif isinstance(exc, Retry):
             return self.on_retry(exc_info)
 
         is_worker_lost = isinstance(exc, WorkerLostError)
-        if is_worker_lost and self._success_was_stored():
+
+        # _success_was_stored() returns the meta dictionary if the task
+        # already stored SUCCESS, or False otherwise. This allows us to reuse
+        # the fetched metadata below without a second backend round-trip.
+        success_meta = self._success_was_stored() if is_worker_lost else False
+
+        if success_meta:
             # The pool child stored SUCCESS and was lost afterwards, e.g. in
             # on_success, a task_postrun receiver or process_cleanup.
             # Recording a failure here would fire the errbacks and count a
@@ -713,11 +795,12 @@ class Request:
                  self.name, self.id, exc)
             if self.task.acks_late:
                 self.acknowledge()
+
             # Emit the success event so Flower/events.State do not stay STARTED.
-            try:
-                result = self.task.backend.get_result(self.id)
-            except Exception:  # pylint: disable=broad-except
-                result = None
+            # Reuse the metadata we just fetched instead of hitting the backend
+            # again from the worker's main process (which can be slow during
+            # an outage).
+            result = success_meta.get('result')
             self.send_event(
                 'task-succeeded',
                 result=saferepr(result, self.task.resultrepr_maxsize),
@@ -784,6 +867,13 @@ class Request:
             finally:
                 self.task.request_stack.pop()
 
+            if isinstance(exc, TimeLimitExceeded):
+                # A hard time limit makes the pool call on_timeout() for
+                # this same exception right after on_failure(); the failure
+                # handling above (backend store, errbacks, task_failure)
+                # must not run a second time there.
+                self._time_limit_failure_handled = True
+
         if send_failed_event:
             self.send_event(
                 'task-failed',
@@ -809,9 +899,12 @@ class Request:
                   self.task_name, self.id, send_exc, exc_info=True)
             return False
 
-        task.backend.mark_as_retry(
-            self.id, exc, exc_info.traceback, request=request,
-        )
+        # As Task.retry() does: an ignored result isn't stored, so the
+        # retried run wouldn't replace this RETRY with its outcome.
+        if self.store_errors:
+            task.backend.mark_as_retry(
+                self.id, exc, exc_info.traceback, request=request,
+            )
         if task.acks_late:
             self.acknowledge()
         self.send_event('task-retried',
@@ -840,8 +933,32 @@ class Request:
         as_uri = getattr(backend, 'as_uri', None)
         if callable(as_uri) and as_uri() == 'rpc://':
             return False
+
+        # Bounded retry: keep the retry for transient blips, but cap it at
+        # 3 attempts so a down backend can't block the worker's main process
+        # indefinitely. Respect a lower user-configured
+        # result_backend_max_retries via min(). Pass max_retries explicitly
+        # instead of mutating backend.max_retries, which is shared across
+        # threads when result_backend_thread_safe=True. The isinstance guard
+        # is only around the min() computation to tolerate Mock backends in
+        # tests (a non-numeric max_retries falls back to the 3-attempt cap).
+        configured_max_retries = backend.max_retries
+        if isinstance(configured_max_retries, (int, float)):
+            bounded_max_retries = min(configured_max_retries, 3)
+        else:
+            bounded_max_retries = 3
+
         try:
-            return backend.get_state(self.id) == states.SUCCESS
+            meta = backend._ensure_retryable(
+                backend._get_task_meta_for,
+                fallback_exc=BackendGetMetaError,
+                fallback_msg="failed to get meta",
+                task_id=self.id,
+                max_retries=bounded_max_retries,
+            )
+            if meta['status'] == states.SUCCESS:
+                return meta
+            return False
         except Exception:  # pylint: disable=broad-except
             # No backend, or it can't be reached: keep the failure handling.
             return False
@@ -949,6 +1066,41 @@ class Request:
         return self._request_dict.get('group_index')
 
 
+def _first_time_limit(*limits):
+    for limit in limits:
+        if isinstance(limit, (int, float)) and not isinstance(limit, bool) and limit > 0:
+            return limit
+
+
+def _with_time_limits(request_dict, pool, timeout, soft_timeout):
+    """Return the request to trace, with the time limits the pool enforces.
+
+    The tracer stops waiting for the result backend before a limit, so the
+    task can still be requeued. It can't tell which limits the pool enforces,
+    and it doesn't know the worker's own
+    :option:`--time-limit <celery worker --time-limit>` and
+    :option:`--soft-time-limit <celery worker --soft-time-limit>`, which the
+    pool gives a task without one. The limits travel on a copy: they must not
+    become a header of this request, which a retry would publish.
+    """
+    hard = soft = None
+    billiard_pool = getattr(pool, '_pool', None)
+    if hasattr(billiard_pool, 'soft_timeout'):
+        # prefork enforces both limits.
+        hard = _first_time_limit(timeout, getattr(billiard_pool, 'timeout', None))
+        soft = _first_time_limit(soft_timeout, billiard_pool.soft_timeout)
+    elif hasattr(pool, 'timeout'):
+        # gevent enforces the hard one. The other pools enforce neither.
+        hard = _first_time_limit(timeout, pool.timeout)
+    if hard or soft:
+        return dict(request_dict, _time_limits=(hard, soft))
+    if '_time_limits' in request_dict:
+        # Only this worker says which limits it enforces.
+        return {key: value for key, value in request_dict.items()
+                if key != '_time_limits'}
+    return request_dict
+
+
 def create_request_cls(base, task, pool, hostname, eventer,
                        ref=ref, revoked_tasks=revoked_tasks,
                        task_ready=task_ready, trace=None, app=current_app):
@@ -969,16 +1121,19 @@ def create_request_cls(base, task, pool, hostname, eventer,
                 raise TaskRevokedError(task_id)
 
             time_limit, soft_time_limit = self.time_limits
+            soft_timeout = soft_time_limit or default_soft_time_limit
+            timeout = time_limit or default_time_limit
             result = apply_async(
                 trace,
-                args=(self.type, task_id, self.request_dict, self.body,
-                      self.content_type, self.content_encoding),
+                args=(self.type, task_id,
+                      _with_time_limits(self.request_dict, pool, timeout, soft_timeout),
+                      self.body, self.content_type, self.content_encoding),
                 accept_callback=self.on_accepted,
                 timeout_callback=self.on_timeout,
                 callback=self.on_success,
                 error_callback=self.on_failure,
-                soft_timeout=soft_time_limit or default_soft_time_limit,
-                timeout=time_limit or default_time_limit,
+                soft_timeout=soft_timeout,
+                timeout=timeout,
                 correlation_id=task_id,
             )
             # cannot create weakref to None
