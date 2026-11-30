@@ -3,8 +3,11 @@
 Pool implementation using :mod:`multiprocessing`.
 """
 import os
+import shutil
+import tempfile
 import threading
 import time
+from functools import partial
 
 from billiard import forking_enable, get_start_method, set_start_method
 from billiard.common import REMAP_SIGTERM, TERM_SIGNAME
@@ -44,12 +47,14 @@ warning, debug = logger.warning, logger.debug
 _process_hostname = None
 
 
-def process_initializer(app, hostname):
+def process_initializer(app, hostname, callbacks_marker_dir=None):
     """Pool child process initializer.
 
     Initialize the child pool process to ensure the correct
     app instance is used and things like logging works.
     """
+    # Where this process records that a task's link was sent (#10954).
+    trace.set_callbacks_marker_dir(callbacks_marker_dir)
     # Each running worker gets SIGKILL by OS when main process exits.
     platforms.set_pdeathsig('SIGKILL')
     _set_task_join_will_block(True)
@@ -98,6 +103,22 @@ def process_initializer(app, hostname):
     global _process_hostname
     _process_hostname = hostname
     signals.worker_process_init.send(sender=hostname)
+
+
+def _make_callbacks_marker_dir():
+    """Create the worker's private directory for callbacks-sent markers.
+
+    Prefer ``/dev/shm`` so a marker never touches a disk. Returns None if no
+    directory can be created, which turns the markers off.
+    """
+    shm = '/dev/shm'
+    base = shm if os.path.isdir(shm) and os.access(shm, os.W_OK) else None
+    try:
+        return tempfile.mkdtemp(prefix='celery-callbacks-', dir=base)
+    except OSError as exc:
+        warning('Cannot create a directory for callbacks-sent markers: %r',
+                exc)
+        return None
 
 
 def process_destructor(pid, exitcode):
@@ -154,6 +175,7 @@ class TaskPool(BasePool):
 
     uses_semaphore = True
     write_stats = None
+    _callbacks_marker_dir = None
 
     def on_start(self):
         if self.forking_enable:
@@ -179,8 +201,16 @@ class TaskPool(BasePool):
             self.app.conf.worker_proc_alive_timeout if self.app
             else None
         )
+        # Pool processes record there that a task's link was sent, so that
+        # on_failure() can tell after losing one (#10954).
+        self._remove_callbacks_marker_dir()
+        self._callbacks_marker_dir = _make_callbacks_marker_dir()
+        trace.set_callbacks_marker_dir(self._callbacks_marker_dir)
         P = self._pool = Pool(processes=self.limit,
-                              initializer=process_initializer,
+                              initializer=partial(
+                                  process_initializer,
+                                  callbacks_marker_dir=self._callbacks_marker_dir,
+                              ),
                               on_process_exit=process_destructor,
                               enable_timeouts=True,
                               synack=False,
@@ -267,12 +297,21 @@ class TaskPool(BasePool):
                 self._pool.join()
 
             self._pool = None
+        self._remove_callbacks_marker_dir()
 
     def on_terminate(self):
         """Force terminate the pool."""
         if self._pool is not None:
             self._pool.terminate()
             self._pool = None
+        self._remove_callbacks_marker_dir()
+
+    def _remove_callbacks_marker_dir(self):
+        path, self._callbacks_marker_dir = self._callbacks_marker_dir, None
+        if path is not None:
+            if trace._callbacks_marker_dir == path:
+                trace.set_callbacks_marker_dir(None)
+            shutil.rmtree(path, ignore_errors=True)
 
     def on_close(self):
         if self._pool is not None and self._pool._state == RUN:

@@ -16,7 +16,7 @@ from kombu.utils.objects import cached_property
 
 from celery import current_app, signals, states
 from celery.app.task import Context
-from celery.app.trace import fast_trace_task, task_has_custom, trace_task, trace_task_ret
+from celery.app.trace import fast_trace_task, pop_callbacks_marker, task_has_custom, trace_task, trace_task_ret
 from celery.concurrency.base import BasePool
 from celery.exceptions import (BackendGetMetaError, Ignore, InvalidTaskError, Reject, Replaced, Retry,
                                TaskRevokedError, Terminated, TimeLimitExceeded, WorkerLostError)
@@ -773,6 +773,9 @@ class Request:
             return self.on_retry(exc_info)
 
         is_worker_lost = isinstance(exc, WorkerLostError)
+        # A pool process that sent the task's link leaves a marker on this
+        # host until the result is stored. Remove it whatever happens next.
+        marker = pop_callbacks_marker(self.id) if is_worker_lost else None
 
         # _success_was_stored() returns the meta dictionary if the task
         # already stored SUCCESS, or False otherwise. This allows us to reuse
@@ -801,10 +804,9 @@ class Request:
             )
             return
 
-        if is_worker_lost and self._promote_callbacks_dispatched():
-            # Links/chain were published, then the child died before
-            # mark_as_done (#10954). Store SUCCESS from the marker and skip
-            # errbacks so the app does not see both outcomes.
+        if marker is not None and self._promote_callbacks_sent(marker):
+            # The pool process sent the link or next chain step and was lost
+            # before storing the result (#10954).
             return
 
         max_retries_exceeded = False
@@ -962,66 +964,41 @@ class Request:
             # No backend, or it can't be reached: keep the failure handling.
             return False
 
-    def _promote_callbacks_dispatched(self):
-        """Store SUCCESS from the callbacks-sent marker (#10954).
+    def _promote_callbacks_sent(self, marker):
+        """Store SUCCESS for a task lost after its link was sent (#10954).
 
-        Returns True when the marker was found and failure handling should
-        stop (errbacks skipped, message acked when acks_late).
-
-        Lookup is a single attempt (no ``_ensure_retryable`` loop).
-        ``_success_was_stored`` already bounded-retried the backend, and a
-        second unbounded retry would hang the worker on a down backend
-        (#10957).
+        ``marker`` is what the pool process wrote with
+        :func:`~celery.app.trace.write_callbacks_marker` right after it
+        published the link or next chain step: the return value and the
+        children. The link will run, so recording FAILURE and calling the
+        errbacks would give the task both outcomes. Store what the pool
+        process was about to store instead.
         """
-        if self.ignore_result:
-            return False
         backend = self.task.backend
-        as_uri = getattr(backend, 'as_uri', None)
-        if callable(as_uri) and as_uri() == 'rpc://':
-            return False
-        key_fn = getattr(backend, 'callbacks_dispatched_key', None)
-        get_meta = getattr(backend, '_get_task_meta_for', None)
-        if not callable(key_fn) or not callable(get_meta):
-            return False
-        try:
-            meta = get_meta(key_fn(self.id))
-        except Exception:  # pylint: disable=broad-except
-            return False
-        # Real backends return a meta dict. Ignore other values so Mock
-        # backends in unit tests do not look like a found marker.
-        if not isinstance(meta, dict) or meta.get('status') != states.SUCCESS:
-            return False
-
-        result = meta.get('result')
-        children_tuples = meta.get('children') or []
-        # Rebuild request.children so mark_as_done persists the trail (#1936).
         context = self._context
-        if children_tuples and not getattr(context, 'children', None):
-            try:
-                context.children.extend(
-                    result_from_tuple(c, app=self.task.app)
-                    for c in children_tuples
-                )
-            except Exception:  # pylint: disable=broad-except
-                warn('Task %s[%s] could not restore children from marker',
-                     self.name, self.id, exc_info=True)
-
-        warn('Task %s[%s] published callbacks before the worker was lost; '
-             'storing SUCCESS from marker',
-             self.name, self.id)
         try:
-            backend.mark_as_done(
-                self.id, result, request=context, store_result=True,
+            meta = backend.decode(marker)
+            result = meta['result']
+            # Restore request.children so the stored result lists the link
+            # it published (#1936).
+            context.children.extend(
+                result_from_tuple(child, app=self.task.app)
+                for child in meta.get('children') or ()
             )
-            clear = getattr(backend, 'clear_callbacks_dispatched', None)
-            if callable(clear):
-                clear(self.id)
         except Exception:  # pylint: disable=broad-except
-            # Could not promote: fall through to normal WorkerLost failure.
-            error('Task %s[%s] failed to store SUCCESS from callbacks marker',
+            error('Task %s[%s] could not read its callbacks-sent marker',
                   self.name, self.id, exc_info=True)
             return False
 
+        warn('Task %s[%s] sent its callbacks before the worker was lost; '
+             'storing SUCCESS', self.name, self.id)
+        try:
+            backend.mark_as_done(self.id, result, request=context)
+        except Exception:  # pylint: disable=broad-except
+            # The link is out either way: don't call the errbacks, but say
+            # that the result is missing.
+            error('Task %s[%s] sent its callbacks but its result could not '
+                  'be stored', self.name, self.id, exc_info=True)
         if self.task.acks_late:
             self.acknowledge()
         self.send_event(

@@ -182,6 +182,22 @@ class test_process_initializer:
                 os.environ.pop('CELERY_LOG_FILE', None)
 
     @patch('celery.platforms.signals')
+    @patch('celery.concurrency.prefork.get_start_method', return_value='fork')
+    def test_process_initializer_sets_callbacks_marker_dir(
+            self, _get_start_method, _signals, set_mp_process_title, restore_logging):
+        from celery.app import trace
+        from celery.concurrency.prefork import process_initializer
+        with self.Celery(loader=self.Loader) as app:
+            app.conf = AttributeDict(DEFAULTS)
+            try:
+                process_initializer(app, 'awesome.worker.com', callbacks_marker_dir='/x/markers')
+                assert trace._callbacks_marker_dir == '/x/markers'
+                process_initializer(app, 'awesome.worker.com')
+                assert trace._callbacks_marker_dir is None
+            finally:
+                trace.set_callbacks_marker_dir(None)
+
+    @patch('celery.platforms.signals')
     @patch('celery.concurrency.prefork.get_start_method', return_value='spawn')
     def test_process_initializer_spawned_child(self, _get_start_method, _signals, set_mp_process_title,
                                                restore_logging):
@@ -1515,6 +1531,60 @@ class test_AsynPool:
 
 
 class test_TaskPool:
+
+    @pytest.fixture(autouse=True)
+    def callbacks_marker_base(self, tmp_path, monkeypatch):
+        # Keep the markers directory of every pool started here in tmp_path.
+        from celery.app import trace
+        monkeypatch.setattr(mp, '_make_callbacks_marker_dir',
+                            lambda: tempfile.mkdtemp(dir=tmp_path))
+        yield tmp_path
+        trace.set_callbacks_marker_dir(None)
+
+    def test_make_callbacks_marker_dir(self, monkeypatch):
+        monkeypatch.undo()
+        path = mp._make_callbacks_marker_dir()
+        try:
+            assert os.path.isdir(path)
+            assert os.stat(path).st_mode & 0o777 == 0o700
+        finally:
+            os.rmdir(path)
+
+    @patch('celery.concurrency.prefork.forking_enable')
+    def test_on_start_creates_callbacks_marker_dir(self, _forking_enable):
+        from celery.app import trace
+        app = Mock(conf=AttributeDict(DEFAULTS))
+        pool = TaskPool(4, app=app)
+        pool.BlockingPool = Mock()
+        pool.on_start()
+        path = pool._callbacks_marker_dir
+        try:
+            assert os.path.isdir(path)
+            assert trace._callbacks_marker_dir == path
+            initializer = pool.BlockingPool.call_args.kwargs['initializer']
+            assert initializer.func is mp.process_initializer
+            assert initializer.keywords == {'callbacks_marker_dir': path}
+        finally:
+            pool._pool = None
+            pool.on_stop()
+        assert not os.path.exists(path)
+        assert trace._callbacks_marker_dir is None
+        assert pool._callbacks_marker_dir is None
+
+    @patch('celery.concurrency.prefork.forking_enable')
+    def test_on_terminate_removes_callbacks_marker_dir(self, _forking_enable):
+        app = Mock(conf=AttributeDict(DEFAULTS))
+        pool = TaskPool(4, app=app)
+        pool.BlockingPool = Mock()
+        pool.on_start()
+        path = pool._callbacks_marker_dir
+        pool.on_terminate()
+        assert not os.path.exists(path)
+
+    def test_callbacks_marker_dir_creation_error(self, monkeypatch):
+        monkeypatch.undo()
+        with patch('celery.concurrency.prefork.tempfile.mkdtemp', side_effect=OSError('read-only')):
+            assert mp._make_callbacks_marker_dir() is None
 
     def test_start(self):
         pool = TaskPool(10)

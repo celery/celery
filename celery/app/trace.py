@@ -3,6 +3,7 @@
 This module defines how the task execution is traced:
 errors are recorded, handlers are applied and so on.
 """
+import hashlib
 import logging
 import os
 import sys
@@ -131,6 +132,81 @@ _STORE_RETRY_TIMEOUT = 20.0
 #: How long before a task's time limit that wait stops, so the task can still
 #: be requeued rather than interrupted.
 _STORE_RETRY_LIMIT_MARGIN = 1.0
+
+#: Private directory on the worker host for the callbacks-sent markers
+#: (#10954). The prefork pool sets it in the worker and in each pool process.
+#: It stays None elsewhere: only a lost pool process needs a marker.
+_callbacks_marker_dir = None
+
+
+def set_callbacks_marker_dir(path):
+    """Set the directory for callbacks-sent markers, or None to disable."""
+    global _callbacks_marker_dir
+    _callbacks_marker_dir = path
+
+
+def _callbacks_marker_path(task_id):
+    if _callbacks_marker_dir is None:
+        return None
+    # Task ids can be any string, so don't use them as file names directly.
+    name = hashlib.sha256(str(task_id).encode('utf-8')).hexdigest()
+    return os.path.join(_callbacks_marker_dir, name)
+
+
+def write_callbacks_marker(backend, task_id, retval, request):
+    """Record on the worker host that a task's link or chain step was sent.
+
+    The pool process writes this right after publishing and removes it once
+    the result is stored. If the pool process is lost in between, the worker
+    finds the marker in :meth:`Request.on_failure` and stores ``SUCCESS``
+    instead of ``FAILURE``, so the errback doesn't run beside the link.
+
+    It's a file write with no backend round trip, so the stretch where a
+    loss still runs both is as short as it can be. Returns the path, or
+    None if no marker was written. Failing to write it never fails the task.
+    """
+    path = _callbacks_marker_path(task_id)
+    if path is None:
+        return None
+    try:
+        payload = backend.encode({
+            'result': backend.prepare_value(retval),
+            'children': backend.current_task_children(request),
+        })
+        if isinstance(payload, str):
+            payload = payload.encode('utf-8')
+        tmp = f'{path}.{os.getpid()}.tmp'
+        with open(tmp, 'wb') as fh:
+            fh.write(payload)
+        os.replace(tmp, path)
+    except Exception:  # pylint: disable=broad-except
+        logger.debug('Could not write callbacks-sent marker for %s',
+                     task_id, exc_info=True)
+        return None
+    return path
+
+
+def remove_callbacks_marker(path):
+    """Remove a marker written by :func:`write_callbacks_marker`."""
+    if path is not None:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+
+
+def pop_callbacks_marker(task_id):
+    """Return and remove the marker payload for a task, or None."""
+    path = _callbacks_marker_path(task_id)
+    if path is None:
+        return None
+    try:
+        with open(path, 'rb') as fh:
+            payload = fh.read()
+    except OSError:
+        return None
+    remove_callbacks_marker(path)
+    return payload
 
 
 def info(fmt, context):
@@ -414,6 +490,13 @@ def build_tracer(name, task, loader=None, hostname=None, store_errors=True,
         )
         return I, R, I.state, I.retval
 
+    def on_error_after_callbacks(request, exc, links_sent):
+        if links_sent:
+            # The link and the next chain step are out and will run: record
+            # the failure, but don't fail the chain or call the errbacks.
+            request.chain = None
+        return on_error(request, exc, call_errbacks=not links_sent)
+
     def _dispatch_callbacks_and_chain(
         retval, callbacks, chain, parent_id, root_id, priority,
     ):
@@ -477,6 +560,8 @@ def build_tracer(name, task, loader=None, hostname=None, store_errors=True,
         # the rest of the variables, so breaking PEP8 is worth it ;)
         R = I = T = Rstr = retval = state = None
         task_request = None
+        # True once a link or next chain step was actually published.
+        links_sent = False
         time_start = monotonic()
         try:
             try:
@@ -620,17 +705,13 @@ def build_tracer(name, task, loader=None, hostname=None, store_errors=True,
                 else:
                     callbacks_sent = False
                     try:
-                        # Callbacks must run before the result is stored so
-                        # result.children is populated (#1936). groups are
-                        # called inline and will store trail separately, so
-                        # need to call them separately so that the trail's
-                        # not added multiple times :(
-                        #
-                        # After publishing, mark that callbacks were sent so
-                        # Request.on_failure can store SUCCESS instead of
-                        # FAILURE if the pool child is lost before
-                        # mark_as_done (#10954). Main's publish-then-store
-                        # order is kept so a lost child never drops a link.
+                        # callback tasks must be applied before the result is
+                        # stored, so that result.children is populated.
+
+                        # groups are called inline and will store trail
+                        # separately, so need to call them separately
+                        # so that the trail's not added multiple times :(
+                        # (Issue #1936)
                         _dispatch_callbacks_and_chain(
                             retval, task.request.callbacks,
                             task_request.chain,
@@ -638,20 +719,31 @@ def build_tracer(name, task, loader=None, hostname=None, store_errors=True,
                             priority=task_priority,
                         )
                         callbacks_sent = True
-                        if ((task_request.callbacks or task_request.chain)
-                                and not task_request.ignore_result):
-                            task.backend.mark_callbacks_dispatched(
-                                uuid, retval, task_request,
+                        links_sent = bool(task.request.callbacks
+                                          or task_request.chain)
+                        # If the pool process is lost before the result is
+                        # stored, this marker tells the worker the link
+                        # went out (#10954).
+                        marker = None
+                        if links_sent and not eager:
+                            marker = write_callbacks_marker(
+                                task.backend, uuid, retval, task_request,
                             )
-                        task.backend.mark_as_done(
-                            uuid, retval, task_request, publish_result,
-                        )
-                        if (task_request.callbacks or task_request.chain):
-                            task.backend.clear_callbacks_dispatched(uuid)
+                        try:
+                            task.backend.mark_as_done(
+                                uuid, retval, task_request, publish_result,
+                            )
+                        except Exception:
+                            remove_callbacks_marker(marker)
+                            raise
+                        # Kept on SystemExit and the like: this process is
+                        # going away and the worker should find it.
+                        remove_callbacks_marker(marker)
                     except (EncodeError, OperationalError) as exc:
                         if callbacks_sent and isinstance(exc, OperationalError):
                             raise
-                        I, R, state, retval = on_error(task_request, exc)
+                        I, R, state, retval = on_error_after_callbacks(
+                            task_request, exc, links_sent)
                         # MEMORY LEAK FIX: Clear traceback frames to prevent memory retention (Issue #8882)
                         traceback_clear(exc)
                     else:
@@ -735,7 +827,8 @@ def build_tracer(name, task, loader=None, hostname=None, store_errors=True,
                 raise
             R = report_internal_error(task, exc)
             if task_request is not None:
-                I, _, _, _ = on_error(task_request, exc)
+                I, _, _, _ = on_error_after_callbacks(
+                    task_request, exc, links_sent)
         return trace_ok_t(R, I, T, Rstr)
 
     store_retry_timeout = None if eager else _STORE_RETRY_TIMEOUT

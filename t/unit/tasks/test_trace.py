@@ -1,3 +1,4 @@
+import os
 import pickle
 from unittest.mock import ANY, Mock, PropertyMock, patch
 from uuid import uuid4
@@ -8,6 +9,7 @@ from kombu.exceptions import EncodeError, OperationalError
 
 from celery import group, signals, states, uuid
 from celery.app.amqp import _callback_publish_retry
+from celery.app import trace as trace_module
 from celery.app.task import Context
 from celery.app.trace import (TraceInfo, build_tracer, fast_trace_task, get_log_policy, get_task_name,
                               log_policy_expected, log_policy_ignore, log_policy_internal, log_policy_reject,
@@ -20,6 +22,13 @@ from celery.result import AsyncResult
 from celery.states import PENDING
 from celery.worker.state import successful_requests
 from t.unit.utils.test_dispatcher import garbage_collect
+
+
+@pytest.fixture
+def callbacks_marker_dir(tmp_path):
+    trace_module.set_callbacks_marker_dir(str(tmp_path))
+    yield str(tmp_path)
+    trace_module.set_callbacks_marker_dir(None)
 
 
 def trace(
@@ -188,6 +197,63 @@ class test_trace(TraceCase):
             internal_error.assert_not_called()
             add.after_return.assert_called_once_with(states.FAILURE, ANY, task_id, (2, 2), {}, None)
 
+    @pytest.mark.parametrize('dispatch', ['callbacks', 'chain'])
+    @pytest.mark.parametrize('error', [EncodeError, OperationalError])
+    def test_result_write_error_after_callbacks_leaves_them_running(self, dispatch, error):
+        # The link and the next chain step are sent and will run, so the
+        # failure must not also call the errbacks or fail the next step.
+        @self.app.task(shared=False)
+        def link(value):
+            return value
+
+        @self.app.task(shared=False)
+        def errback(request, exc, traceback):
+            pass
+
+        task_id, sig = uuid(), link.s().set(task_id=uuid())
+        backend = self.add.backend
+        with patch.object(sig, 'apply_async') as apply_async, \
+                patch.object(backend, 'mark_as_done', side_effect=error('store failed')), \
+                patch.object(backend, '_call_task_errbacks') as call_errbacks:
+            _, info, _ = self.trace(
+                self.add, (2, 2), {},
+                request={'id': task_id, dispatch: [sig], 'errbacks': [errback.s()]},
+                task_id=task_id, eager=False,
+            )
+        apply_async.assert_called_once()
+        assert info.state == states.FAILURE
+        assert backend.get_state(task_id) == states.FAILURE
+        call_errbacks.assert_not_called()
+        assert backend.get_state(sig.id) == states.PENDING
+
+    @pytest.mark.parametrize('error', [EncodeError, OperationalError])
+    def test_result_write_error_without_callbacks_calls_errbacks(self, error):
+        @self.app.task(shared=False)
+        def errback(request, exc, traceback):
+            pass
+
+        task_id = uuid()
+        backend = self.add.backend
+        with patch.object(backend, 'mark_as_done', side_effect=error('store failed')), \
+                patch.object(backend, '_call_task_errbacks') as call_errbacks:
+            _, info, _ = self.trace(
+                self.add, (2, 2), {}, request={'id': task_id, 'errbacks': [errback.s()]},
+                task_id=task_id, eager=False,
+            )
+        assert info.state == states.FAILURE
+        call_errbacks.assert_called_once()
+
+    def test_result_write_error_after_callbacks_removes_marker(self, callbacks_marker_dir):
+        @self.app.task(shared=False)
+        def link(value):
+            return value
+
+        sig = link.s()
+        with patch.object(sig, 'apply_async'), \
+                patch.object(self.add.backend, 'mark_as_done', side_effect=EncodeError('store failed')):
+            self.trace(self.add, (2, 2), {}, request={'id': 'id-1', 'callbacks': [sig]}, eager=False)
+        assert os.listdir(callbacks_marker_dir) == []
+
     def test_trace_successful(self):
         retval, info, _ = self.trace(self.add, (2, 2), {})
         assert info is None
@@ -209,58 +275,75 @@ class test_trace(TraceCase):
         self.trace(add_with_success, (2, 2), {})
         add_with_success.on_success.assert_called()
 
-    def test_trace_publishes_link_before_storing_success(self):
-        # #10954 / #1936: keep publish-then-store so children are populated
-        # and a lost child never drops the link. Mark callbacks dispatched
-        # between the two so on_failure can promote SUCCESS if needed.
-        order = []
-
-        @self.app.task(shared=False)
-        def add_parent(x, y):
-            return x + y
-
+    def test_trace_marks_link_sent_until_result_is_stored(self, callbacks_marker_dir):
+        # #10954: the marker exists from right after the link is sent until
+        # the result is stored, and the link still goes out first (#1936).
         @self.app.task(shared=False)
         def announce(result):
             return result
 
-        add_parent.backend = Mock(name='backend')
-        add_parent.backend.mark_as_done.side_effect = (
-            lambda *a, **k: order.append('mark_as_done')
-        )
-        add_parent.backend.mark_callbacks_dispatched.side_effect = (
-            lambda *a, **k: order.append('mark_callbacks_dispatched')
-        )
-        add_parent.backend.clear_callbacks_dispatched.side_effect = (
-            lambda *a, **k: order.append('clear_callbacks_dispatched')
-        )
-        add_parent.backend.process_cleanup = Mock()
+        sig, seen = announce.s(), []
+        backend = self.add.backend
+        real_mark_as_done = backend.mark_as_done
 
-        real_apply = announce.apply_async
+        def mark_as_done(*args, **kwargs):
+            seen.append(('store', os.listdir(callbacks_marker_dir)))
+            return real_mark_as_done(*args, **kwargs)
 
-        def tracking_apply(*a, **k):
-            order.append('link')
-            return real_apply(*a, **k)
+        with patch.object(sig, 'apply_async',
+                          side_effect=lambda *a, **k: seen.append(
+                              ('link', os.listdir(callbacks_marker_dir)))), \
+                patch.object(backend, 'mark_as_done', side_effect=mark_as_done):
+            self.trace(self.add, (2, 2), {}, request={'callbacks': [sig]}, eager=False)
+        assert [step for step, _ in seen] == ['link', 'store']
+        assert seen[0][1] == []
+        assert len(seen[1][1]) == 1
+        assert os.listdir(callbacks_marker_dir) == []
 
-        announce.apply_async = tracking_apply
+    def test_trace_without_link_writes_no_marker(self, callbacks_marker_dir):
+        with patch('celery.app.trace.write_callbacks_marker') as write:
+            self.trace(self.add, (2, 2), {}, eager=False)
+        write.assert_not_called()
+
+    def test_trace_eager_writes_no_marker(self, callbacks_marker_dir):
+        @self.app.task(shared=False)
+        def announce(result):
+            return result
+
+        with patch('celery.app.trace.write_callbacks_marker') as write:
+            self.trace(self.add, (2, 2), {}, request={'callbacks': [announce.s()]})
+        write.assert_not_called()
+
+    def test_callbacks_marker_write_error_does_not_fail_the_task(self, tmp_path):
+        @self.app.task(shared=False)
+        def announce(result):
+            return result
+
+        trace_module.set_callbacks_marker_dir(str(tmp_path / 'missing'))
         try:
-            self.trace(
-                add_parent, (2, 2), {},
-                request={'callbacks': [announce.s()]},
-                eager=False,
+            retval, info, _ = self.trace(
+                self.add, (2, 2), {}, request={'callbacks': [announce.s()]}, eager=False,
             )
         finally:
-            announce.apply_async = real_apply
+            trace_module.set_callbacks_marker_dir(None)
+        assert retval == 4
+        assert info is None
+        assert self.add.backend.get_state('id-1') == states.SUCCESS
 
-        assert 'link' in order
-        assert 'mark_callbacks_dispatched' in order
-        assert 'mark_as_done' in order
-        assert order.index('link') < order.index('mark_callbacks_dispatched')
-        assert order.index('mark_callbacks_dispatched') < order.index(
-            'mark_as_done'
-        )
-        assert order.index('mark_as_done') < order.index(
-            'clear_callbacks_dispatched'
-        )
+    def test_callbacks_marker_round_trip(self, callbacks_marker_dir):
+        context = Context()
+        context.children.append(self.app.AsyncResult('child-1'))
+        backend = self.add.backend
+        path = trace_module.write_callbacks_marker(backend, 'id-1', 4, context)
+        assert os.path.dirname(path) == callbacks_marker_dir
+        meta = backend.decode(trace_module.pop_callbacks_marker('id-1'))
+        assert meta['result'] == 4
+        assert len(meta['children']) == 1
+        assert trace_module.pop_callbacks_marker('id-1') is None
+
+    def test_callbacks_marker_disabled_without_directory(self):
+        assert trace_module.write_callbacks_marker(self.add.backend, 'id-1', 4, Context()) is None
+        assert trace_module.pop_callbacks_marker('id-1') is None
 
     def test_trace_stores_children_of_link(self):
         # #1936: the stored result lists the link it published.

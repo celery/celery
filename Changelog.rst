@@ -21,11 +21,13 @@ Unreleased
   acknowledged without running. Before, such tasks were lost, and a result
   that failed to store was lost too (#8588).
 
-- When a pool child is lost after publishing a task's link or next chain step
-  but before storing ``SUCCESS``, the parent now promotes a short-lived
-  callbacks-sent marker to ``SUCCESS`` instead of recording ``FAILURE`` and
-  running the errback beside the link (#10954). Publish-then-store order is
-  unchanged so ``result.children`` stays populated (#1936).
+- A task's errbacks no longer run beside a link or next chain step that was
+  already sent (#10954). A prefork pool process now writes a marker on the
+  worker host right after sending them, and if it's lost before storing the
+  result, the worker stores ``SUCCESS`` from the marker instead of
+  ``FAILURE``. A result that can't be stored after they were sent is still
+  recorded as ``FAILURE``, without calling the errbacks or failing the rest
+  of the chain.
 
 
 .. _version-5.7.0:
@@ -142,6 +144,7 @@ Testing
 
 * Assert exact task replacement nesting levels (`:ghpull:`10925`).
 * Run mock assertions inside ``pytest.raises`` (`:ghpull:`11004`).
+
 
 
 .. _version-5.7.0rc1:
