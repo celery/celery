@@ -4,6 +4,7 @@ import signal
 import socket
 from datetime import datetime, timedelta, timezone
 from time import monotonic, time
+from types import SimpleNamespace
 from unittest.mock import ANY, Mock, patch
 
 import pytest
@@ -13,6 +14,7 @@ from kombu.utils.encoding import from_utf8, safe_repr, safe_str
 from kombu.utils.uuid import uuid
 
 from celery import states
+from celery.app.task import Context
 from celery.app.trace import (TraceInfo, build_tracer, fast_trace_task, mro_lookup, reset_worker_optimizations,
                               setup_worker_optimizations, trace_task, trace_task_ret)
 from celery.backends.base import BaseDictBackend
@@ -2417,6 +2419,66 @@ class test_Request(RequestCase):
         assert args[2] == job.request_dict
         assert args[3] == job.message.body
 
+    @pytest.mark.parametrize('timeout,soft_timeout', [(8, None), (None, 5), (8, 5)])
+    def test_execute_using_pool_sends_the_pool_time_limits(self, timeout, soft_timeout):
+        # The worker's --time-limit and --soft-time-limit, which the pool
+        # gives a task without one: the tracer needs them to stop waiting
+        # for the result backend before the limit.
+        job = self.xRequest(id=uuid(), args=[4])
+        p = Mock()
+        p._pool = SimpleNamespace(timeout=timeout, soft_timeout=soft_timeout)
+        job.execute_using_pool(p)
+        request = p.apply_async.call_args[1]['args'][2]
+        assert request['_time_limits'] == (timeout, soft_timeout)
+        # They travel on a copy: in the request itself they would be a
+        # custom header, which a retry publishes.
+        assert '_time_limits' not in job.request_dict
+        assert Context(job.request_dict).headers is None
+
+    def test_execute_using_pool_sends_the_time_limit_of_a_gevent_pool(self):
+        job = self.xRequest(id=uuid(), args=[4])
+        p = Mock()
+        p._pool = object()
+        p.timeout = 8
+        job.execute_using_pool(p)
+        assert p.apply_async.call_args[1]['args'][2]['_time_limits'] == (8, None)
+
+    def test_execute_using_pool_sends_the_limits_of_the_task_first(self):
+        job = self.xRequest(id=uuid(), args=[4])
+        job.time_limits = (10, None)
+        p = Mock()
+        p._pool = SimpleNamespace(timeout=8, soft_timeout=5)
+        job.execute_using_pool(p)
+        assert p.apply_async.call_args[1]['args'][2]['_time_limits'] == (10, 5)
+
+    def test_execute_using_pool_without_time_limits(self):
+        job = self.xRequest(id=uuid(), args=[4])
+        p = Mock()
+        p._pool = SimpleNamespace(timeout=None, soft_timeout=None)
+        p.timeout = None
+        job.execute_using_pool(p)
+        assert p.apply_async.call_args[1]['args'][2] is job.request_dict
+
+    def test_execute_using_pool_sends_no_limit_a_pool_does_not_enforce(self):
+        # The threads, solo and eventlet pools enforce no time limit, and
+        # gevent enforces no soft one.
+        job = self.xRequest(id=uuid(), args=[4])
+        job.time_limits = (10, 5)
+        p = SimpleNamespace(apply_async=Mock(), _pool=object())
+        job.execute_using_pool(p)
+        assert p.apply_async.call_args[1]['args'][2] is job.request_dict
+        p.timeout = None
+        job.execute_using_pool(p)
+        assert p.apply_async.call_args[1]['args'][2]['_time_limits'] == (10, None)
+
+    def test_execute_using_pool_drops_time_limits_from_the_message(self):
+        # Only this worker says which limits it enforces.
+        job = self.xRequest(id=uuid(), args=[4])
+        job.request_dict['_time_limits'] = (1, 1)
+        p = Mock()
+        job.execute_using_pool(p)
+        assert '_time_limits' not in p.apply_async.call_args[1]['args'][2]
+
     def test_execute_using_pool_fast_trace_task(self):
         self.app.use_fast_trace_task = True
         tid = uuid()
@@ -2737,6 +2799,15 @@ class test_create_request_class(RequestCase):
         job.send_event.assert_called_with(
             'task-succeeded', result='foo', runtime=1.0,
         )
+
+    def test_execute_using_pool_sends_the_pool_time_limits(self):
+        self.pool._pool = SimpleNamespace(timeout=8, soft_timeout=5)
+        job = self.zRequest(id=uuid(), revoked_tasks=set(),
+                            ref=Mock(name='weakref.ref'))
+        job.execute_using_pool(self.pool)
+        request = self.pool.apply_async.call_args[1]['args'][2]
+        assert request['_time_limits'] == (8, 5)
+        assert '_time_limits' not in job.request_dict
 
     def test_execute_using_pool__revoked(self):
         tid = uuid()
