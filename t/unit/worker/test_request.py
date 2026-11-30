@@ -2605,6 +2605,23 @@ class test_Request(RequestCase):
             thread.join(15)
         assert deliveries == ['ack']
 
+    @pytest.mark.parametrize('method', ['acknowledge', 'reject'])
+    def test_failed_delivery_can_be_tried_again(self, method):
+        # An ack or reject that raises leaves the request unacknowledged,
+        # so a later call still delivers it.
+        job = self.xRequest(id=uuid())
+        job.send_event = Mock(name='send_event')
+        hook = Mock(name='hook', side_effect=[BrokenPipeError(), None])
+        job._on_ack = job._on_reject = hook
+
+        with pytest.raises(BrokenPipeError):
+            getattr(job, method)()
+        assert not job.acknowledged
+
+        getattr(job, method)()
+        assert job.acknowledged
+        assert hook.call_count == 2
+
     def test_group(self):
         gid = uuid()
         job = self.xRequest(id=uuid(), group=gid)
