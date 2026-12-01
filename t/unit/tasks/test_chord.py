@@ -889,3 +889,26 @@ class test_Chord_task(ChordCase):
         with patch.object(group, 'apply_async'):
             canvas.chord(header, body).run(header, body, ())
         assert 'chord_size' not in body
+
+    @pytest.mark.parametrize('make_header', [
+        lambda add: [add.s(1, 1), add.s(2, 2)],
+        lambda add: [add.s(1, 1), canvas.chain(
+            add.s(1, 1), group(add.si(2, 2), add.si(3, 3)))],
+        lambda add: [group(add.s(1, 1), add.s(2, 2)), add.s(3, 3)],
+        lambda add: [add.s(1, 1), canvas.chord(
+            [add.s(1, 1), add.s(2, 2)], group(add.s(0), add.s(0)))],
+        lambda add: [canvas.chain(add.s(1, 1), group(add.si(2, 2), add.si(3, 3)),
+                                  add.s(0))],
+    ], ids=['flat', 'chain-ends-in-group', 'nested-group',
+            'nested-chord', 'chain-past-group'])
+    def test_run__chord_size_matches_restored_header(self, make_header):
+        # The sized path trusts chord_size; the unsized one counts the
+        # restored group. Both must agree, or a chord fires early or hangs.
+        header = group(make_header(self.add))
+        body = self.add.s(0)
+        gid = uuid()
+        header.options['task_id'] = gid
+        size = canvas._chord._descend(header)
+        deps = GroupResult(*header._freeze_group_tasks(group_id=gid, chord=body),
+                           app=self.app)
+        assert size == self.app.backend._chord_header_size(deps)
