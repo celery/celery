@@ -1453,6 +1453,13 @@ class AsynPool(_pool.Pool):
             self.on_inqueue_close(queues[0]._writer.fileno(), proc)
         except OSError:
             pass
+        # on_partial_read marks the process dead, so on_process_down skips
+        # its index cleanup. Use the cached fds even if a queue is closed,
+        # but leave entries belonging to a replacement process intact.
+        for fd, index in ((proc.outqR_fd, self._fileno_to_outq),
+                          (proc.synqW_fd, self._fileno_to_synq)):
+            if index.get(fd) is proc:
+                index.pop(fd, None)
         for queue in queues:
             if queue:
                 for sock in (queue._reader, queue._writer):
