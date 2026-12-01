@@ -3847,10 +3847,6 @@ acknowledgment when reserving one task at a time, read
 
 .. versionadded:: 5.6
 
-.. versionchanged:: 5.8
-
-    Rate-limited tasks waiting for their turn also count towards this limit.
-
 Default: No limit (None).
 
 The maximum number of ETA/countdown tasks that a worker can hold in memory at once.
