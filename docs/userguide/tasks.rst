@@ -1098,16 +1098,32 @@ General
     words, the task starts at the later of the two: its ETA, or the
     next slot allowed by the rate limit.
 
+    .. versionchanged:: 5.8
+
+        A task waiting for its rate limit raises the worker's prefetch count,
+        so it no longer stops the worker from fetching other tasks on Redis
+        and SQS. See the warning below.
+
 .. warning::
 
     A rate-limited task that waits for its turn is held in the worker's
     memory and stays unacknowledged, like a task with an ETA/countdown.
     The worker raises its prefetch count by one for each waiting task, so it
-    keeps fetching other tasks, but a large backlog of rate-limited tasks
-    ends up in the worker's memory. :setting:`worker_eta_task_limit` caps
-    the prefetch count, and with Redis or SQS a task that waits longer than
-    the visibility timeout is delivered again
-    (see :ref:`redis-visibility_timeout`).
+    keeps fetching other tasks, but with no cap one worker takes the whole
+    backlog of rate-limited tasks:
+
+    - The backlog is held in that worker's memory.
+    - A worker that starts later gets none of the backlog, so adding workers
+      doesn't drain it faster.
+    - If the worker is killed (``SIGKILL``, or the OOM killer), the tasks it
+      held are delivered again only after the visibility timeout, one hour by
+      default with Redis (see :ref:`redis-visibility_timeout`). On a warm
+      shutdown Redis returns them to the queue at once.
+
+    With Redis or SQS a task that waits longer than the visibility timeout is
+    also delivered again. If you use rate limits with Redis or SQS, set
+    :setting:`worker_eta_task_limit` to cap how many waiting tasks a worker
+    holds.
 
     Once that cap is reached, or with a broker that doesn't apply a new
     prefetch count to a running consumer (RabbitMQ 4 and quorum queues use
