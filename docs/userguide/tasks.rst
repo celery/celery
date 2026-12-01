@@ -1098,6 +1098,12 @@ General
     words, the task starts at the later of the two: its ETA, or the
     next slot allowed by the rate limit.
 
+    .. versionchanged:: 5.8
+
+        A task waiting for its rate limit raises the worker's prefetch count,
+        so it no longer stops the worker from fetching other tasks on Redis
+        and SQS. See the warning below.
+
 .. warning::
 
     A rate-limited task that waits for its turn is held in the worker's
