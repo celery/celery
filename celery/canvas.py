@@ -480,12 +480,17 @@ class Signature(dict):
 
         if isinstance(task, dict):
             super().__init__(task)  # works like dict(d)
-            # Copy the nested mappings so mutating the caller's dict
-            # afterwards does not change this signature (cf. #11109,
+            # Copy the nested kwargs mapping so mutating the caller's
+            # dict afterwards does not change this signature (cf. #11109,
             # which fixed the same sharing for the kwargs argument).
-            for key in ('kwargs', 'options'):
-                if isinstance(self.get(key), dict):
-                    self[key] = dict(self[key])
+            # NOTE: 'options' is deliberately not copied here.  clone()
+            # stores linked signatures as plain dicts, and stamping a
+            # reconstructed link (via signature()/maybe_signature())
+            # must write through to that stored dict's options; copying
+            # it here would make the stamp land on a throwaway copy and
+            # the next reconstruction would not see it.
+            if isinstance(self.get('kwargs'), dict):
+                self['kwargs'] = dict(self['kwargs'])
         else:
             # Also supports using task class/instance instead of string name.
             try:
