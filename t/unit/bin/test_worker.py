@@ -235,7 +235,8 @@ def test_early_sigterm_handler_preserves_custom_handler(monkeypatch):
     if not hasattr(signal, "SIGTERM"):
         pytest.skip("SIGTERM not available on this platform")
 
-    custom = lambda signum, frame: None
+    def custom(signum, frame):
+        return None
     called = []
     monkeypatch.setattr(signal, "getsignal", lambda sig: custom)
     monkeypatch.setattr(signal, "signal", lambda sig, handler: called.append((sig, handler)))
