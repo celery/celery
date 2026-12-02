@@ -207,6 +207,7 @@ def test_cli_autoscale_non_integer_is_a_usage_error(isolated_cli_runner: CliRunn
 
 def test_early_sigterm_handler_installed_when_sig_dfl(monkeypatch):
     import signal
+
     from celery.bin.celery import _install_early_sigterm_handler
 
     if not hasattr(signal, "SIGTERM"):
@@ -228,6 +229,7 @@ def test_early_sigterm_handler_installed_when_sig_dfl(monkeypatch):
 
 def test_early_sigterm_handler_preserves_custom_handler(monkeypatch):
     import signal
+
     from celery.bin.celery import _install_early_sigterm_handler
 
     if not hasattr(signal, "SIGTERM"):
