@@ -6,6 +6,7 @@ import sys
 import threading
 import traceback
 from contextlib import contextmanager
+from logging.handlers import SocketHandler, SysLogHandler
 from typing import AnyStr, Sequence  # noqa
 
 from kombu.log import LOG_LEVELS
@@ -49,12 +50,23 @@ def iter_open_logger_fds():
     for l in loggers:
         try:
             for handler in l.handlers:
+                if handler in seen:
+                    continue
+                seen.add(handler)
                 try:
-                    if handler not in seen:  # pragma: no cover
-                        yield handler.stream
-                        seen.add(handler)
+                    yield handler.stream
                 except AttributeError:
                     pass
+                # Embedded beat closes descriptors not returned here. Socket
+                # handlers keep their descriptor outside the stream attribute.
+                if isinstance(handler, SysLogHandler):
+                    sock = handler.socket
+                elif isinstance(handler, SocketHandler):
+                    sock = handler.sock
+                else:
+                    continue
+                if sock is not None and sock.fileno() >= 0:
+                    yield sock
         except AttributeError:  # PlaceHolder does not have handlers
             pass
 
