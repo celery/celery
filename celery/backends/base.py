@@ -61,9 +61,11 @@ COMPRESSED_PAYLOAD_MAGIC = b'\x00celery-compressed\x00'
 logger = get_logger(__name__)
 
 #: How long :meth:`Backend.store_result` keeps retrying an error that is safe
-#: to retry: a ``(timeout, not_after)`` tuple, where ``not_after`` is a
-#: :func:`time.monotonic` time it must give up by, or :const:`None` to raise at
-#: once. The worker sets it while it stores a task's state (see
+#: to retry: a ``(timeout, limits)`` tuple, or :const:`None` to raise at
+#: once. ``limits`` has a ``(not_after, fired_by)`` pair of
+#: :func:`time.monotonic` times for each time limit of the task, in the order
+#: they fire: a store gives up by the ``not_after`` of the next limit to
+#: fire. The worker sets it while it stores a task's state (see
 #: :func:`celery.app.trace.build_tracer`), so stores made from the worker's
 #: main process, or from the task body, still fail fast.
 _store_retry = ContextVar('store_retry', default=None)
@@ -901,10 +903,15 @@ class Backend:
         deadline = None
         retry = _store_retry.get()
         if retry is not None:
-            timeout, not_after = retry
-            deadline = time.monotonic() + timeout
-            if not_after is not None:
-                deadline = min(deadline, not_after)
+            timeout, limits = retry
+            now = time.monotonic()
+            deadline = now + timeout
+            for not_after, fired_by in limits:
+                # A limit that fired was the soft one: the hard one, if
+                # any, is the next to interrupt the task.
+                if now < fired_by:
+                    deadline = min(deadline, not_after)
+                    break
 
         # Pass the values by position, as 5.6 did: backends outside Celery,
         # such as django-celery-results, name these parameters differently.
@@ -1451,8 +1458,7 @@ class BaseKeyValueStoreBackend(Backend):
 
     def _claim_chord(self, group_id):
         """Return :const:`True` for the one run that completes or fails it."""
-        return self._add_chord_key(
-            self.get_key_for_chord(group_id, '.done'), uuid())
+        return self._add_chord_key(self._get_key_for_chord_done(group_id), uuid())
 
     def _fail_chord_once(self, request, message):
         if self._claim_chord(request.group):
@@ -1484,12 +1490,37 @@ class BaseKeyValueStoreBackend(Backend):
         # Header entries can share a task id, and so a key.
         if self.implements_add:
             self._delete_keys(list(dict.fromkeys(
-                self._get_key_for_chord_part(group_id, result.id)
-                for result in deps.results)))
+                self._get_key_for_chord_part(group_id, task_id)
+                for task_id in self._chord_header_task_ids(deps))))
+
+    def _chord_header_task_ids(self, deps):
+        """Return the ids of the tasks that return to the chord.
+
+        A header entry is a group when a chain in the header ends in one:
+        the tasks of the group return to the chord, each with its own
+        result, and the group stores none.
+        """
+        def task_ids(results):
+            for result in results:
+                if isinstance(result, ResultSet):
+                    yield from task_ids(result.results)
+                else:
+                    yield result.id
+        return list(task_ids(deps.results))
+
+    def _chord_header_size(self, deps):
+        """Return the number of header tasks that return to the chord."""
+        # A group in the header is one entry, and each of its tasks returns.
+        return len(deps) + (
+            len(self._chord_header_task_ids(deps)) - len(deps.results))
 
     def _delete_keys(self, keys):
         for key in keys:
             self.delete(key)
+
+    def _get_key_for_chord_done(self, group_id):
+        # As a str, so that every backend reads it back with mget().
+        return bytes_to_str(self.get_key_for_chord(group_id, '.done'))
 
     def _get_key_for_chord_part(self, group_id, task_id):
         # As a str, so that every backend reads it back with mget().
@@ -1506,7 +1537,7 @@ class BaseKeyValueStoreBackend(Backend):
 
         A missing result whose header returned was lost: fail the chord.
         """
-        missing = self._missing_results([r.id for r in deps.results])
+        missing = self._missing_results(self._chord_header_task_ids(deps))
         if missing and all(self._chord_keys_exist([
                 self._get_key_for_chord_part(request.group, task_id)
                 for task_id in missing])):
@@ -1730,37 +1761,36 @@ class BaseKeyValueStoreBackend(Backend):
         if not gid:
             return
         key = self.get_key_for_chord(gid)
-        try:
-            deps = GroupResult.restore(gid, backend=self)
-        except Exception as exc:  # pylint: disable=broad-except
-            callback = maybe_signature(request.chord, app=app)
-            logger.exception('Chord %r raised: %r', gid, exc)
-            return self.chord_error_from_stack(
-                callback,
-                ChordError(f'Cannot restore group: {exc!r}'),
-            )
-        if deps is None:
-            # A copy that returns after the chord completed finds it claimed.
-            # Otherwise the group expired: fail the chord, once.
-            if self.implements_add and not self._claim_chord(gid):
+        # The chord size is set in the request when the chord is applied.
+        # Restoring the group loads every header result, so with the size
+        # only the part completing the chord restores it, else a chord of
+        # N tasks loads the group N times (#11045).  Before counting, the
+        # done key stops a copy of a header task returning after the chord
+        # completed, as the restored group does without the size.
+        size = request.chord.get("chord_size")
+        sized = size is not None and self.implements_add
+        if sized:
+            if self._chord_keys_exist([self._get_key_for_chord_done(gid)])[0]:
                 return
-            try:
-                raise ValueError(gid)
-            except ValueError as exc:
-                callback = maybe_signature(request.chord, app=app)
-                logger.exception('Chord callback %r raised: %r', gid, exc)
-                return self.chord_error_from_stack(
-                    callback,
-                    ChordError(f'GroupResult {gid} no longer exists'),
-                )
+        else:
+            deps = self._restore_chord_group(request)
+            if deps is None:
+                return
         if not self._chord_part_returns(request):
             return
         val = self.incr(key)
-        # Set the chord size to the value defined in the request, or fall back
-        # to the number of dependencies we can see from the restored result
-        size = request.chord.get("chord_size")
+        if sized:
+            if val < size:
+                self._expire_chord_part(gid, request)
+                return
+            deps = self._restore_chord_group(request)
+            if deps is None:
+                return
+        # Fall back to the number of dependencies in the restored group
+        # for chords applied without a size (a generator header, or a
+        # message from an older version).
         if size is None:
-            size = len(deps)
+            size = self._chord_header_size(deps)
         if val > size and not self.implements_add:  # pragma: no cover
             logger.warning('Chord counter incremented too many times for %r',
                            gid)
@@ -1803,14 +1833,47 @@ class BaseKeyValueStoreBackend(Backend):
                 self._delete_chord_part_keys(gid, deps)
                 # The chord is done: give the header results back their
                 # normal lifetime.
-                for dep in deps.results:
-                    self.expire(self.get_key_for_task(dep.id), self.expires)
+                for task_id in self._chord_header_task_ids(deps):
+                    self.expire(self.get_key_for_task(task_id), self.expires)
         else:
-            self.expire(key, self.chord_expires)
-            # The last part joins every header result, so keep this one too.
-            self.expire(self.get_key_for_group(gid), self._chord_result_expires)
-            self.expire(self.get_key_for_task(request.id),
-                        self._chord_result_expires)
+            self._expire_chord_part(gid, request)
+
+    def _restore_chord_group(self, request):
+        """Return the chord's header group, or :const:`None` once handled."""
+        gid = request.group
+        try:
+            deps = GroupResult.restore(gid, backend=self)
+        except Exception as exc:  # pylint: disable=broad-except
+            callback = maybe_signature(request.chord, app=self.app)
+            logger.exception('Chord %r raised: %r', gid, exc)
+            self.chord_error_from_stack(
+                callback,
+                ChordError(f'Cannot restore group: {exc!r}'),
+            )
+            return None
+        if deps is None:
+            # A copy that returns after the chord completed finds it claimed.
+            # Otherwise the group expired: fail the chord, once.
+            if self.implements_add and not self._claim_chord(gid):
+                return None
+            try:
+                raise ValueError(gid)
+            except ValueError as exc:
+                callback = maybe_signature(request.chord, app=self.app)
+                logger.exception('Chord callback %r raised: %r', gid, exc)
+                self.chord_error_from_stack(
+                    callback,
+                    ChordError(f'GroupResult {gid} no longer exists'),
+                )
+        return deps
+
+    def _expire_chord_part(self, gid, request):
+        """Keep the chord alive after a part that doesn't complete it."""
+        self.expire(self.get_key_for_chord(gid), self.chord_expires)
+        # The last part joins every header result, so keep this one too.
+        self.expire(self.get_key_for_group(gid), self._chord_result_expires)
+        self.expire(self.get_key_for_task(request.id),
+                    self._chord_result_expires)
 
 
 class KeyValueStoreBackend(BaseKeyValueStoreBackend, SyncBackendMixin):
