@@ -120,7 +120,17 @@ class DatabaseBackend(BaseBackend):
 
         create_tables_at_setup = conf.database_create_tables_at_setup
         if create_tables_at_setup is True:
-            self._create_tables()
+            try:
+                self._create_tables()
+            except Exception as exc:
+                # The database is unreachable for now. Creating the backend
+                # must not fail on that, or a client can't send tasks and a
+                # worker can't start: the tables are created on first use.
+                if not self.exception_safe_to_retry(exc):
+                    raise
+                logger.warning(
+                    'Could not create the result tables at setup, they will '
+                    'be created when the database is first used: %r', exc)
 
     @property
     def extended_result(self):

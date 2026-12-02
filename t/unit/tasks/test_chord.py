@@ -861,3 +861,54 @@ class test_Chord_task(ChordCase):
         result = Chord(group1, body)
 
         self.app.backend.set_chord_size.assert_called_once_with(result.parent.id, group_size)
+
+    @patch('celery.Celery.backend', new=PropertyMock(name='backend'))
+    def test_run__chord_size_in_header_request(self):
+        # #11045: the header tasks carry the chord size in the body, so
+        # backends counting with incr needn't restore the group to learn it.
+        header = group([
+            self.add.s(1, 1),
+            canvas.chain(self.add.s(1, 1), group(self.add.si(2, 2),
+                                                 self.add.si(3, 3))),
+        ])
+        body = self.add.s(0)
+        with patch.object(group, 'apply_async') as apply_async:
+            canvas.chord(header, body).run(header, body, ())
+        apply_async.assert_called_once()
+        assert body['chord_size'] == 3
+        for task in header.tasks:
+            last = task.tasks[-1] if isinstance(task, canvas._chain) else task
+            for sig in getattr(last, 'tasks', [last]):
+                assert sig.options['chord']['chord_size'] == 3
+
+    @patch('celery.Celery.backend', new=PropertyMock(name='backend'))
+    def test_run__chord_size_not_set_for_generator_header(self):
+        # A generator header stays lazy (#3021): leave the size unset.
+        header = group(self.add.s(i, i) for i in range(3))
+        body = self.add.s(0)
+        with patch.object(group, 'apply_async'):
+            canvas.chord(header, body).run(header, body, ())
+        assert 'chord_size' not in body
+
+    @pytest.mark.parametrize('make_header', [
+        lambda add: [add.s(1, 1), add.s(2, 2)],
+        lambda add: [add.s(1, 1), canvas.chain(
+            add.s(1, 1), group(add.si(2, 2), add.si(3, 3)))],
+        lambda add: [group(add.s(1, 1), add.s(2, 2)), add.s(3, 3)],
+        lambda add: [add.s(1, 1), canvas.chord(
+            [add.s(1, 1), add.s(2, 2)], group(add.s(0), add.s(0)))],
+        lambda add: [canvas.chain(add.s(1, 1), group(add.si(2, 2), add.si(3, 3)),
+                                  add.s(0))],
+    ], ids=['flat', 'chain-ends-in-group', 'nested-group',
+            'nested-chord', 'chain-past-group'])
+    def test_run__chord_size_matches_restored_header(self, make_header):
+        # The sized path trusts chord_size; the unsized one counts the
+        # restored group. Both must agree, or a chord fires early or hangs.
+        header = group(make_header(self.add))
+        body = self.add.s(0)
+        gid = uuid()
+        header.options['task_id'] = gid
+        size = canvas._chord._descend(header)
+        deps = GroupResult(*header._freeze_group_tasks(group_id=gid, chord=body),
+                           app=self.app)
+        assert size == self.app.backend._chord_header_size(deps)
