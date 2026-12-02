@@ -1,5 +1,6 @@
 import socket
 import threading
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -98,6 +99,38 @@ def test_concurrent_result_gets_on_shared_pubsub(app, celery_session_worker):
     result_serializer='json',
     accept_content=['json'],
 )
+def test_pubsub_replies_are_read_without_waiting_for_results(app):
+    # Issue #6963: a process that sends tasks but never waits for their
+    # results subscribes and unsubscribes once per task.  redis-py keeps
+    # every unsubscribed channel until it reads the reply, so they must be
+    # read without anyone draining the connection.
+    url = app.conf.result_backend
+    if not url.startswith('redis'):
+        pytest.skip('Requires redis result backend.')
+
+    consumer = app.backend.result_consumer
+
+    def send_and_forget(n):
+        for _ in range(n):
+            task_id = uuid()
+            consumer.consume_from(task_id)
+            consumer.cancel_for(task_id)
+
+    sent = 200
+    try:
+        send_and_forget(sent)
+        # Sending in a burst outruns the replies: let them arrive, then
+        # each task sent reads the ones already received.
+        time.sleep(0.5)
+        send_and_forget(50)
+        pubsub = consumer._pubsub
+        assert not consumer.subscribed_to
+        assert len(pubsub.pending_unsubscribe_channels) < 10
+        assert len(pubsub.channels) < 10
+    finally:
+        consumer.stop()
+
+
 def test_pubsub_subscribe_churn_while_draining(app):
     # Hammer subscribe/unsubscribe from several threads while a drainer
     # thread polls, driving the ResultConsumer directly against the real

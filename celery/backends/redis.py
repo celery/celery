@@ -2,6 +2,7 @@
 import math
 import select
 import selectors
+import socket
 import threading
 import time
 import warnings
@@ -210,6 +211,12 @@ def _socket_readable(sock, timeout):
 class ResultConsumer(BaseResultConsumer):
     _pubsub = None
 
+    #: Most replies :meth:`consume_from` reads before it subscribes.  Each
+    #: task sent adds at most three: the replies to its subscribe and
+    #: unsubscribe, and its result.  Reading more than that per call keeps
+    #: the backlog from growing.
+    max_drain_received = 10
+
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self._get_key_for_task = self.backend.get_key_for_task
@@ -409,7 +416,23 @@ class ResultConsumer(BaseResultConsumer):
         with self._locked():
             if self._pubsub is None:
                 return self.start(task_id)
+            self._drain_received()
             self._consume_from(task_id)
+
+    def _drain_received(self):
+        # Redis replies to every subscribe and unsubscribe, and redis-py
+        # keeps an unsubscribed channel in ``channels`` and
+        # ``pending_unsubscribe_channels`` until it reads that reply.  A
+        # process that sends tasks but doesn't wait for their results never
+        # drains the connection, so both grow with every task sent, and so
+        # does the server's output buffer for the connection (#6963).  Read
+        # what has already arrived, without waiting for more.
+        try:
+            for _ in range(self.max_drain_received):
+                if not self._drain_one(self._pubsub, 0):
+                    break
+        except socket.timeout:
+            pass
 
     def _consume_from(self, task_id):
         key = self._get_key_for_task(task_id)
