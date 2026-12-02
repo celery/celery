@@ -203,3 +203,41 @@ def test_cli_autoscale_non_integer_is_a_usage_error(isolated_cli_runner: CliRunn
     )
     assert res.exit_code == 2, (res, res.stdout)
     assert "Got 1,x instead." in res.output
+
+
+def test_early_sigterm_handler_installed_when_sig_dfl(monkeypatch):
+    import signal
+    from celery.bin.celery import _install_early_sigterm_handler
+
+    if not hasattr(signal, "SIGTERM"):
+        pytest.skip("SIGTERM not available on this platform")
+
+    installed = {}
+    monkeypatch.setattr(signal, "getsignal", lambda sig: signal.SIG_DFL)
+    monkeypatch.setattr(
+        signal, "signal", lambda sig, handler: installed.__setitem__(sig, handler)
+    )
+
+    _install_early_sigterm_handler()
+
+    assert signal.SIGTERM in installed
+    with pytest.raises(SystemExit) as exc_info:
+        installed[signal.SIGTERM](signal.SIGTERM, None)
+    assert exc_info.value.code == 128 + signal.SIGTERM
+
+
+def test_early_sigterm_handler_preserves_custom_handler(monkeypatch):
+    import signal
+    from celery.bin.celery import _install_early_sigterm_handler
+
+    if not hasattr(signal, "SIGTERM"):
+        pytest.skip("SIGTERM not available on this platform")
+
+    custom = lambda signum, frame: None
+    called = []
+    monkeypatch.setattr(signal, "getsignal", lambda sig: custom)
+    monkeypatch.setattr(signal, "signal", lambda sig, handler: called.append((sig, handler)))
+
+    _install_early_sigterm_handler()
+
+    assert called == []
