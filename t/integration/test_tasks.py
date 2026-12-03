@@ -20,12 +20,12 @@ from celery.worker import state as worker_state
 from .conftest import TEST_BACKEND, get_active_redis_channels, get_redis_connection
 from .tasks import (AddParameterModel, ClassBasedAutoRetryTask, ExpectedException, add, add_ignore_result,
                     add_not_typed, add_pydantic, add_pydantic_string_annotations, add_with_result, fail,
-                    fail_unpickleable, print_unicode, record_replaced_task_nesting, reject_then_succeed,
-                    reject_without_requeue, retry, retry_once, retry_once_headers, retry_once_ignore_result,
-                    retry_once_priority, retry_once_with_result, retry_unpickleable, retry_with_args_after_kwargs,
-                    retry_with_kwargs_after_args, return_properties, return_request_time_limits,
-                    second_order_replace1, sleeping, soft_time_limit_must_exceed_time_limit,
-                    task_with_declared_time_limits)
+                    fail_and_store_eager_result, fail_unpickleable, print_unicode, record_replaced_task_nesting,
+                    reject_then_succeed, reject_without_requeue, retry, retry_once, retry_once_headers,
+                    retry_once_ignore_result, retry_once_priority, retry_once_with_result, retry_unpickleable,
+                    retry_with_args_after_kwargs, retry_with_kwargs_after_args, return_properties,
+                    return_request_time_limits, second_order_replace1, sleeping,
+                    soft_time_limit_must_exceed_time_limit, task_with_declared_time_limits)
 
 TIMEOUT = 10
 
@@ -735,6 +735,13 @@ class test_tasks:
         data = result.get(timeout=TIMEOUT)
         assert data['time_limit'] == 10
         assert data['soft_time_limit'] == 5
+
+    def test_eager_failure_is_stored_when_it_propagates(self, manager):
+        """#5666: a propagated eager failure reaches the result backend."""
+        task_id = uuid4().hex
+        with pytest.raises(ExpectedException):
+            fail_and_store_eager_result.apply(task_id=task_id, throw=True)
+        assert manager.app.AsyncResult(task_id).state == 'FAILURE'
 
 
 class test_apply_tasks:
