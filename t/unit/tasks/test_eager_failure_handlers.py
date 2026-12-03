@@ -1,5 +1,5 @@
 """
-Integration tests for eager failure handlers (issue #5666).
+Unit tests for eager failure handlers (issue #5666).
 
 Based on the reproduction script from PR #10881: with
 ``task_always_eager`` and ``task_eager_propagates`` enabled, a failing
@@ -8,15 +8,16 @@ task used to re-raise the exception before ``on_failure`` and
 ``.delay()`` on a standalone app, with no worker or external broker,
 and assert the failure handlers fire before the exception reaches
 the caller.
+
+These tests were moved here from ``t/integration``: they use no worker,
+broker or backend, so they do not need to run once for every broker in
+the integration matrix.
 """
 
 import pytest
 
 from celery import Celery, Task
 from celery.signals import task_failure
-from celery.utils.log import get_logger
-
-logger = get_logger(__name__)
 
 
 def _eager_app():
@@ -117,13 +118,3 @@ def test_eager_success_runs_after_return_once():
 
     assert succeeds.delay().get() == 'ok'
     assert calls == [('after_return', 'SUCCESS')]
-
-
-if __name__ == '__main__':
-    # Allow running these tests standalone for debugging.
-    logger.info('Running eager failure handler integration tests...')
-    test_eager_propagate_delay_runs_on_failure_and_after_return()
-    test_eager_propagate_delay_runs_link_error_errback()
-    test_eager_propagate_delay_fires_task_failure_signal()
-    test_eager_success_runs_after_return_once()
-    logger.info('Eager failure handler integration tests completed')

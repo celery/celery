@@ -141,3 +141,23 @@ def kill_child_process_once(marker="/tmp/kill_child_process_once"):
 @shared_task
 def ignores():
     raise Ignore()
+
+
+class LogsFailure(Task):
+    def on_failure(self, exc, task_id, args, kwargs, einfo):
+        print(f"on_failure called for {self.name}")
+
+
+@shared_task(base=LogsFailure)
+def fails_with_on_failure():
+    raise ValueError("expected to fail")
+
+
+@shared_task
+def applies_failing_task() -> str:
+    """Apply a failing task in this process and handle its exception."""
+    try:
+        fails_with_on_failure.apply(throw=True)
+    except ValueError:
+        return "handled"
+    return "not raised"

@@ -1921,6 +1921,30 @@ class test_apply_task(TasksCase):
             hooked_raising.apply(throw=True, link_error=errback.s())
         assert calls == [('errback', "KeyError('foo')")]
 
+    def test_apply_propagate_retry_runs_on_retry_only(self):
+        # A propagated Retry runs on_retry, and after_return is left to
+        # the run that ends the task (see issue #5666).
+        calls = []
+
+        class HookedTask(Task):
+            def on_retry(self, exc, task_id, args, kwargs, einfo):
+                calls.append('on_retry')
+
+            def on_failure(self, exc, task_id, args, kwargs, einfo):
+                calls.append('on_failure')
+
+            def after_return(self, status, retval, task_id, args, kwargs,
+                             einfo):
+                calls.append(('after_return', status))
+
+        @self.app.task(shared=False, base=HookedTask, bind=True)
+        def hooked_retrying(self):
+            raise self.retry(exc=KeyError('foo'), countdown=0)
+
+        with pytest.raises(Retry):
+            hooked_retrying.apply(throw=True)
+        assert calls == ['on_retry']
+
     def test_apply_request_context_is_ok(self):
         self.app.conf.task_eager_propagates = True
         self.task_check_request_context.apply()
