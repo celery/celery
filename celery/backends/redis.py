@@ -416,7 +416,10 @@ class ResultConsumer(BaseResultConsumer):
         with self._locked():
             if self._pubsub is None:
                 return self.start(task_id)
-            self._drain_received()
+            if not self._socket_waiter:
+                # Someone in drain_events() is waiting on the socket and
+                # reads it: reading here could take its message.
+                self._drain_received()
             self._consume_from(task_id)
 
     def _drain_received(self):

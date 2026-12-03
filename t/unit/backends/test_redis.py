@@ -1121,6 +1121,19 @@ class test_RedisResultConsumer:
             ('subscribe', (b'celery-task-meta-some-task',)),
         ]
 
+    def test_consume_from_leaves_reads_to_socket_waiter(self):
+        # A thread in drain_events() waits on the socket without the lock;
+        # reading here could take its result and leave it waiting.
+        consumer = self.get_consumer()
+        consumer.start('initial')
+        pubsub = consumer._pubsub
+        pubsub.connection.can_read.side_effect = None
+        pubsub.connection.can_read.return_value = True
+        consumer._socket_waiter = True
+        consumer.consume_from('some-task')
+        pubsub.get_message.assert_not_called()
+        pubsub.subscribe.assert_called_with(b'celery-task-meta-some-task')
+
     def test_consume_from_handles_result_read_before_subscribing(self):
         meta = {'task_id': 'initial', 'status': states.SUCCESS}
         message = {'type': 'message', 'data': b'encoded-meta'}
