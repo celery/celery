@@ -7,7 +7,6 @@ import shutil
 import tempfile
 import threading
 import time
-from functools import partial
 
 from billiard import forking_enable, get_start_method, set_start_method
 from billiard.common import REMAP_SIGTERM, TERM_SIGNAME
@@ -47,14 +46,12 @@ warning, debug = logger.warning, logger.debug
 _process_hostname = None
 
 
-def process_initializer(app, hostname, callbacks_marker_dir=None):
+def process_initializer(app, hostname):
     """Pool child process initializer.
 
     Initialize the child pool process to ensure the correct
     app instance is used and things like logging works.
     """
-    # Where this process records that a task's link was sent (#10954).
-    trace.set_callbacks_marker_dir(callbacks_marker_dir)
     # Each running worker gets SIGKILL by OS when main process exits.
     platforms.set_pdeathsig('SIGKILL')
     _set_task_join_will_block(True)
@@ -206,11 +203,11 @@ class TaskPool(BasePool):
         self._remove_callbacks_marker_dir()
         self._callbacks_marker_dir = _make_callbacks_marker_dir()
         trace.set_callbacks_marker_dir(self._callbacks_marker_dir)
+        if self._callbacks_marker_dir is not None:
+            # Forked children inherit the setting. Spawned ones read this variable.
+            os.environ[trace.CALLBACKS_MARKER_DIR_ENV] = self._callbacks_marker_dir
         P = self._pool = Pool(processes=self.limit,
-                              initializer=partial(
-                                  process_initializer,
-                                  callbacks_marker_dir=self._callbacks_marker_dir,
-                              ),
+                              initializer=process_initializer,
                               on_process_exit=process_destructor,
                               enable_timeouts=True,
                               synack=False,
@@ -311,6 +308,8 @@ class TaskPool(BasePool):
         if path is not None:
             if trace._callbacks_marker_dir == path:
                 trace.set_callbacks_marker_dir(None)
+            if os.environ.get(trace.CALLBACKS_MARKER_DIR_ENV) == path:
+                del os.environ[trace.CALLBACKS_MARKER_DIR_ENV]
             shutil.rmtree(path, ignore_errors=True)
 
     def on_close(self):

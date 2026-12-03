@@ -3,6 +3,8 @@ import os
 import pickle
 import select
 import socket
+import subprocess
+import sys
 import tempfile
 import threading
 from itertools import cycle
@@ -180,22 +182,6 @@ class test_process_initializer:
                 process_initializer(app, 'luke.worker.com')
             finally:
                 os.environ.pop('CELERY_LOG_FILE', None)
-
-    @patch('celery.platforms.signals')
-    @patch('celery.concurrency.prefork.get_start_method', return_value='fork')
-    def test_process_initializer_sets_callbacks_marker_dir(
-            self, _get_start_method, _signals, set_mp_process_title, restore_logging):
-        from celery.app import trace
-        from celery.concurrency.prefork import process_initializer
-        with self.Celery(loader=self.Loader) as app:
-            app.conf = AttributeDict(DEFAULTS)
-            try:
-                process_initializer(app, 'awesome.worker.com', callbacks_marker_dir='/x/markers')
-                assert trace._callbacks_marker_dir == '/x/markers'
-                process_initializer(app, 'awesome.worker.com')
-                assert trace._callbacks_marker_dir is None
-            finally:
-                trace.set_callbacks_marker_dir(None)
 
     @patch('celery.platforms.signals')
     @patch('celery.concurrency.prefork.get_start_method', return_value='spawn')
@@ -1546,7 +1532,8 @@ class test_TaskPool:
         path = mp._make_callbacks_marker_dir()
         try:
             assert os.path.isdir(path)
-            assert os.stat(path).st_mode & 0o777 == 0o700
+            if sys.platform != 'win32':
+                assert os.stat(path).st_mode & 0o777 == 0o700
         finally:
             os.rmdir(path)
 
@@ -1561,15 +1548,26 @@ class test_TaskPool:
         try:
             assert os.path.isdir(path)
             assert trace._callbacks_marker_dir == path
+            assert os.environ[trace.CALLBACKS_MARKER_DIR_ENV] == path
             initializer = pool.BlockingPool.call_args.kwargs['initializer']
-            assert initializer.func is mp.process_initializer
-            assert initializer.keywords == {'callbacks_marker_dir': path}
+            assert initializer is mp.process_initializer
         finally:
             pool._pool = None
             pool.on_stop()
         assert not os.path.exists(path)
         assert trace._callbacks_marker_dir is None
+        assert trace.CALLBACKS_MARKER_DIR_ENV not in os.environ
         assert pool._callbacks_marker_dir is None
+
+    def test_spawned_child_reads_callbacks_marker_dir(self, tmp_path):
+        from celery.app import trace
+        env = dict(os.environ, **{trace.CALLBACKS_MARKER_DIR_ENV: str(tmp_path)})
+        out = subprocess.run(
+            [sys.executable, '-c',
+             'from celery.app import trace; print(trace._callbacks_marker_dir)'],
+            env=env, capture_output=True, text=True, check=True,
+        ).stdout.strip()
+        assert out == str(tmp_path)
 
     @patch('celery.concurrency.prefork.forking_enable')
     def test_on_terminate_removes_callbacks_marker_dir(self, _forking_enable):

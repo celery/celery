@@ -134,9 +134,11 @@ _STORE_RETRY_TIMEOUT = 20.0
 _STORE_RETRY_LIMIT_MARGIN = 1.0
 
 #: Private directory on the worker host for the callbacks-sent markers
-#: (#10954). The prefork pool sets it in the worker and in each pool process.
-#: It stays None elsewhere: only a lost pool process needs a marker.
-_callbacks_marker_dir = None
+#: (#10954). The prefork pool sets it, and pool processes started with
+#: spawn pick it up from this environment variable. It stays None
+#: elsewhere: only a lost pool process needs a marker.
+CALLBACKS_MARKER_DIR_ENV = 'CELERY_CALLBACKS_MARKER_DIR'
+_callbacks_marker_dir = os.environ.get(CALLBACKS_MARKER_DIR_ENV) or None
 
 
 def set_callbacks_marker_dir(path):
