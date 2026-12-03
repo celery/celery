@@ -79,6 +79,12 @@ class Request:
     _apply_result = None
     _tzlocal = None
 
+    #: Holds one token while the message is neither acknowledged nor
+    #: rejected. :meth:`acknowledge` and :meth:`reject` take it with
+    #: ``list.pop()``, which is atomic, so only one caller delivers, without
+    #: a lock held across the delivery.
+    _delivery_token = None
+
     #: Weak reference to the timer entry for this request's pending
     #: ETA/countdown callback, set by
     #: :mod:`celery.worker.strategy` when the request is scheduled so that
@@ -133,6 +139,7 @@ class Request:
         self._kwargsrepr = self._request_dict.get('kwargsrepr', '')
         self._on_ack = on_ack
         self._on_reject = on_reject
+        self._delivery_token = [True]
         self._hostname = hostname or gethostname()
         self._eventer = eventer
         self._connection_errors = connection_errors or ()
@@ -980,15 +987,37 @@ class Request:
 
     def acknowledge(self):
         """Acknowledge task."""
-        if not self.acknowledged:
-            self._on_ack(logger, self._connection_errors)
+        if self._claim_delivery():
+            try:
+                self._on_ack(logger, self._connection_errors)
+            except BaseException:
+                self._delivery_token.append(True)
+                raise
             self.acknowledged = True
 
     def reject(self, requeue=False):
-        if not self.acknowledged:
-            self._on_reject(logger, self._connection_errors, requeue)
+        if self._claim_delivery():
+            try:
+                self._on_reject(logger, self._connection_errors, requeue)
+            except BaseException:
+                self._delivery_token.append(True)
+                raise
             self.acknowledged = True
             self.send_event('task-rejected', requeue=requeue)
+
+    def _claim_delivery(self):
+        """Return True for the one caller that may acknowledge or reject."""
+        if self.acknowledged:
+            return False
+        token = self._delivery_token
+        if token is None:
+            # A subclass that skips Request.__init__() keeps the old check.
+            return True
+        try:
+            token.pop()
+        except IndexError:
+            return False
+        return True
 
     def info(self, safe=False):
         return {

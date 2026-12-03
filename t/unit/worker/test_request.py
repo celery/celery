@@ -2539,6 +2539,89 @@ class test_Request(RequestCase):
         job.reject(requeue=True)
         job.on_reject.assert_not_called()
 
+    def test_acknowledge_reject_race_delivers_once(self):
+        # https://github.com/celery/celery/issues/11140
+        import threading
+
+        for first, second in (
+            ('acknowledge', 'acknowledge'),
+            ('acknowledge', 'reject'),
+            ('reject', 'acknowledge'),
+        ):
+            job = self.xRequest(id=uuid())
+            job.send_event = Mock(name='send_event')
+            barrier = threading.Barrier(2)
+            deliveries = []
+
+            def hook(name):
+                def _hook(*args):
+                    deliveries.append(name)
+                    try:
+                        barrier.wait(timeout=0.2)
+                    except threading.BrokenBarrierError:
+                        pass
+                return _hook
+
+            job._on_ack = hook('ack')
+            job._on_reject = hook('reject')
+            threads = [
+                threading.Thread(target=getattr(job, first)),
+                threading.Thread(target=getattr(job, second)),
+            ]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(15)
+            assert len(deliveries) == 1
+
+    def test_revoke_and_failure_paths_acknowledge_once(self):
+        # #11140: with the gevent pool a revoke with terminate announces the
+        # revoke, and the killed task greenlet reports its failure. Both
+        # acknowledge the same request.
+        import threading
+
+        job = self.xRequest(id=uuid())
+        job.task.acks_late = True
+        job.send_event = Mock(name='send_event')
+        barrier = threading.Barrier(2)
+        deliveries = []
+
+        def on_ack(*args):
+            deliveries.append('ack')
+            try:
+                barrier.wait(timeout=0.2)
+            except threading.BrokenBarrierError:
+                pass
+
+        job._on_ack = on_ack
+        args = ('terminated', True, 15, False)
+        threads = [
+            threading.Thread(target=job._announce_revoked, args=args),
+            threading.Thread(target=job._announce_revoked, args=args),
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(15)
+        assert deliveries == ['ack']
+
+    @pytest.mark.parametrize('method', ['acknowledge', 'reject'])
+    def test_failed_delivery_can_be_tried_again(self, method):
+        # An ack or reject that raises leaves the request unacknowledged,
+        # so a later call still delivers it.
+        job = self.xRequest(id=uuid())
+        job.send_event = Mock(name='send_event')
+        hook = Mock(name='hook', side_effect=[BrokenPipeError(), None])
+        job._on_ack = job._on_reject = hook
+
+        with pytest.raises(BrokenPipeError):
+            getattr(job, method)()
+        assert not job.acknowledged
+
+        getattr(job, method)()
+        assert job.acknowledged
+        assert hook.call_count == 2
+
     def test_group(self):
         gid = uuid()
         job = self.xRequest(id=uuid(), group=gid)

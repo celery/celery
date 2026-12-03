@@ -141,3 +141,24 @@ def kill_child_process_once(marker="/tmp/kill_child_process_once"):
 @shared_task
 def ignores():
     raise Ignore()
+
+
+@shared_task(bind=True, acks_late=True)
+def sleep_with_slow_ack(self, seconds: float = 60, ack_delay: float = 1):
+    """Sleep, with an acknowledgement that takes ``ack_delay`` seconds.
+
+    Only for pools that run the task in the worker's own process: it wraps
+    the acknowledgement of its own request, as a broker socket that blocks
+    for a moment would.
+    """
+    from celery.worker.state import active_requests
+
+    (request,) = (r for r in active_requests if r.id == self.request.id)
+    ack = request._on_ack
+
+    def slow_ack(*args, **kwargs):
+        sleep(ack_delay)
+        return ack(*args, **kwargs)
+
+    request._on_ack = slow_ack
+    sleep(seconds)
