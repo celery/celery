@@ -1,15 +1,18 @@
+import json
 import sys
 import types
 from contextlib import contextmanager
 from datetime import timedelta
-from unittest.mock import Mock, call, patch
+from unittest.mock import Mock, PropertyMock, call, patch
 
 import pytest
 from kombu.utils.encoding import bytes_to_str, ensure_bytes, str_to_bytes
 
-from celery import signature, states, uuid
+from celery import chord, group, signature, states, uuid
+from celery.app.task import Context
 from celery.backends.cache import CacheBackend, DummyClient, backends
 from celery.exceptions import CDeprecationWarning, ImproperlyConfigured
+from celery.result import GroupResult
 from t.unit import conftest
 
 
@@ -109,6 +112,37 @@ class test_CacheBackend:
         tb.on_chord_part_return(task.request, 'SUCCESS', 10)
         deps.join_native.assert_called_with(propagate=True, timeout=3.0)
         deps.delete.assert_called_with()
+
+    def test_chord_restores_its_group_once(self):
+        # #11045: a chord of N tasks restored its whole group N times.
+        tb = CacheBackend(backend='memory://', app=self.app)
+
+        @self.app.task(shared=False)
+        def ident(x):
+            return x
+
+        ids = [uuid() for _ in range(3)]
+        header = group([ident.si(i).set(task_id=task_id)
+                        for i, task_id in enumerate(ids)])
+        body = ident.s()
+        with patch('celery.Celery.backend', new=PropertyMock(return_value=tb)), \
+                patch.object(group, 'apply_async'):
+            chord(header, body).run(header, body, ())
+        gid = header.options['task_id']
+        # Every header task is sent with the body as its request.chord.
+        request_chord = json.loads(json.dumps(header.tasks[-1].options['chord']))
+        published = []
+        with patch.object(self.app.amqp, '_retry_publish',
+                          side_effect=lambda fun, ret: published.append(ret)), \
+                patch.object(GroupResult, 'restore',
+                             wraps=GroupResult.restore) as restore:
+            for i, task_id in enumerate(ids):
+                assert published == []
+                request = Context(id=task_id, group=gid, chord=request_chord,
+                                  task=ident.name, ignore_result=False)
+                tb.mark_as_done(task_id, i, request=request)
+        assert published == [[0, 1, 2]]
+        restore.assert_called_once_with(gid, backend=tb)
 
     @pytest.mark.parametrize(
         'result_expires,chord_expires,expected_chord,expected_result', [
