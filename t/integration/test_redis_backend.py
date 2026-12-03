@@ -1,3 +1,4 @@
+import gc
 import socket
 import threading
 import time
@@ -131,6 +132,36 @@ def test_pubsub_replies_are_read_without_waiting_for_results(app):
         consumer.stop()
 
 
+@pytest.mark.celery(
+    result_serializer='json',
+    accept_content=['json'],
+)
+def test_sending_tasks_without_waiting_keeps_no_channels(
+    app, celery_session_worker,
+):
+    # Issue #6963, end to end: delay() subscribes for the result and the
+    # dropped AsyncResult unsubscribes, with nobody waiting for a result.
+    if not app.conf.result_backend.startswith('redis'):
+        pytest.skip('Requires redis result backend.')
+
+    for _ in range(300):
+        identity.delay(1)
+    gc.collect()
+    # The replies arrive after the burst; the next task sent reads them.
+    time.sleep(0.5)
+    for _ in range(50):
+        identity.delay(1)
+    gc.collect()
+
+    pubsub = app.backend.result_consumer._pubsub
+    assert len(pubsub.channels) < 10
+    assert len(pubsub.pending_unsubscribe_channels) < 10
+
+
+@pytest.mark.celery(
+    result_serializer='json',
+    accept_content=['json'],
+)
 def test_pubsub_subscribe_churn_while_draining(app):
     # Hammer subscribe/unsubscribe from several threads while a drainer
     # thread polls, driving the ResultConsumer directly against the real
