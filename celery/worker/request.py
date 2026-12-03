@@ -367,17 +367,20 @@ class Request:
             raise TaskRevokedError(task_id)
 
         time_limit, soft_time_limit = self.time_limits
+        soft_timeout = soft_time_limit or task.soft_time_limit
+        timeout = time_limit or task.time_limit
         trace = fast_trace_task if self._app.use_fast_trace_task else trace_task_ret
         result = pool.apply_async(
             trace,
-            args=(self._type, task_id, self._request_dict, self._body,
-                  self._content_type, self._content_encoding),
+            args=(self._type, task_id,
+                  _with_time_limits(self._request_dict, pool, timeout, soft_timeout),
+                  self._body, self._content_type, self._content_encoding),
             accept_callback=self.on_accepted,
             timeout_callback=self.on_timeout,
             callback=self.on_success,
             error_callback=self.on_failure,
-            soft_timeout=soft_time_limit or task.soft_time_limit,
-            timeout=time_limit or task.time_limit,
+            soft_timeout=soft_timeout,
+            timeout=timeout,
             correlation_id=task_id,
         )
         # cannot create weakref to None
@@ -598,10 +601,15 @@ class Request:
                  timeout, self.name, self.id)
         else:
             task_ready(self)
+            # A message that is requeued below runs the task again, so the
+            # task has not failed: store no result and run no failure hooks,
+            # as on_failure() does when it requeues.
+            requeue = self.task.acks_late and not self.task.acks_on_timeout
             # This is a special case where the task timeout handling is done during
             # the cold shutdown process.
             if not state.should_terminate:
                 error('Hard time limit (%ss) exceeded for %s[%s]', timeout, self.name, self.id)
+            if not state.should_terminate and not requeue:
                 # on_failure() may already have stored the failure, run the
                 # errbacks and sent task_failure/task-failed for this same hard
                 # limit; only skip those here. Task.on_failure and after_return
@@ -1111,6 +1119,41 @@ class Request:
         return self._request_dict.get('group_index')
 
 
+def _first_time_limit(*limits):
+    for limit in limits:
+        if isinstance(limit, (int, float)) and not isinstance(limit, bool) and limit > 0:
+            return limit
+
+
+def _with_time_limits(request_dict, pool, timeout, soft_timeout):
+    """Return the request to trace, with the time limits the pool enforces.
+
+    The tracer stops waiting for the result backend before a limit, so the
+    task can still be requeued. It can't tell which limits the pool enforces,
+    and it doesn't know the worker's own
+    :option:`--time-limit <celery worker --time-limit>` and
+    :option:`--soft-time-limit <celery worker --soft-time-limit>`, which the
+    pool gives a task without one. The limits travel on a copy: they must not
+    become a header of this request, which a retry would publish.
+    """
+    hard = soft = None
+    billiard_pool = getattr(pool, '_pool', None)
+    if hasattr(billiard_pool, 'soft_timeout'):
+        # prefork enforces both limits.
+        hard = _first_time_limit(timeout, getattr(billiard_pool, 'timeout', None))
+        soft = _first_time_limit(soft_timeout, billiard_pool.soft_timeout)
+    elif hasattr(pool, 'timeout'):
+        # gevent enforces the hard one. The other pools enforce neither.
+        hard = _first_time_limit(timeout, pool.timeout)
+    if hard or soft:
+        return dict(request_dict, _time_limits=(hard, soft))
+    if '_time_limits' in request_dict:
+        # Only this worker says which limits it enforces.
+        return {key: value for key, value in request_dict.items()
+                if key != '_time_limits'}
+    return request_dict
+
+
 def create_request_cls(base, task, pool, hostname, eventer,
                        ref=ref, revoked_tasks=revoked_tasks,
                        task_ready=task_ready, trace=None, app=current_app):
@@ -1131,16 +1174,19 @@ def create_request_cls(base, task, pool, hostname, eventer,
                 raise TaskRevokedError(task_id)
 
             time_limit, soft_time_limit = self.time_limits
+            soft_timeout = soft_time_limit or default_soft_time_limit
+            timeout = time_limit or default_time_limit
             result = apply_async(
                 trace,
-                args=(self.type, task_id, self.request_dict, self.body,
-                      self.content_type, self.content_encoding),
+                args=(self.type, task_id,
+                      _with_time_limits(self.request_dict, pool, timeout, soft_timeout),
+                      self.body, self.content_type, self.content_encoding),
                 accept_callback=self.on_accepted,
                 timeout_callback=self.on_timeout,
                 callback=self.on_success,
                 error_callback=self.on_failure,
-                soft_timeout=soft_time_limit or default_soft_time_limit,
-                timeout=time_limit or default_time_limit,
+                soft_timeout=soft_timeout,
+                timeout=timeout,
                 correlation_id=task_id,
             )
             # cannot create weakref to None
