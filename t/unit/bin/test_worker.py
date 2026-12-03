@@ -7,7 +7,7 @@ from click.testing import CliRunner
 
 from celery.app.log import Logging
 from celery.bin.celery import celery
-from celery.bin.worker import _concurrency_value
+from celery.bin.worker import AUTOSCALE, _concurrency_value
 from celery.worker.consumer.tasks import Tasks
 
 
@@ -175,3 +175,31 @@ class test_concurrency_value_callback:
         with pytest.raises(click.BadParameter) as exc_info:
             _concurrency_value(_mk_ctx(None), None, 'bogus')
         assert 'auto' in str(exc_info.value).lower()
+
+
+class test_autoscale_param:
+
+    def test_two_integers(self):
+        assert AUTOSCALE.convert('10,3', None, None) == (10, 3)
+
+    def test_single_integer(self):
+        assert AUTOSCALE.convert('5', None, None) == (5, 0)
+
+    def test_non_integer_value_reports_the_value(self):
+        with pytest.raises(click.UsageError) as exc_info:
+            AUTOSCALE.convert('1,x', None, None)
+        assert 'Expected two comma separated integers. Got 1,x instead.' in str(exc_info.value)
+
+    def test_too_many_values(self):
+        with pytest.raises(click.UsageError) as exc_info:
+            AUTOSCALE.convert('1,2,3', None, None)
+        assert 'or one integer. Got 3 instead.' in str(exc_info.value)
+
+
+def test_cli_autoscale_non_integer_is_a_usage_error(isolated_cli_runner: CliRunner):
+    res = isolated_cli_runner.invoke(
+        celery,
+        ["-A", "t.unit.bin.proj.app", "worker", "--autoscale", "1,x"],
+    )
+    assert res.exit_code == 2, (res, res.stdout)
+    assert "Got 1,x instead." in res.output
