@@ -60,9 +60,9 @@ def iter_open_logger_fds():
                 # Embedded beat closes descriptors not returned here. Socket
                 # handlers keep their descriptor outside the stream attribute.
                 if isinstance(handler, SysLogHandler):
-                    sock = handler.socket
+                    sock = getattr(handler, 'socket', None)
                 elif isinstance(handler, SocketHandler):
-                    sock = handler.sock
+                    sock = getattr(handler, 'sock', None)
                 else:
                     continue
                 if sock is not None and sock.fileno() >= 0:
