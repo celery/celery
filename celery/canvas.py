@@ -491,7 +491,7 @@ class Signature(dict):
 
             super().__init__(
                 task=task_name, args=tuple(args or ()),
-                kwargs=kwargs or {},
+                kwargs=dict(kwargs or {}),
                 options=dict(options or {}, **ex),
                 subtask_type=subtask_type,
                 immutable=immutable,
@@ -934,6 +934,8 @@ class Signature(dict):
             return _chain(seq_concat_seq(
                 (self,), other.unchain_tasks()), app=self._app)
         elif isinstance(other, group):
+            if _is_empty_group(other):
+                return _chain(self, app=self.app)
             # unroll group with one member
             other = maybe_unroll_group(other)
             # task | group() -> chain
@@ -1196,6 +1198,10 @@ class _chain(Signature):
         # Clone chain's tasks assigning signatures from link_error
         # to each task and adding the chain's links to the last task.
         tasks = [t.clone() for t in self.tasks]
+        if not tasks:
+            # An empty chain runs nothing and never calls its callbacks,
+            # so it adds nothing when composed into another canvas.
+            return tasks
         for sig in maybe_list(self.options.get('link')) or []:
             tasks[-1].link(sig)
         for sig in maybe_list(self.options.get('link_error')) or []:
@@ -1738,9 +1744,22 @@ class chunks(Signature):
     def apply_async(self, args=None, kwargs=None, **opts):
         args = args if args else ()
         kwargs = kwargs if kwargs else {}
+        # options stored on the signature (e.g. via .set() or freeze())
+        # are merged with the ones given to this call, as in Signature.apply_async
+        call_options = {k: v for k, v in opts.items() if v is not None}
+        _merged_args, _merged_kwargs, options = self._merge(options=call_options)
+        # A group cannot carry link/link_error (a chord is the group
+        # equivalent of a callback). A link stored on the signature was
+        # always ignored here, so keep ignoring it; one given to the call
+        # must still reach the group so that it raises as it always did,
+        # instead of being dropped and the callback never running.
+        for name in ('link', 'link_error'):
+            if name not in call_options:
+                options.pop(name, None)
+        route_name = options.pop('route_name', None) or task_name_from(self.kwargs.get('task'))
         return self.group().apply_async(
             args, kwargs,
-            route_name=task_name_from(self.kwargs.get('task')), **opts
+            route_name=route_name, **options
         )
 
     def group(self):
@@ -1755,11 +1774,42 @@ class chunks(Signature):
         return cls(task, it, n, app=app)()
 
 
+# Options that belong to the group itself, not to the tasks in it.
+_GROUP_ONLY_OPTIONS = frozenset({'task_id', 'group_id', 'group_index', 'chord'})
+
+
+def _give_options(tasks, options, app):
+    """Clone ``tasks`` with ``options``, going into nested groups.
+
+    group.apply_async() unrolls nested groups into their tasks, so their
+    tasks get the options too. A chain gets them as a whole, as it does there.
+    """
+    def give(task):
+        task = maybe_signature(task, app=app)
+        if isinstance(task, group):
+            task = task.clone()
+            task.tasks = _give_options(task.tasks, options, app)
+            return task
+        return task.clone(**options)
+
+    if isinstance(tasks, _regen):
+        return regen(give(t) for t in tasks)
+    return [give(t) for t in tasks]
+
+
 def _maybe_group(tasks, app):
     if isinstance(tasks, dict):
         tasks = signature(tasks, app=app)
 
-    if isinstance(tasks, (group, _chain)):
+    if isinstance(tasks, group):
+        # The group itself is dropped here, so give its execution options
+        # (countdown, queue, ...) to its tasks, as group.apply_async() would.
+        options = {k: v for k, v in tasks.options.items()
+                   if k not in _GROUP_ONLY_OPTIONS}
+        tasks = tasks.tasks
+        if options:
+            tasks = _give_options(tasks, options, app)
+    elif isinstance(tasks, _chain):
         tasks = tasks.tasks
     elif isinstance(tasks, abstract.CallableSignature):
         tasks = [tasks]
@@ -2516,9 +2566,14 @@ class _chord(Signature):
         body = self.body if body is None else body
         tasks = (self.tasks.clone() if isinstance(self.tasks, group)
                  else group(self.tasks, app=self.app))
-        return body.apply(
-            args=(tasks.apply(args, kwargs).get(propagate=propagate),),
-        )
+        # Header tasks that call Task.add_to_chord() put the results of
+        # the tasks they add here.
+        added = []
+        results = tasks.apply(
+            args, kwargs, _eager_chord_added=added,
+        ).get(propagate=propagate)
+        results += [result.get(propagate=propagate) for result in added]
+        return body.apply(args=(results,))
 
     @classmethod
     def _descend(cls, sig_obj):
@@ -2655,6 +2710,13 @@ class _chord(Signature):
         options.pop('task_id', None)
 
         header.options['task_id'] = group_id
+        # Tell the header tasks how many parts the chord waits for, so
+        # backends counting with ``incr`` don't restore the whole group on
+        # every part just to learn its size (#11045).  A header built from
+        # a generator is left lazy (#3021): those backends fall back to
+        # the size of the restored group.
+        if not isinstance(header.tasks, _regen):
+            body['chord_size'] = self._descend(header)
         # Reattach the callback stripped by _strip_chord_header_links before
         # publishing the header.
         header_result_args = header._freeze_group_tasks(group_id=group_id, chord=body, root_id=root_id)
