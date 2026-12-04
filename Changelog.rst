@@ -26,6 +26,14 @@ Unreleased
   client couldn't send tasks and a worker exited with "Unrecoverable error".
   It now logs a warning and creates the tables when the database is first
   used, as before 5.5 (#11189).
+- On Redis and SQS, rate-limited tasks waiting for their turn no longer stop
+  a worker from fetching other tasks. Each waiting task now raises the
+  prefetch count, like a task with an ETA, so without a cap one worker takes
+  the whole backlog of rate-limited tasks: it holds them in memory, a worker
+  that starts later gets none of them, and if the worker is killed they wait
+  for the visibility timeout. Deployments that use rate limits on Redis or
+  SQS should set :setting:`worker_eta_task_limit`. RabbitMQ 4 and quorum
+  queues use per-consumer prefetch and keep the old behaviour (#8119).
 
 
 .. _version-5.7.0:
