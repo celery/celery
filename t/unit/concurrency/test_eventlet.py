@@ -109,10 +109,18 @@ class test_Timer_real:
 
     @pytest.fixture
     def eventlet(self):
-        # EventletCase leaves stubbed modules behind, start from a clean import.
-        for mod in [mod for mod in sys.modules if mod.startswith('eventlet')]:
-            del sys.modules[mod]
-        return pytest.importorskip('eventlet')
+        # EventletCase leaves stubbed modules behind, start from a clean import
+        # and put the original modules back afterwards for the other tests.
+        saved = {
+            name: mod for name, mod in sys.modules.items()
+            if name.startswith('eventlet')
+        }
+        for name in saved:
+            del sys.modules[name]
+        yield pytest.importorskip('eventlet')
+        for name in [name for name in sys.modules if name.startswith('eventlet')]:
+            del sys.modules[name]
+        sys.modules.update(saved)
 
     @pytest.fixture
     def timer(self, eventlet):
