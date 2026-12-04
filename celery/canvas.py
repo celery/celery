@@ -480,6 +480,17 @@ class Signature(dict):
 
         if isinstance(task, dict):
             super().__init__(task)  # works like dict(d)
+            # Copy the nested kwargs mapping so mutating the caller's
+            # dict afterwards does not change this signature (cf. #11109,
+            # which fixed the same sharing for the kwargs argument).
+            # NOTE: 'options' is deliberately not copied here.  clone()
+            # stores linked signatures as plain dicts, and stamping a
+            # reconstructed link (via signature()/maybe_signature())
+            # must write through to that stored dict's options; copying
+            # it here would make the stamp land on a throwaway copy and
+            # the next reconstruction would not see it.
+            if isinstance(self.get('kwargs'), dict):
+                self['kwargs'] = dict(self['kwargs'])
         else:
             # Also supports using task class/instance instead of string name.
             try:
@@ -1675,6 +1686,10 @@ class _basemap(Signature):
         return cls(*cls._unpack_args(d['kwargs']), app=app, **d['options'])
 
     def __init__(self, task, it, **options):
+        if isinstance(it, list) and not isinstance(it, _regen):
+            # Copy so mutating the caller's list afterwards does not
+            # change this map (cf. #11109).
+            it = list(it)
         super().__init__(self._task_name, (),
                          {'task': task, 'it': regen(it)}, immutable=True, **options
                          )
@@ -1733,6 +1748,10 @@ class chunks(Signature):
         return cls(*cls._unpack_args(d['kwargs']), app=app, **d['options'])
 
     def __init__(self, task, it, n, **options):
+        if isinstance(it, list) and not isinstance(it, _regen):
+            # Copy so mutating the caller's list afterwards does not
+            # change these chunks (cf. #11109).
+            it = list(it)
         super().__init__('celery.chunks', (),
                          {'task': task, 'it': regen(it), 'n': n},
                          immutable=True, **options
@@ -1917,7 +1936,13 @@ class group(Signature):
                 tasks = tasks.tasks
             if isinstance(tasks, abstract.CallableSignature):
                 tasks = [tasks.clone()]
-            if not isinstance(tasks, _regen):
+            if isinstance(tasks, list) and not isinstance(tasks, _regen):
+                # Copy so mutating the caller's list (or the source
+                # group's list) afterwards does not change this group
+                # (cf. #11109, which fixed the same sharing for
+                # Signature kwargs).
+                tasks = list(tasks)
+            elif not isinstance(tasks, _regen):
                 # May potentially cause slow downs when using a
                 # generator of many tasks - Issue #6973
                 tasks = regen(tasks)
