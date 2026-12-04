@@ -1,6 +1,7 @@
 """Celery Command Line Interface."""
 import os
 import pathlib
+import signal
 import sys
 import traceback
 from importlib.metadata import entry_points
@@ -50,6 +51,21 @@ else:
         _PLUGINS = entry_points().get('celery.commands', [])
     except AttributeError:
         _PLUGINS = entry_points().select(group='celery.commands')
+
+
+def _install_early_sigterm_handler():
+    """Install an early SIGTERM handler before app loading.
+
+    On Linux, PID 1 ignores signals with SIG_DFL disposition. If SIGTERM
+    arrives while the application module is still being imported (before the
+    worker or beat installs its own handlers), the kernel silently drops it and
+    the process proceeds to start and consume tasks (issue #11194).
+    """
+    if hasattr(signal, 'SIGTERM') and signal.getsignal(signal.SIGTERM) == signal.SIG_DFL:
+        def _early_sigterm_handler(signum, frame):
+            raise SystemExit(128 + signum)
+
+        signal.signal(signal.SIGTERM, _early_sigterm_handler)
 
 
 @with_plugins(_PLUGINS)
@@ -131,6 +147,9 @@ def celery(ctx, app, broker, result_backend, loader, config, workdir,
         os.environ['CELERY_CONFIG_MODULE'] = config
     if skip_checks:
         os.environ['CELERY_SKIP_CHECKS'] = 'true'
+
+    if ctx.invoked_subcommand in ('worker', 'beat'):
+        _install_early_sigterm_handler()
 
     if isinstance(app, str):
         try:
