@@ -491,6 +491,22 @@ propagate exceptions.
 
 It's the same as always running ``apply()`` with ``throw=True``.
 
+.. versionchanged:: 5.8
+
+    A failing eager task now runs the same failure handlers as a
+    non-eager task before the exception is propagated to the caller:
+    ``on_failure``, the ``task_failure`` signal, ``after_return`` with
+    the ``FAILURE`` state, ``link_error`` errbacks, and an ``ERROR``
+    log entry. This is a long-standing behaviour change rather than a
+    regression: the exception has been re-raised before the handlers
+    since at least 4.0.0.
+
+    When a task running in a worker applies another task with
+    ``throw=True`` and handles the exception, the inner task now sends
+    ``task_failure`` and logs an error even though the outer task
+    succeeds. If the outer task lets the exception through, the failure
+    is reported twice.
+
 .. setting:: task_store_eager_result
 
 ``task_store_eager_result``
