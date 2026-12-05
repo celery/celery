@@ -787,9 +787,20 @@ class Request:
                 # before running on_chord_part_return() (Issue #11038).
                 # Complete the chord part return from the main process so the
                 # chord does not remain PENDING forever.
-                self.task.backend.on_chord_part_return(
-                    self._context, states.SUCCESS, result,
-                )
+                #
+                # Only Redis chord counting is idempotent per header id.
+                # Cache / DynamoDB / GCS backends increment a counter, so a
+                # repeated part return from the parent can double-count and
+                # fail chords that already completed in the child. Gate on the
+                # Redis Lua helper until those backends tolerate repeats.
+                # This recovery path runs in the consumer process and may join
+                # header results before ack; a raised join leaves a late-ack
+                # message unacked for redelivery.
+                backend = self.task.backend
+                if hasattr(backend, '_chord_part_return_script'):
+                    backend.on_chord_part_return(
+                        self._context, states.SUCCESS, result,
+                    )
             if self.task.acks_late:
                 self.acknowledge()
 

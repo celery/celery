@@ -50,6 +50,8 @@ def test_on_failure_worker_lost_after_success_runs_chord_part_return(app):
         'status': states.SUCCESS,
         'result': 42,
     }
+    # Pretend this is a Redis backend with idempotent chord counting.
+    req.task.backend._chord_part_return_script = object()
 
     req.on_failure(_make_worker_lost_einfo())
 
@@ -90,3 +92,77 @@ def test_on_failure_worker_lost_after_success_without_chord_skips_chord_return(a
     req.on_failure(_make_worker_lost_einfo())
 
     req.task.backend.on_chord_part_return.assert_not_called()
+
+
+def test_on_failure_worker_lost_skips_chord_return_without_redis_helper(app):
+    @app.task(shared=False)
+    def header_task():
+        return 42
+
+    chord_callback = {'task': 'proj.body', 'args': (), 'kwargs': {}}
+    body = ((), {}, {'callbacks': None, 'errbacks': None, 'chain': None, 'chord': chord_callback})
+    headers = {
+        'id': 'chord-header-cache',
+        'task': header_task.name,
+        'group': 'chord-group-cache',
+        'group_index': 0,
+    }
+    message = Mock()
+    message.headers = headers
+    message.properties = {'correlation_id': 'chord-header-cache', 'reply_to': ''}
+    message.delivery_info = {'routing_key': 'celery'}
+
+    req = Request(
+        message,
+        on_ack=Mock(),
+        on_reject=Mock(),
+        app=app,
+        task=header_task,
+        decoded=True,
+        body=body,
+    )
+    req.task.acks_late = True
+    req.task.backend = Mock()
+    req.task.backend.max_retries = 3
+    req.task.backend._ensure_retryable.return_value = {
+        'status': states.SUCCESS,
+        'result': 42,
+    }
+
+    req.on_failure(_make_worker_lost_einfo())
+
+    req.task.backend.on_chord_part_return.assert_not_called()
+    assert req.acknowledged
+
+
+def test_on_failure_worker_lost_counts_the_header_before_the_ack(app):
+    # If the part return raised after the ack, nothing would redeliver the
+    # header and the chord would stay PENDING.
+    @app.task(shared=False, acks_late=True)
+    def header_task():
+        return 42
+
+    chord_callback = {'task': 'proj.body', 'args': (), 'kwargs': {}}
+    message = Mock()
+    message.headers = {'id': 'chord-header-2', 'task': header_task.name,
+                       'group': 'chord-group-2', 'group_index': 0}
+    message.properties = {'correlation_id': 'chord-header-2', 'reply_to': ''}
+    message.delivery_info = {'routing_key': 'celery'}
+    calls = Mock()
+    req = Request(
+        message, on_ack=calls.ack, on_reject=Mock(), app=app,
+        task=header_task, decoded=True,
+        body=((), {}, {'callbacks': None, 'errbacks': None, 'chain': None,
+                       'chord': chord_callback}),
+    )
+    req.task.backend = Mock()
+    req.task.backend.max_retries = 3
+    req.task.backend._ensure_retryable.return_value = {
+        'status': states.SUCCESS, 'result': 42,
+    }
+    req.task.backend._chord_part_return_script = object()
+    req.task.backend.on_chord_part_return = calls.part_return
+
+    req.on_failure(_make_worker_lost_einfo())
+
+    assert [call[0] for call in calls.mock_calls] == ['part_return', 'ack']
