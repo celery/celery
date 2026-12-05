@@ -165,7 +165,10 @@ class Autoscaler(bgThread):
 
     @property
     def qty(self):
-        return len(state.reserved_requests)
+        # Rate-limit waiters are reserved for inspect only; they should not
+        # inflate pool size under --autoscale.
+        waiting = state.rate_limit_waiting_requests
+        return sum(1 for r in state.reserved_requests if r not in waiting)
 
     @property
     def processes(self):
