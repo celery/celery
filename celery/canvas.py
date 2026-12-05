@@ -693,11 +693,11 @@ class Signature(dict):
         """
         signature = self.clone()
         if args is not None:
-            signature.args = args
+            signature.args = tuple(args)
         if kwargs is not None:
-            signature.kwargs = kwargs
+            signature.kwargs = dict(kwargs)
         if options is not None:
-            signature.options = options
+            signature.options = dict(options)
         return signature
 
     def set(self, immutable=None, **options):
