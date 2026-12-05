@@ -8,7 +8,7 @@ from signal import SIGKILL
 from time import sleep
 
 import celery.utils
-from celery import Task, current_app, shared_task, signature
+from celery import Task, current_app, group, shared_task, signature
 from celery.canvas import Signature
 from celery.exceptions import Ignore
 from t.integration.tasks import *  # noqa
@@ -141,6 +141,26 @@ def kill_child_process_once(marker="/tmp/kill_child_process_once"):
 @shared_task
 def ignores():
     raise Ignore()
+
+
+@shared_task
+def send_groups_without_waiting(count: int) -> None:
+    """Send ``count`` groups of two tasks and drop their results."""
+    for _ in range(count):
+        group(noop.si(), noop.si()).apply_async()
+
+
+@shared_task(bind=True)
+def count_result_channels(self, count: int) -> int:
+    """Send ``count`` more groups, then return how many channels this
+    process's Redis result consumer keeps."""
+    import gc
+
+    gc.collect()
+    for _ in range(count):
+        group(noop.si(), noop.si()).apply_async()
+    pubsub = self.backend.result_consumer._pubsub
+    return len(pubsub.channels) if pubsub is not None else 0
 
 
 class LogsFailure(Task):
