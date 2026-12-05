@@ -1577,6 +1577,62 @@ class test_tasks(TasksCase):
         mytask.trail = False
         mytask.add_trail('foo')
 
+    @pytest.mark.parametrize(
+        'task_ignore_result,request_ignore_result,store_errors,expect_recorded',
+        [
+            (False, None, False, True),
+            (True, None, False, False),
+            (True, None, True, True),
+            (False, True, False, False),
+            (False, True, True, True),
+            (True, False, False, True),
+        ],
+    )
+    def test_add_trail__ignore_result(
+        self, task_ignore_result, request_ignore_result, store_errors, expect_recorded,
+    ):
+        @self.app.task(
+            shared=False,
+            ignore_result=task_ignore_result,
+            store_errors_even_if_ignored=store_errors,
+        )
+        def parent_task():
+            pass
+
+        req_kwargs = {'called_directly': False}
+        if request_ignore_result is not None:
+            req_kwargs['ignore_result'] = request_ignore_result
+        parent_task.push_request(**req_kwargs)
+        try:
+            assert parent_task.add_trail('foo') == 'foo'
+            expected = ['foo'] if expect_recorded else []
+            assert parent_task.request.children == expected
+        finally:
+            parent_task.pop_request()
+
+    def test_send_task_inside_ignored_result_parent_skips_children(self):
+        from celery._state import _task_stack
+
+        @self.app.task(bind=True, shared=False, ignore_result=True)
+        def parent_ignored(self):
+            pass
+
+        @self.app.task(shared=False)
+        def child():
+            pass
+
+        _task_stack.push(parent_ignored)
+        try:
+            parent_ignored.push_request(called_directly=False)
+            try:
+                for _ in range(5):
+                    self.app.send_task(child.name)
+                assert parent_ignored.request.children == []
+            finally:
+                parent_ignored.pop_request()
+        finally:
+            _task_stack.pop()
+
     def test_repr_v2_compat(self):
         self.mytask.__v2_compat__ = True
         assert 'v2 compatible' in repr(self.mytask)
