@@ -27,6 +27,14 @@ Unreleased
   It now logs a warning and creates the tables when the database is first
   used, as before 5.5 (#11189).
 
+- A task's errbacks no longer run beside a link or next chain step that was
+  already sent (#10954). A prefork pool process now writes a marker on the
+  worker host right after sending them, and if it's lost before storing the
+  result, the worker stores ``SUCCESS`` from the marker instead of
+  ``FAILURE``. A result that can't be stored after they were sent is still
+  recorded as ``FAILURE``, without calling the errbacks or failing the rest
+  of the chain.
+
 
 .. _version-5.7.0:
 

@@ -16,11 +16,12 @@ from kombu.utils.objects import cached_property
 
 from celery import current_app, signals, states
 from celery.app.task import Context
-from celery.app.trace import fast_trace_task, task_has_custom, trace_task, trace_task_ret
+from celery.app.trace import fast_trace_task, pop_callbacks_marker, task_has_custom, trace_task, trace_task_ret
 from celery.concurrency.base import BasePool
 from celery.exceptions import (BackendGetMetaError, Ignore, InvalidTaskError, Reject, Replaced, Retry,
                                TaskRevokedError, Terminated, TimeLimitExceeded, WorkerLostError)
 from celery.platforms import signals as _signals
+from celery.result import result_from_tuple
 from celery.utils.functional import maybe, maybe_list, noop
 from celery.utils.log import get_logger
 from celery.utils.nodenames import gethostname
@@ -780,6 +781,9 @@ class Request:
             return self.on_retry(exc_info)
 
         is_worker_lost = isinstance(exc, WorkerLostError)
+        # A pool process that sent the task's link leaves a marker on this
+        # host until the result is stored. Remove it whatever happens next.
+        marker = pop_callbacks_marker(self.id) if is_worker_lost else None
 
         # _success_was_stored() returns the meta dictionary if the task
         # already stored SUCCESS, or False otherwise. This allows us to reuse
@@ -806,6 +810,11 @@ class Request:
                 result=saferepr(result, self.task.resultrepr_maxsize),
                 runtime=None,
             )
+            return
+
+        if marker is not None and self._promote_callbacks_sent(marker):
+            # The pool process sent the link or next chain step and was lost
+            # before storing the result (#10954).
             return
 
         max_retries_exceeded = False
@@ -962,6 +971,50 @@ class Request:
         except Exception:  # pylint: disable=broad-except
             # No backend, or it can't be reached: keep the failure handling.
             return False
+
+    def _promote_callbacks_sent(self, marker):
+        """Store SUCCESS for a task lost after its link was sent (#10954).
+
+        ``marker`` is what the pool process wrote with
+        :func:`~celery.app.trace.write_callbacks_marker` right after it
+        published the link or next chain step: the return value and the
+        children. The link will run, so recording FAILURE and calling the
+        errbacks would give the task both outcomes. Store what the pool
+        process was about to store instead.
+        """
+        backend = self.task.backend
+        context = self._context
+        try:
+            meta = backend.decode(marker)
+            result = meta['result']
+            # Restore request.children so the stored result lists the link
+            # it published (#1936).
+            context.children.extend(
+                result_from_tuple(child, app=self.task.app)
+                for child in meta.get('children') or ()
+            )
+        except Exception:  # pylint: disable=broad-except
+            error('Task %s[%s] could not read its callbacks-sent marker',
+                  self.name, self.id, exc_info=True)
+            return False
+
+        warn('Task %s[%s] sent its callbacks before the worker was lost; '
+             'storing SUCCESS', self.name, self.id)
+        try:
+            backend.mark_as_done(self.id, result, request=context)
+        except Exception:  # pylint: disable=broad-except
+            # The link is out either way: don't call the errbacks, but say
+            # that the result is missing.
+            error('Task %s[%s] sent its callbacks but its result could not '
+                  'be stored', self.name, self.id, exc_info=True)
+        if self.task.acks_late:
+            self.acknowledge()
+        self.send_event(
+            'task-succeeded',
+            result=saferepr(result, self.task.resultrepr_maxsize),
+            runtime=None,
+        )
+        return True
 
     def _worker_lost_info(self, exc):
         if isinstance(exc, SystemExit):

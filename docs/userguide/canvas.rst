@@ -250,6 +250,17 @@ to ``apply_async``:
 The callback will only be applied if the task exited successfully,
 and it will be applied with the return value of the parent task as argument.
 
+.. versionchanged:: 5.7.1
+
+    The error callbacks no longer run beside a callback that was already
+    sent. With the prefork pool, a pool process lost after it sent the
+    callbacks and before it stored the result leaves a marker on the worker
+    host, and the worker stores ``SUCCESS`` from it instead of ``FAILURE``.
+    A loss in the microseconds between sending the callbacks and writing
+    the marker can still run both. A result that can't be stored after the
+    callbacks were sent is recorded as ``FAILURE``, but the error callbacks
+    aren't called and the rest of the chain isn't failed.
+
 As I mentioned earlier, any arguments you add to a signature,
 will be prepended to the arguments specified by the signature itself!
 
