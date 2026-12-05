@@ -1810,3 +1810,19 @@ class test_TaskPool:
         # spawned children must be flagged as fresh interpreters so they
         # re-run setup_worker_optimizations in process_initializer.
         assert os.environ.get('FORKED_BY_MULTIPROCESSING') == '1'
+
+    @patch.dict(os.environ, clear=False)
+    @patch('celery.concurrency.prefork.set_start_method')
+    @patch('celery.concurrency.prefork.set_forkserver_preload')
+    def test_on_start_forkserver(self, preload, set_start_method):
+        os.environ.pop('FORKED_BY_MULTIPROCESSING', None)
+        pool = TaskPool(4, start_method='forkserver')
+
+        def create_pool(*args, **kwargs):
+            preload.assert_called_once_with([])
+            set_start_method.assert_called_once_with('forkserver', force=True)
+            assert os.environ['FORKED_BY_MULTIPROCESSING'] == '1'
+            return Mock()
+
+        pool.BlockingPool = create_pool
+        pool.on_start()

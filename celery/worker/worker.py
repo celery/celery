@@ -17,7 +17,7 @@ import sys
 from datetime import datetime, timezone
 from time import sleep
 
-from billiard import cpu_count
+from billiard import cpu_count, get_all_start_methods
 from kombu.utils.compat import detect_environment
 
 from celery import bootsteps
@@ -476,10 +476,16 @@ class WorkController:
         self.pool_start_method = either(
             'worker_pool_start_method', pool_start_method,
         )
-        if self.pool_start_method not in ('fork', 'spawn'):
+        if self.pool_start_method not in ('fork', 'spawn', 'forkserver'):
             raise ImproperlyConfigured(
-                "worker_pool_start_method must be 'fork' or 'spawn', "
-                f"got {self.pool_start_method!r}.")
+                "worker_pool_start_method must be 'fork', 'spawn' or "
+                f"'forkserver', got {self.pool_start_method!r}.")
+        if self.pool_start_method == 'forkserver' and (
+            sys.platform not in ('linux', 'darwin')
+            or 'forkserver' not in get_all_start_methods()
+        ):
+            raise ImproperlyConfigured(
+                "The 'forkserver' pool start method is unavailable on this platform.")
         self.statedb = either('worker_state_db', statedb, state_db)
         self.schedule_filename = either(
             'beat_schedule_filename', schedule_filename,
