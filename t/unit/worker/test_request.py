@@ -1293,6 +1293,104 @@ class test_Request(RequestCase):
         with pytest.raises(TaskRevokedError):
             job.execute_using_pool(None)
 
+    def _run_queued_pool_revocation(self, pool_type, expire=False):
+        import threading
+
+        if pool_type == 'gevent':
+            gevent = pytest.importorskip('gevent')
+            from gevent.event import Event as PoolEvent
+
+            from celery.concurrency.gevent import TaskPool
+            pool = TaskPool(1)
+        else:
+            from celery.concurrency.thread import TaskPool
+            PoolEvent = threading.Event
+            pool = TaskPool(1)
+
+        ran = []
+        started = PoolEvent()
+        release = PoolEvent()
+
+        @self.app.task(shared=False)
+        def hold():
+            started.set()
+            assert release.wait(timeout=5)
+            return 'held'
+
+        @self.app.task(shared=False)
+        def target(label):
+            ran.append(label)
+            return label
+
+        def _trace(*args):
+            self.app.set_current()
+            return trace_task_ret(*args)
+
+        req1_cls = create_request_cls(
+            Request, hold, pool, 'foo', None, trace=_trace, app=self.app,
+        )
+        req2_cls = create_request_cls(
+            Request, target, pool, 'foo', None, trace=_trace, app=self.app,
+        )
+        req1 = self.xRequest(name=hold.name, args=[], kwargs={}, Request=req1_cls)
+        req2_head = {}
+        if expire:
+            req2_head['expires'] = (
+                datetime.now(timezone.utc) + timedelta(seconds=60)
+            ).isoformat()
+        req2 = self.xRequest(
+            name=target.name, args=['ran'], kwargs={}, Request=req2_cls,
+            **req2_head,
+        )
+
+        pool.start()
+        try:
+            self.app.set_default()
+            r1 = req1.execute_using_pool(pool)
+            assert started.wait(timeout=5)
+
+            if pool_type == 'gevent':
+                # Pool.spawn blocks while limit=1 slot is busy, mirroring a
+                # queued consumer greenlet waiting for pool capacity.
+                submit_greenlet = gevent.spawn(req2.execute_using_pool, pool)
+                gevent.sleep(0)
+                if expire:
+                    req2.expires = datetime.now(timezone.utc) - timedelta(seconds=1)
+                else:
+                    revoked.add(req2.id)
+                release.set()
+                r2 = submit_greenlet.get(timeout=5)
+                assert submit_greenlet.exception is None
+                r1.get(timeout=5)
+                r2.get(timeout=5)
+                assert r2.exception is None
+            else:
+                r2 = req2.execute_using_pool(pool)
+                if expire:
+                    req2.expires = datetime.now(timezone.utc) - timedelta(seconds=1)
+                else:
+                    revoked.add(req2.id)
+                release.set()
+                r1.get(timeout=5)
+                r2.get(timeout=5)
+
+            assert ran == []
+            assert req2._already_revoked is True
+            assert req2.acknowledged is True
+            assert req2.time_start is None
+        finally:
+            release.set()
+            revoked.discard(req2.id)
+            pool.stop()
+
+    @pytest.mark.parametrize('pool_type', ['thread', 'gevent'])
+    def test_execute_using_pool__pool_skips_revoked_while_queued(self, pool_type):
+        self._run_queued_pool_revocation(pool_type, expire=False)
+
+    @pytest.mark.parametrize('pool_type', ['thread', 'gevent'])
+    def test_execute_using_pool__pool_skips_expired_while_queued(self, pool_type):
+        self._run_queued_pool_revocation(pool_type, expire=True)
+
     def test_on_accepted_acks_early(self):
         job = self.xRequest()
         job.on_accepted(pid=os.getpid(), time_accepted=monotonic())
@@ -2900,3 +2998,48 @@ class test_create_request_class(RequestCase):
         assert job._apply_result
         weakref_ref.assert_called_with(self.pool.apply_async())
         assert job._apply_result is weakref_ref()
+
+    def test_execute_using_pool__non_signal_safe_accept_callback_revoked(self):
+        from celery.concurrency.base import apply_target
+
+        self.pool.signal_safe = False
+        job = self.zRequest(
+            id=uuid(), revoked_tasks=set(), ref=Mock(name='weakref.ref'),
+        )
+        job.execute_using_pool(self.pool)
+        accept_callback = self.pool.apply_async.call_args[1]['accept_callback']
+        assert accept_callback is not job.on_accepted
+
+        target = Mock(name='target')
+        callback = Mock(name='callback')
+        revoked.add(job.id)
+        try:
+            apply_target(target, accept_callback=accept_callback, callback=callback)
+        finally:
+            revoked.discard(job.id)
+
+        target.assert_not_called()
+        callback.assert_not_called()
+        assert job._already_revoked is True
+        assert job.acknowledged is True
+        assert job.time_start is None
+        assert job.task.backend.get_status(job.id) == states.REVOKED
+
+    def test_execute_using_pool__non_signal_safe_accept_callback_runs(self):
+        from celery.concurrency.base import apply_target
+
+        self.pool.signal_safe = False
+        job = self.zRequest(
+            id=uuid(), revoked_tasks=set(), ref=Mock(name='weakref.ref'),
+        )
+        job.execute_using_pool(self.pool)
+        accept_callback = self.pool.apply_async.call_args[1]['accept_callback']
+
+        target = Mock(name='target', return_value=(False, 'ok', 0.01))
+        callback = Mock(name='callback')
+        apply_target(target, accept_callback=accept_callback, callback=callback)
+
+        target.assert_called_once_with()
+        callback.assert_called_once_with((False, 'ok', 0.01))
+        assert job._already_revoked is False
+        assert job.time_start is not None

@@ -9,7 +9,7 @@ from billiard.einfo import ExceptionInfo
 
 from celery import concurrency
 from celery.concurrency.base import BasePool, apply_target
-from celery.exceptions import WorkerShutdown, WorkerTerminate
+from celery.exceptions import TaskRevokedError, WorkerShutdown, WorkerTerminate
 
 
 class test_BasePool:
@@ -49,6 +49,25 @@ class test_BasePool:
             'target': (3, (8, 16)),
             'callback': (4, (42,)),
         }
+
+    def test_apply_target__revoked_in_accept_callback(self):
+        target = Mock(name='target')
+        callback = Mock(name='callback')
+        accept_callback = Mock(
+            name='accept_callback',
+            side_effect=TaskRevokedError('revoked-task'),
+        )
+
+        assert apply_target(
+            target,
+            args=(1, 2),
+            callback=callback,
+            accept_callback=accept_callback,
+        ) is None
+
+        accept_callback.assert_called_once()
+        target.assert_not_called()
+        callback.assert_not_called()
 
     def test_apply_target__propagate(self):
         target = Mock(name='target')
