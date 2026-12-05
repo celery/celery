@@ -2787,7 +2787,7 @@ class test_group(CanvasCase):
         assert task.args == (1, 2)
 
     def test_group_freeze_preserves_nested_group_order(self):
-        a, b, c, d = [self.add.s(1, 2).set(task_id=task_id) for task_id in "abcd"]
+        a, b, c, d = (self.add.s(1, 2).set(task_id=task_id) for task_id in "abcd")
         result = group(a, group(b, c), d).freeze()
 
         assert [child.id for child in result.results] == ["a", "b", "c", "d"]
