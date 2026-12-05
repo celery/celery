@@ -7,6 +7,7 @@ import os
 import platform
 import shelve
 import sys
+import threading
 import weakref
 import zlib
 from collections import Counter
@@ -112,6 +113,9 @@ revoked = LimitedSet(maxlen=REVOKES_MAX, expires=REVOKE_EXPIRES)
 #: Mapping of stamped headers flagged for revoking.
 revoked_stamps = {}
 
+#: Lock serializing updates to :data:`revoked_stamps`.
+revoked_stamps_lock = threading.Lock()
+
 
 def merge_revoked(task_ids):
     """Add task ids revoked elsewhere: on another worker, or before a restart.
@@ -151,7 +155,8 @@ def reset_state():
     total_count.clear()
     all_total_count[:] = [0]
     revoked.clear()
-    revoked_stamps.clear()
+    with revoked_stamps_lock:
+        revoked_stamps.clear()
 
 
 def maybe_shutdown():
