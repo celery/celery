@@ -2118,6 +2118,21 @@ class test_chord:
         result = c()
         assert result.get() == inputs
 
+    def test_chord_preserves_nested_group_result_order(self, manager):
+        try:
+            manager.app.backend.ensure_chords_allowed()
+        except NotImplementedError as exc:
+            pytest.skip(str(exc))
+
+        header = [
+            identity.s("a"),
+            group(identity.s("b"), identity.s("c")),
+            identity.s("d"),
+        ]
+        result = chord(header, identity.s()).apply_async()
+
+        assert result.get(timeout=TIMEOUT) == ["a", "b", "c", "d"]
+
     @pytest.mark.parametrize(
         "errback_task", [errback_old_style, errback_new_style, ],
     )
