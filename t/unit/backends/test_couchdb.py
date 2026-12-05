@@ -118,6 +118,36 @@ class test_CouchBackend:
             assert x.password == 'mysecret'
             assert x.port == 123
 
+    @pytest.mark.parametrize('username,password', [
+        ('admin', 'plain'),
+        ('admin', 'p@ss'),
+        ('admin', 'p@ss/w'),
+        ('admin', 'p#ss'),
+        ('admin', 'p?ss'),
+        ('admin', 'p:ss'),
+        ('admin', 'p%ss'),
+        ('admin', 'p ss'),
+        ('ad@min', 'secret'),
+    ])
+    def test_connection_string_quotes_credentials(self, username, password):
+        """Credentials must survive pycouchdb's parsing of the conn string.
+
+        kombu percent-decodes credentials out of the backend URL and
+        pycouchdb percent-decodes them again out of the connection string,
+        so CouchBackend must re-encode them: reserved characters otherwise
+        corrupt the URL or crash extract_credentials on an extra '@'.
+        """
+        from urllib.parse import quote
+
+        from pycouchdb.utils import extract_credentials
+        url = 'http://{}:{}@myhost:123/mycoolcontainer'.format(
+            quote(username, safe=''), quote(password, safe=''))
+        x = CouchBackend(url, app=self.app)
+        x._get_connection()
+        conn_string = self.Server.call_args[0][0]
+        _, credentials = extract_credentials(conn_string)
+        assert credentials == (username, password)
+
 
 class CouchSessionMock:
     """
