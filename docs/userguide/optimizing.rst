@@ -230,8 +230,8 @@ instantly). A similar issue can occur when your tasks always exceed
 
 .. _optimizing-pool-start-method:
 
-Pool start method (fork vs spawn)
----------------------------------
+Pool start methods
+------------------
 
 .. versionadded:: 5.7
 
@@ -258,6 +258,22 @@ The trade-offs of ``"spawn"`` are slower start-up, higher memory usage (no
 copy-on-write sharing), and the requirement that your app and task arguments
 are picklable and that your worker entry point is guarded by
 ``if __name__ == '__main__':``.
+
+On Linux and macOS, ``"forkserver"`` is another opt-in choice:
+
+.. code-block:: python
+
+    worker_pool_start_method = "forkserver"
+    worker_forkserver_preload = ["myapp.models"]
+
+Pool children inherit memory from a separate fork server. Preloading
+fork-safe modules lets the children share that memory copy-on-write without
+inheriting the running worker parent's state. With an empty
+:setting:`worker_forkserver_preload`, the children import the application
+themselves.
+
+The fork server keeps its preloaded modules when the pool is restarted.
+Restart the whole worker to pick up changes to those modules.
 
 
 .. rubric:: Footnotes

@@ -17,7 +17,7 @@ import sys
 from datetime import datetime, timezone
 from time import sleep
 
-from billiard import cpu_count
+from billiard import cpu_count, get_all_start_methods
 from kombu.utils.compat import detect_environment
 
 from celery import bootsteps
@@ -456,7 +456,8 @@ class WorkController:
                        prefetch_multiplier=None, disable_rate_limits=None,
                        worker_lost_wait=None,
                        max_memory_per_child=None,
-                       pool_start_method=None, **_kw):
+                       pool_start_method=None, forkserver_preload=None,
+                       **_kw):
         either = self.app.either
         self.loglevel = loglevel
         self.logfile = logfile
@@ -476,9 +477,29 @@ class WorkController:
         self.pool_start_method = either(
             'worker_pool_start_method', pool_start_method,
         )
-        if self.pool_start_method not in ('fork', 'spawn'):
+        if self.pool_start_method not in ('fork', 'spawn', 'forkserver'):
             raise ImproperlyConfigured(
-                "worker_pool_start_method must be 'fork' or 'spawn', "
+                "worker_pool_start_method must be 'fork', 'spawn' or "
+                f"'forkserver', got {self.pool_start_method!r}.")
+        if self.pool_start_method == 'forkserver' and (
+            sys.platform not in ('linux', 'darwin')
+            or 'forkserver' not in get_all_start_methods()
+        ):
+            raise ImproperlyConfigured(
+                "The 'forkserver' pool start method is unavailable on this platform.")
+        self.forkserver_preload = either(
+            'worker_forkserver_preload', forkserver_preload,
+        )
+        if not isinstance(self.forkserver_preload, (list, tuple)) or not all(
+            isinstance(module, str) and module.strip()
+            for module in self.forkserver_preload
+        ):
+            raise ImproperlyConfigured(
+                "worker_forkserver_preload must be a list of module names.")
+        if self.forkserver_preload and self.pool_start_method != 'forkserver':
+            raise ImproperlyConfigured(
+                "worker_forkserver_preload requires "
+                "worker_pool_start_method to be 'forkserver', "
                 f"got {self.pool_start_method!r}.")
         self.statedb = either('worker_state_db', statedb, state_db)
         self.schedule_filename = either(
