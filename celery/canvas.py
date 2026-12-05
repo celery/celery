@@ -2287,7 +2287,7 @@ class group(Signature):
             task = maybe_signature(stack.popleft(), app=self._app).clone()
             # if this is a group, flatten it by adding all of the group's tasks to the stack
             if isinstance(task, group):
-                stack.extendleft(task.tasks)
+                stack.extendleft(reversed(task.tasks))
             elif isinstance(task, _chain) and not task.tasks:
                 # An empty chain contributes no task and has no result to
                 # freeze; drop it here as ``_prepared`` does.  (Issue #9772)
