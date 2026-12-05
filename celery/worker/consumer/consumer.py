@@ -33,8 +33,8 @@ from celery.utils.text import truncate
 from celery.utils.threads import bound_open_broker_sockets
 from celery.utils.time import humanize_seconds, rate
 from celery.worker import loops
-from celery.worker.state import (active_requests, maybe_shutdown, requests, reserved_requests, scheduled_requests,
-                                 successful_requests, task_reserved)
+from celery.worker.state import (active_requests, maybe_shutdown, rate_limit_waiting_requests, requests,
+                                 reserved_requests, scheduled_requests, successful_requests, task_reserved)
 
 __all__ = ('Consumer', 'Evloop', 'dump_body')
 
@@ -86,11 +86,14 @@ Please see
 https://docs.celeryq.dev/en/latest/internals/protocol.html
 for more information.
 
-The full contents of the message body was: %s
+The full contents of the message body was:
+%s
 
-The full contents of the message headers: %s
+The full contents of the message headers:
+%s
 
-The delivery info for this task is: %s
+The delivery info for this task is:
+%s
 """
 
 #: Error message for when an invalid task message is received.
@@ -102,7 +105,8 @@ Please ensure your message conforms to the task
 message protocol as described here:
 https://docs.celeryq.dev/en/latest/internals/protocol.html
 
-The full contents of the message body was: %s
+The full contents of the message body was:
+%s
 """
 
 MESSAGE_DECODE_ERROR = """\
@@ -122,7 +126,7 @@ Task %s cannot be acknowledged after a connection loss since late acknowledgemen
 Terminating it instead.
 """
 
-CANCEL_TASKS_BY_DEFAULT = """\
+CANCEL_TASKS_BY_DEFAULT = """
 In Celery 5.1 we introduced an optional breaking change which
 on connection loss cancels all currently executed tasks with late acknowledgement enabled.
 These tasks cannot be acknowledged as the connection is gone, and the tasks are automatically redelivered
@@ -363,6 +367,8 @@ class Consumer:
             abs(index) * self.prefetch_multiplier)
 
     def _limit_move_to_pool(self, request):
+        # Already reserved while waiting in the rate-limit bucket.
+        rate_limit_waiting_requests.discard(request)
         self.on_task_request(request)
 
     def _schedule_bucket_request(self, bucket):
@@ -411,12 +417,14 @@ class Consumer:
 
     def _limit_task(self, request, bucket, tokens):
         task_reserved(request)
+        rate_limit_waiting_requests.add(request)
         bucket.add((request, tokens))
         return self._schedule_bucket_request(bucket)
 
     def _limit_post_eta(self, request, bucket, tokens):
         self.qos.decrement_eventually()
         task_reserved(request)
+        rate_limit_waiting_requests.add(request)
         bucket.add((request, tokens))
         return self._schedule_bucket_request(bucket)
 
@@ -1051,6 +1059,11 @@ class Consumer:
         requests_to_cancel = tuple(filter(should_cancel, active_requests))
 
         if requests_to_cancel:
+            from celery.concurrency.thread import TaskPool as ThreadPool
+
+            if isinstance(self.pool, ThreadPool):
+                logger.warning('The threads pool cannot terminate running tasks. Waiting for them to finish.')
+                return
             for request in requests_to_cancel:
                 # For acks_late tasks, don't emit RETRY signal since broker will handle redelivery
                 # For non-acks_late tasks, ask for the cancellation to be
