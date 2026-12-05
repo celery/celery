@@ -970,7 +970,10 @@ class test_RedisResultConsumer:
         consumer.drain_events(timeout=0)
         consumer.cancel_for('some-task')
 
+        # consume_from() first reads the replies that already arrived
+        # (the fake connection always has one).
         assert calls == [
+            *[('get_message', True)] * consumer.max_drain_received,
             ('subscribe', True),
             ('get_message', True),
             ('unsubscribe', True),
@@ -1098,6 +1101,83 @@ class test_RedisResultConsumer:
         consumer.consume_from('some-task')
         assert consumer._pubsub is not None
         assert b'celery-task-meta-some-task' in consumer._pubsub._subscribed_to
+
+    def test_consume_from_reads_received_replies_first(self):
+        # Issue #6963: replies to subscribe/unsubscribe were only read while
+        # waiting for a result, so a process that never waits kept them all.
+        consumer = self.get_consumer()
+        consumer.start('initial')
+        pubsub = consumer._pubsub
+        calls = []
+        pubsub.connection.can_read.side_effect = [True, True, False]
+        pubsub.get_message.side_effect = \
+            lambda timeout=None: calls.append(('get_message', timeout))
+        pubsub.subscribe.side_effect = \
+            lambda *keys: calls.append(('subscribe', keys))
+        consumer.consume_from('some-task')
+        assert calls == [
+            ('get_message', 0),
+            ('get_message', 0),
+            ('subscribe', (b'celery-task-meta-some-task',)),
+        ]
+
+    def test_consume_from_leaves_reads_to_socket_waiter(self):
+        # A thread in drain_events() waits on the socket without the lock;
+        # reading here could take its result and leave it waiting.
+        consumer = self.get_consumer()
+        consumer.start('initial')
+        pubsub = consumer._pubsub
+        pubsub.connection.can_read.side_effect = None
+        pubsub.connection.can_read.return_value = True
+        consumer._socket_waiter = True
+        consumer.consume_from('some-task')
+        pubsub.get_message.assert_not_called()
+        pubsub.subscribe.assert_called_with(b'celery-task-meta-some-task')
+
+    def test_consume_from_handles_result_read_before_subscribing(self):
+        meta = {'task_id': 'initial', 'status': states.SUCCESS}
+        message = {'type': 'message', 'data': b'encoded-meta'}
+        consumer = self.get_consumer()
+        consumer.start('initial')
+        consumer._pubsub.connection.can_read.side_effect = [True, False]
+        consumer._pubsub.get_message.side_effect = None
+        consumer._pubsub.get_message.return_value = message
+        with patch.object(consumer, '_decode_result', return_value=meta), \
+                patch.object(
+                    consumer, 'on_state_change') as on_state_change:
+            consumer.consume_from('some-task')
+        on_state_change.assert_called_once_with(meta, message)
+
+    def test_consume_from_reads_at_most_max_drain_received(self):
+        consumer = self.get_consumer()
+        consumer.start('initial')
+        consumer.max_drain_received = 3
+        consumer._pubsub.connection.can_read.return_value = True
+        consumer.consume_from('some-task')
+        assert consumer._pubsub.get_message.call_count == 3
+        assert b'celery-task-meta-some-task' in consumer._pubsub._subscribed_to
+
+    def test_consume_from_subscribes_after_read_timeout(self):
+        consumer = self.get_consumer()
+        consumer.start('initial')
+        consumer._pubsub.get_message.side_effect = socket.timeout()
+        consumer.consume_from('some-task')
+        assert consumer._pubsub.get_message.call_count == 1
+        assert b'celery-task-meta-some-task' in consumer._pubsub._subscribed_to
+
+    def test_consume_from_subscribes_after_read_connection_error(self):
+        consumer = self.get_consumer()
+        consumer.start('initial')
+        old = consumer._pubsub
+        old.get_message.side_effect = ConnectionError()
+        with patch.object(consumer, '_reconnect',
+                          wraps=consumer._reconnect) as reconnect:
+            consumer.consume_from('some-task')
+        reconnect.assert_called_once_with()
+        assert old.get_message.call_count == 1
+        assert consumer._pubsub is not old
+        assert consumer._pubsub._subscribed_to == {
+            b'celery-task-meta-initial', b'celery-task-meta-some-task'}
 
     def test_drain_events_processes_message(self):
         meta = {'task_id': 'initial', 'status': states.SUCCESS}
