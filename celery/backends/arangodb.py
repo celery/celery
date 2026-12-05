@@ -178,8 +178,11 @@ class ArangoDbBackend(KeyValueStoreBackend):
         checkpoint = (self.app.now() - self.expires_delta).isoformat()
         self.db.AQLQuery(
             """
+            LET checkpoint = DATE_TIMESTAMP(@checkpoint)
             FOR record IN @@collection
-                FILTER record.task.date_done < @checkpoint
+                LET task = IS_STRING(record.task) ? JSON_PARSE(record.task) : record.task
+                FILTER IS_OBJECT(task) AND IS_DATESTRING(task.date_done)
+                FILTER DATE_TIMESTAMP(task.date_done) < checkpoint
                 REMOVE record IN @@collection
             """,
             bindVars={
