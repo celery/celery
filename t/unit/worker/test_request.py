@@ -3043,3 +3043,53 @@ class test_create_request_class(RequestCase):
         callback.assert_called_once_with((False, 'ok', 0.01))
         assert job._already_revoked is False
         assert job.time_start is not None
+
+    def test_execute_using_pool__base_request_checks_again(self):
+        # Request.execute_using_pool() has its own copy of the call.
+        self.pool.signal_safe = False
+        job = self.xRequest(id=uuid())
+        job.execute_using_pool(self.pool)
+        accept_callback = self.pool.apply_async.call_args[1]['accept_callback']
+
+        revoked.add(job.id)
+        try:
+            with pytest.raises(TaskRevokedError):
+                accept_callback(1, 1.0)
+        finally:
+            revoked.discard(job.id)
+        assert job.time_start is None
+
+    def test_execute_using_pool__pool_without_signal_safe_is_left_alone(self):
+        del self.pool.signal_safe
+        job = self.zRequest(
+            id=uuid(), revoked_tasks=set(), ref=Mock(name='weakref.ref'),
+        )
+        job.execute_using_pool(self.pool)
+        accept_callback = self.pool.apply_async.call_args[1]['accept_callback']
+        assert accept_callback == job.on_accepted
+
+    def test_execute_using_pool__terminated_while_waiting(self):
+        # revoke(terminate=True) on a task that waits in a pool that cannot
+        # kill a job: the task is skipped, announced once and not left active.
+        from celery.worker import state as worker_state
+
+        self.pool.signal_safe = False
+        self.pool.terminate_job.side_effect = NotImplementedError()
+        job = self.xRequest(id=uuid())
+        job.execute_using_pool(self.pool)
+        accept_callback = self.pool.apply_async.call_args[1]['accept_callback']
+
+        revoked.add(job.id)
+        try:
+            job.terminate(self.pool, signal='TERM')
+            with self.assert_signal_called(
+                    task_revoked, sender=job.task, request=job._context,
+                    terminated=False, signum=None, expired=False):
+                with pytest.raises(TaskRevokedError):
+                    accept_callback(1, 1.0)
+            assert job.time_start is None
+            assert job not in worker_state.active_requests
+            self.pool.terminate_job.assert_not_called()
+        finally:
+            revoked.discard(job.id)
+            worker_state.active_requests.discard(job)

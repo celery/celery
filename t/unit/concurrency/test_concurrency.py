@@ -69,6 +69,20 @@ class test_BasePool:
         target.assert_not_called()
         callback.assert_not_called()
 
+    def test_apply_target__other_error_in_accept_callback_is_raised(self):
+        target = Mock(name='target')
+        callback = Mock(name='callback')
+        accept_callback = Mock(
+            name='accept_callback',
+            side_effect=KeyError('other'),
+        )
+
+        with pytest.raises(KeyError):
+            apply_target(target, callback=callback, accept_callback=accept_callback)
+
+        target.assert_not_called()
+        callback.assert_not_called()
+
     def test_apply_target__propagate(self):
         target = Mock(name='target')
         target.side_effect = KeyError()
