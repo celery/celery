@@ -2126,12 +2126,12 @@ class test_chord:
 
         header = [
             identity.s("a"),
-            group(identity.s("b"), identity.s("c")),
-            identity.s("d"),
+            group(identity.s("b"), identity.s("c"), identity.s("d")),
+            identity.s("e"),
         ]
         result = chord(header, identity.s()).apply_async()
 
-        assert result.get(timeout=TIMEOUT) == ["a", "b", "c", "d"]
+        assert result.get(timeout=TIMEOUT) == ["a", "b", "c", "d", "e"]
 
     @pytest.mark.parametrize(
         "errback_task", [errback_old_style, errback_new_style, ],

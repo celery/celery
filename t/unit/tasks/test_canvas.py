@@ -2787,10 +2787,10 @@ class test_group(CanvasCase):
         assert task.args == (1, 2)
 
     def test_group_freeze_preserves_nested_group_order(self):
-        a, b, c, d = (self.add.s(1, 2).set(task_id=task_id) for task_id in "abcd")
-        result = group(a, group(b, c), d).freeze()
+        a, b, c, d, e, f = (self.add.s(1, 2).set(task_id=task_id) for task_id in "abcdef")
+        result = group(a, group(b, group(c, d, e)), f).freeze()
 
-        assert [child.id for child in result.results] == ["a", "b", "c", "d"]
+        assert [child.id for child in result.results] == ["a", "b", "c", "d", "e", "f"]
 
     def test_group_freeze_skips_empty_chain(self):
         """freeze() must skip empty chains so the frozen results match the
