@@ -849,6 +849,26 @@ class test_stamping_mechanism(CanvasCase):
             assert headers["on_errback"] is True
             assert headers["header"] == "value"
 
+    @pytest.mark.parametrize("add_link", [Signature.link, Signature.link_error])
+    def test_link_stamp_does_not_leak_to_sibling(self, add_link):
+        class FirstLinkVisitor(StampingVisitor):
+            def on_signature(self, sig, **headers) -> dict:
+                return {}
+
+            def on_callback(self, link, **headers) -> dict:
+                return {"first_only": True} if link.task == "first" else {}
+
+            on_errback = on_callback
+
+        parent = self.app.signature("parent")
+        first = add_link(parent, self.app.signature("first"))
+        second = add_link(parent, self.app.signature("second"))
+
+        parent.stamp_links(FirstLinkVisitor())
+
+        assert first.options["first_only"] is True
+        assert "first_only" not in second.options
+
     def test_callback_stamping_link_after_stamp(self, subtests):
         self.app.conf.task_always_eager = True
         self.app.conf.task_store_eager_result = True
