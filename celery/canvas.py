@@ -817,8 +817,8 @@ class Signature(dict):
         self_headers = False
 
         # Stamp all of the callbacks of this signature
-        headers = deepcopy(non_visitor_headers)
         for link in maybe_list(self.options.get('link')) or []:
+            headers = deepcopy(non_visitor_headers)
             link = maybe_signature(link, app=self.app)
             visitor_headers = None
             if visitor is not None:
@@ -832,8 +832,8 @@ class Signature(dict):
             link.stamp(visitor, append_stamps, **headers)
 
         # Stamp all of the errbacks of this signature
-        headers = deepcopy(non_visitor_headers)
         for link in maybe_list(self.options.get('link_error')) or []:
+            headers = deepcopy(non_visitor_headers)
             link = maybe_signature(link, app=self.app)
             visitor_headers = None
             if visitor is not None:
