@@ -350,6 +350,19 @@ class Backend:
             chain_elem_ctx.update(chain_elem_ctx.options)
             chain_elem_ctx.id = chain_elem_ctx.options.get('task_id')
             chain_elem_ctx.group = chain_elem_ctx.options.get('group_id')
+            # A group or nested chain step never runs as a task of its own:
+            # the result that later steps and any enclosing chord wait on is
+            # the leaf tasks inside it, not the container's own id. Descend
+            # into its tasks and skip the container itself, so no orphaned
+            # result is stored under its id and `on_chord_part_return()`
+            # is not called for it (see issue #11223).
+            if getattr(chain_elem_ctx, 'subtask_type', None) in ('group', 'chain'):
+                tasks = (chain_elem_ctx.kwargs or {}).get('tasks')
+                if tasks:
+                    if isinstance(tasks, dict):
+                        tasks = [tasks]
+                    chain_elems.extend(tasks)
+                continue
             # Only check state for chord members to avoid requiring a result backend
             # for ordinary chains. The already_failed check is only used when
             # calling on_chord_part_return() for chord members below.
