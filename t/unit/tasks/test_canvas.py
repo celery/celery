@@ -2504,9 +2504,11 @@ class test_group(CanvasCase):
             res = x.delay()
         assert res.get() == [2, [6, 8]]
         # The eager tracer reports each result with store_result=False.
-        assert {(name, args[-1]) for name, args, _ in backend.mock_calls} == {
-            ('mark_as_done', False),
-        }
+        # remove_pending_result only drops bookkeeping of the ready groups.
+        assert {
+            (name, args[-1]) for name, args, _ in backend.mock_calls
+            if name != 'remove_pending_result'
+        } == {('mark_as_done', False)}
 
     def test_apply_member_runs_under_its_result_id(self):
         @self.app.task(shared=False, bind=True)

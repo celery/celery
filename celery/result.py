@@ -593,7 +593,21 @@ class ResultSet(ResultBase):
     def __init__(self, results, app=None, ready_barrier=None, **kwargs):
         self._app = app
         self.results = results
-        self._set_ready_barrier(ready_barrier or barrier(results))
+        self._set_ready_barrier(ready_barrier or self._barrier_for(results))
+
+    @staticmethod
+    def _barrier_for(results):
+        # barrier(results) counts a result that is ready as soon as it is
+        # added (e.g. resolved from the consumer's buffer) but then marks
+        # itself finalized without firing, so it never fires (Issue #11196).
+        # Add the results first and let finalize() fire it if they are all
+        # ready. An empty barrier stays open for results added later.
+        ready_barrier = barrier()
+        for result in results or ():
+            ready_barrier.add(result)
+        if ready_barrier.size:
+            ready_barrier.finalize()
+        return ready_barrier
 
     def _set_ready_barrier(self, ready_barrier):
         self.on_ready = promise(args=(proxy(self),))
