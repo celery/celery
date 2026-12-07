@@ -1339,6 +1339,23 @@ class test_chain:
         assert c.apply_async((5,)).get(timeout=TIMEOUT) == 35
 
     @flaky
+    def test_compose_empty_chain_with_callback(self, manager):
+        """Regression test for https://github.com/celery/celery/issues/11162.
+
+        Composing an empty chain that has a success callback used to raise
+        ``IndexError``.  The empty chain runs nothing, so the result is the
+        other task's.
+        """
+        empty = chain()
+        empty.link(add.s(100))
+        for c in (
+            add.si(2, 2) | empty,
+            chain(add.si(1, 1), add.s(2)) | empty,
+            empty | add.si(2, 2),
+        ):
+            assert c.apply_async().get(timeout=TIMEOUT) == 4
+
+    @flaky
     @pytest.mark.parametrize('with_task_id', [False, True])
     def test_chain_of_two_groups_as_tuple_holds_each_task_once(self, manager, with_task_id):
         """Regression test for https://github.com/celery/celery/issues/9608.
@@ -1493,6 +1510,45 @@ class test_result_set:
         # the deadline.
         rs.backend._cache.clear()
         assert rs.join_native(timeout=0, interval=30) == [2, 4, 6]
+
+    def test_get_many_slow_backend_counts_towards_timeout(self, manager, monkeypatch):
+        """A slow backend poll must count against the get_many timeout (#11111).
+
+        The fake clock advances 0.5s inside counting_mget, so each poll
+        costs 0.5s against a 1s timeout: the wait must raise after
+        exactly 2 polls. Without the fix the poll time is ignored and the
+        wait only times out after 6 polls (one per 0.2s sleep). Advancing
+        the clock in the mocked backend call, rather than on every
+        monotonic() call, keeps the test independent of how the
+        implementation reads the clock. The poll-interval sleep is
+        patched out too, so the test never really sleeps. Everything
+        else (real backend, real round-trip) is live. get_many is called
+        directly: ResultSet.join_native() takes the async consumer path
+        on backends that have one, which never calls get_many.
+        """
+        if not isinstance(manager.app.backend, BaseKeyValueStoreBackend):
+            raise pytest.skip('get_many is the key/value backend poll loop')
+
+        backend = manager.app.backend
+        polls = []
+        orig_mget = backend.mget
+        clock = [0.0]
+
+        def counting_mget(keys):
+            polls.append(1)
+            clock[0] += 0.5
+            return orig_mget(keys)
+
+        def fake_monotonic():
+            return clock[0]
+
+        monkeypatch.setattr(backend, 'mget', counting_mget)
+        monkeypatch.setattr('celery.backends.base.monotonic', fake_monotonic)
+        monkeypatch.setattr('time.sleep', lambda s: None)
+        task_ids = [str(uuid.uuid4()) for _ in range(3)]
+        with pytest.raises(TimeoutError):
+            list(backend.get_many(task_ids, timeout=1, interval=0.2))
+        assert len(polls) == 2
 
 
 class test_group:
@@ -2061,6 +2117,33 @@ class test_chord:
         c = chord((identity.si(i) for i in inputs), identity.s())
         result = c()
         assert result.get() == inputs
+
+    @pytest.mark.parametrize(
+        "errback_task", [errback_old_style, errback_new_style, ],
+    )
+    def test_errback_given_as_one_signature_called_by_chord(
+        self, errback_task, manager, subtests
+    ):
+        # link_error set to a single signature, not a list (#10906).
+        if not manager.app.conf.result_backend.startswith("redis"):
+            raise pytest.skip("Requires redis result backend.")
+        redis_connection = get_redis_connection()
+
+        for msg, body in (
+            ("a simple body", identity.s()),
+            ("a chain body", chain(identity.s(), identity.s())),
+        ):
+            body.set(link_error=errback_task.s())
+            chord_sig = chord((fail.s(),), body)
+            expected_redis_key = chord_sig.body.freeze().id
+            redis_connection.delete(expected_redis_key)
+            with subtests.test(msg=f"Error propagates with {msg}"):
+                res = chord_sig.delay()
+                with pytest.raises(ExpectedException):
+                    res.get(timeout=TIMEOUT)
+            with subtests.test(msg=f"Errback is called once with {msg}"):
+                await_redis_count(1, redis_key=expected_redis_key)
+            redis_connection.delete(expected_redis_key)
 
     def test_reapplying_frozen_chord_dispatches_body_again(self, manager):
         """A frozen chord reuses its group id, but each apply is a new run."""
@@ -4106,6 +4189,15 @@ class test_xmap_xstarmap:
         assert result.get(timeout=TIMEOUT) == [2, 4]
         await_redis_echo({'starmap done'}, timeout=10)
 
+    def test_chunks_keeps_frozen_id(self, manager):
+        sig = add.chunks(zip(range(4), range(4)), 2)
+        frozen = sig.freeze()
+
+        result = sig.apply_async()
+
+        assert result.id == frozen.id
+        assert result.get(timeout=TIMEOUT) == [[0, 2], [4, 6]]
+
     def test_starmap_in_a_group_and_a_chain(self, manager):
         in_group = group(add.starmap([(1, 1), (2, 2)]), add.s(3, 3))
         assert in_group.delay().get(timeout=TIMEOUT) == [[2, 4], 6]
@@ -4615,3 +4707,52 @@ class test_stamping_mechanism:
         with subtests.test(msg="Expect canvas to fail"):
             with pytest.raises(ExpectedException):
                 canvas.apply_async().get(timeout=TIMEOUT)
+
+
+class test_unregistered_task:
+    """An unregistered task fails like any other task without stalling canvas work."""
+
+    MISSING = 't.integration.tasks.not_registered_anywhere'
+
+    def missing(self, manager, *args):
+        return signature(self.MISSING, args=args, app=manager.app)
+
+    def await_failure(self, result, timeout=TIMEOUT):
+        # Do not use result.get(): it can raise for a failed parent while
+        # this result is still pending.
+        deadline = monotonic() + timeout
+        while result.state != states.FAILURE:
+            assert monotonic() < deadline, (
+                f'{result.id} is {result.state}, expected FAILURE')
+            sleep(0.1)
+
+    def test_chain_fails_after_an_unregistered_task(self, manager):
+        res = chain(self.missing(manager), identity.s()).delay()
+        self.await_failure(res.parent)
+        self.await_failure(res)
+
+    def test_chord_fails_when_a_header_task_is_unregistered(self, manager):
+        try:
+            manager.app.backend.ensure_chords_allowed()
+        except NotImplementedError as exc:
+            raise pytest.skip(exc.args[0])
+        res = chord([identity.si(1), self.missing(manager)], identity.s()).delay()
+        self.await_failure(res)
+
+    @pytest.mark.parametrize(
+        'errback_task', [errback_old_style, errback_new_style],
+    )
+    def test_errback_is_called_for_an_unregistered_task(
+            self, errback_task, manager):
+        if not manager.app.conf.result_backend.startswith('redis'):
+            raise pytest.skip('Requires redis result backend.')
+        redis_connection = get_redis_connection()
+        sig = self.missing(manager)
+        sig.link_error(errback_task.s())
+        expected_redis_key = sig.freeze().id
+        redis_connection.delete(expected_redis_key)
+
+        res = sig.delay()
+        self.await_failure(res)
+        await_redis_count(1, redis_key=expected_redis_key)
+        redis_connection.delete(expected_redis_key)
