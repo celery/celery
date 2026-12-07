@@ -155,8 +155,10 @@ def reset_state():
     total_count.clear()
     all_total_count[:] = [0]
     revoked.clear()
-    with revoked_stamps_lock:
-        revoked_stamps.clear()
+    # No revoked_stamps_lock here: this runs in freshly forked pool children
+    # (process_initializer), where a lock held by a parent thread at fork
+    # time would never be released.
+    revoked_stamps.clear()
 
 
 def maybe_shutdown():
