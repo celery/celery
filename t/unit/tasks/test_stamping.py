@@ -1209,6 +1209,23 @@ class test_stamping_mechanism(CanvasCase):
         )
         assert assertion_result, err_msg
 
+    def test_list_stamp_does_not_leak_between_group_members(self):
+        class TaskNameVisitor(StampingVisitor):
+            def on_signature(self, sig, **headers) -> dict:
+                return {"tags": [sig.task]}
+
+        first = self.app.signature("first")
+        second = self.app.signature("second")
+        tags = ["base"]
+
+        group(first, second, app=self.app).stamp(TaskNameVisitor(), tags=tags)
+
+        assert "first" in first.options["tags"]
+        assert "second" not in first.options["tags"]
+        assert "second" in second.options["tags"]
+        assert "first" not in second.options["tags"]
+        assert tags == ["base"]
+
     def test_group_stamping_one_level(self, subtests):
         self.app.conf.task_always_eager = True
         self.app.conf.task_store_eager_result = True

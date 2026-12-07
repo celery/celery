@@ -746,7 +746,7 @@ class Signature(dict):
         #   _merge_dictionaries(headers, visitor_headers, aggregate_duplicates=False)
         #   headers["foo"] == "bar2" -> "bar1" is lost, but the stamp is according to the visitor
 
-        headers = headers.copy()
+        headers = deepcopy(headers)
 
         if "stamped_headers" not in headers:
             headers["stamped_headers"] = list(headers.keys())
