@@ -9,10 +9,11 @@ import sys
 import time
 import warnings
 from collections import deque, namedtuple
+from contextvars import ContextVar
 from datetime import timedelta
 from functools import partial
+from time import monotonic
 from uuid import UUID
-from weakref import WeakValueDictionary
 
 from billiard.einfo import ExceptionInfo
 from kombu.compression import compress, decompress
@@ -22,16 +23,17 @@ from kombu.serialization import dumps, loads, prepare_accept_content
 from kombu.serialization import registry as serializer_registry
 from kombu.utils.encoding import bytes_to_str, ensure_bytes
 from kombu.utils.url import maybe_sanitize_url
+from kombu.utils.uuid import uuid
 
 import celery.exceptions
-from celery import current_app, group, maybe_signature, states
+from celery import chord, current_app, group, maybe_signature, states
 from celery._state import get_current_task
 from celery.app.task import Context
 from celery.exceptions import (BackendGetMetaError, BackendStoreError, ChordError, ImproperlyConfigured,
                                NotRegistered, SecurityError, TaskRevokedError, TimeoutError)
 from celery.result import GroupResult, ResultBase, ResultSet, allow_join_result, result_from_tuple
 from celery.utils.collections import BufferMap
-from celery.utils.functional import LRUCache, arity_greater
+from celery.utils.functional import LRUCache, arity_greater, maybe_list
 from celery.utils.log import get_logger
 from celery.utils.serialization import (create_exception_cls, ensure_serializable, get_pickleable_exception,
                                         get_pickled_exception, raise_with_context)
@@ -57,6 +59,20 @@ EXCEPTION_ABLE_CODECS = frozenset({'pickle'})
 COMPRESSED_PAYLOAD_MAGIC = b'\x00celery-compressed\x00'
 
 logger = get_logger(__name__)
+
+#: How long :meth:`Backend.store_result` keeps retrying an error that is safe
+#: to retry: a ``(timeout, limits)`` tuple, or :const:`None` to raise at
+#: once. ``limits`` has a ``(not_after, fired_by)`` pair of
+#: :func:`time.monotonic` times for each time limit of the task, in the order
+#: they fire: a store gives up by the ``not_after`` of the next limit to
+#: fire. The worker sets it while it stores a task's state (see
+#: :func:`celery.app.trace.build_tracer`), so stores made from the worker's
+#: main process, or from the task body, still fail fast.
+_store_retry = ContextVar('store_retry', default=None)
+
+#: The longest sleep between tries while :data:`_store_retry` is set, so a
+#: store goes through soon after the backend is back.
+_STORE_RETRY_MAX_SLEEP = 1.0
 
 MESSAGE_BUFFER_MAX = 8192
 
@@ -163,6 +179,26 @@ def _create_fake_task_request(task_id, errbacks=None, task_name='unknown', **ext
     })
 
 
+def _result_errbacks(sig, app):
+    """Return the id of the result of ``sig`` and the errbacks linked to it.
+
+    A chord's result is that of its body, which the chord's own errbacks
+    are linked to when it runs. For a group, the errbacks of its tasks are
+    collected along with its own; for a chain, only its own. The ids are
+    those given by freezing.
+    """
+    sig = maybe_signature(sig, app=app)
+    errbacks = []
+    while isinstance(sig, chord) and sig.body is not None:
+        errbacks.extend(maybe_list(sig.options.get("link_error")) or [])
+        sig = maybe_signature(sig.body, app=app)
+    errbacks.extend(maybe_list(sig.options.get("link_error")) or [])
+    if isinstance(sig, group):
+        for task in sig.tasks:
+            errbacks.extend(_result_errbacks(task, app)[1])
+    return sig.options.get("task_id"), errbacks
+
+
 class _nulldict(dict):
     def ignore(self, *a, **kw):
         pass
@@ -251,7 +287,7 @@ class Backend:
         self.max_retries = conf.get('result_backend_max_retries', float("inf"))
         self.thread_safe = conf.get('result_backend_thread_safe', False)
 
-        self._pending_results = pending_results_t({}, WeakValueDictionary())
+        self._pending_results = pending_results_t({}, {})
         self._pending_messages = BufferMap(MESSAGE_BUFFER_MAX)
         self.url = url
 
@@ -471,7 +507,9 @@ class Backend:
         # what really went wrong, but at least we call them!
         fake_request = _create_fake_task_request(
             task_id=callback.options.get("task_id"),
-            errbacks=callback.options.get("link_error", []),
+            # link_error may hold a single signature instead of a list:
+            # iterating it would call its keys as tasks (#10906).
+            errbacks=maybe_list(callback.options.get("link_error")) or [],
             **callback
         )
         try:
@@ -509,13 +547,25 @@ class Backend:
                 # Store the failures before broadcasting the revoke, so the
                 # revoke handler finds them and keeps them (see _revoke()).
 
+                # Each task calls its own errbacks, which chord.link_error()
+                # links there, and those of the group, each one once.
+                group_errbacks = maybe_list(group_callback.options.get("link_error")) or []
+                task_errbacks = dict(
+                    _result_errbacks(task, self.app)
+                    for task in group_callback.tasks
+                )
+
                 # Handle each task in the group individually
                 for result in frozen_group.results:
                     try:
+                        errbacks = []
+                        for errback in (*task_errbacks.get(result.id, ()), *group_errbacks):
+                            if errback not in errbacks:
+                                errbacks.append(errback)
                         # Create fake request for error callbacks
                         fake_request = _create_fake_task_request(
                             task_id=result.id,
-                            errbacks=group_callback.options.get("link_error", []),
+                            errbacks=errbacks,
                             task_name=getattr(result, 'task', 'unknown')
                         )
 
@@ -793,43 +843,53 @@ class Backend:
     def _sleep(self, amount):
         time.sleep(amount)
 
-    def _ensure_retryable(self, func, *args, fallback_exc=None, fallback_msg=None, **kwargs):
-        """Helper to execute a function with the backend's retry policy."""
+    def _ensure_retryable(self, func, *args, fallback_exc=None, fallback_msg=None, max_retries=None,
+                          deadline=None, **kwargs):
+        """Helper to execute a function with the backend's retry policy.
+
+        Errors that are safe to retry are retried up to ``max_retries`` times
+        with :setting:`result_backend_always_retry`, and, if ``deadline`` (a
+        :func:`time.monotonic` time) is given, until that time too.
+        """
         retries = 0
+        limit = self.max_retries if max_retries is None else max_retries
         while True:
             try:
                 return func(*args, **kwargs)
             except Exception as exc:
-                if self.always_retry and self.exception_safe_to_retry(exc):
-                    if retries < self.max_retries:
-                        retries += 1
-                        logger.warning(
-                            'Failed operation %s. Retrying %s more times.',
-                            getattr(func, '__name__', repr(func)), self.max_retries - retries,
-                            exc_info=True)
-                        try:
-                            self.on_backend_retryable_error(exc)
-                        except Exception:
-                            logger.exception(
-                                "on_backend_retryable_error hook failed; continuing retry loop",
-                            )
-
-                        # get_exponential_backoff_interval computes integers
-                        # and time.sleep accept floats for sub second sleep
-                        sleep_amount = get_exponential_backoff_interval(
-                            self.base_sleep_between_retries_ms, retries,
-                            self.max_sleep_between_retries_ms, True) / 1000
-                        self._sleep(sleep_amount)
-                    else:
-                        if fallback_exc:
-                            exc_kwargs = {}
-                            for key in ("task_id", "state"):
-                                if key in kwargs:
-                                    exc_kwargs[key] = kwargs[key]
-                            raise_with_context(fallback_exc(fallback_msg, **exc_kwargs))
-                        raise
-                else:
+                if not self.exception_safe_to_retry(exc):
                     raise
+                by_count = self.always_retry and retries < limit
+                remaining = None if deadline is None else deadline - time.monotonic()
+                if not by_count and not (remaining and remaining > 0):
+                    if self.always_retry and fallback_exc:
+                        raise_with_context(fallback_exc(fallback_msg))
+                    raise
+                retries += 1
+                name = getattr(func, '__name__', repr(func))
+                if deadline is None:
+                    logger.warning(
+                        'Failed operation %s. Retrying %s more times.',
+                        name, limit - retries, exc_info=True)
+                try:
+                    self.on_backend_retryable_error(exc)
+                except Exception:
+                    logger.exception(
+                        "on_backend_retryable_error hook failed; continuing retry loop",
+                    )
+
+                # get_exponential_backoff_interval computes integers
+                # and time.sleep accept floats for sub second sleep
+                sleep_amount = get_exponential_backoff_interval(
+                    self.base_sleep_between_retries_ms, retries,
+                    self.max_sleep_between_retries_ms, True) / 1000
+                if deadline is not None:
+                    if remaining > 0:
+                        sleep_amount = min(sleep_amount, _STORE_RETRY_MAX_SLEEP, remaining)
+                    logger.warning(
+                        'Failed operation %s: %r. Retrying in %.2fs.',
+                        name, exc, sleep_amount)
+                self._sleep(sleep_amount)
 
     def store_result(self, task_id, result, state,
                      traceback=None, request=None, **kwargs):
@@ -840,22 +900,35 @@ class Backend:
         """
         result = self.encode_result(result, state)
 
-        kwargs.update({'task_id': task_id, 'state': state})
+        deadline = None
+        retry = _store_retry.get()
+        if retry is not None:
+            timeout, limits = retry
+            now = time.monotonic()
+            deadline = now + timeout
+            for not_after, fired_by in limits:
+                # A limit that fired was the soft one: the hard one, if
+                # any, is the next to interrupt the task.
+                if now < fired_by:
+                    deadline = min(deadline, not_after)
+                    break
 
+        # Pass the values by position, as 5.6 did: backends outside Celery,
+        # such as django-celery-results, name these parameters differently.
         self._ensure_retryable(
             self._store_result,
-            fallback_exc=BackendStoreError,
+            task_id, result, state, traceback,
+            fallback_exc=partial(BackendStoreError, task_id=task_id, state=state),
             fallback_msg="failed to store result on the backend",
-            result=result,
-            traceback=traceback,
             request=request,
+            deadline=deadline,
             **kwargs
         )
         return result
 
     def forget(self, task_id):
         self._cache.pop(task_id, None)
-        self._ensure_retryable(self._forget, task_id=task_id)
+        self._ensure_retryable(self._forget, task_id)
 
     def _forget(self, task_id):
         raise NotImplementedError('backend does not implement forget.')
@@ -900,6 +973,16 @@ class Backend:
         """
         return False
 
+    def _store_error_safe_to_retry(self, exc):
+        """Check if a failed :meth:`store_result` is safe to retry.
+
+        True if the error, or the error that a :exc:`BackendStoreError`
+        was raised from, is safe to retry.
+        """
+        if isinstance(exc, BackendStoreError) and exc.__cause__ is not None:
+            exc = exc.__cause__
+        return self.exception_safe_to_retry(exc)
+
     def on_backend_retryable_error(self, exc):
         """Hook called before retrying a recoverable backend exception."""
         return None
@@ -919,9 +1002,9 @@ class Backend:
 
         meta = self._ensure_retryable(
             self._get_task_meta_for,
-            fallback_exc=BackendGetMetaError,
+            task_id,
+            fallback_exc=partial(BackendGetMetaError, task_id=task_id),
             fallback_msg="failed to get meta",
-            task_id=task_id
         )
 
         if cache and meta.get('status') == states.SUCCESS:
@@ -955,7 +1038,7 @@ class Backend:
             except KeyError:
                 pass
 
-        meta = self._ensure_retryable(self._restore_group, group_id=group_id)
+        meta = self._ensure_retryable(self._restore_group, group_id)
         if cache and meta is not None:
             self._cache[group_id] = meta
         return meta
@@ -968,15 +1051,11 @@ class Backend:
 
     def save_group(self, group_id, result):
         """Store the result of an executed group."""
-        return self._ensure_retryable(
-            self._save_group,
-            group_id=group_id,
-            result=result
-        )
+        return self._ensure_retryable(self._save_group, group_id, result)
 
     def delete_group(self, group_id):
         self._cache.pop(group_id, None)
-        return self._ensure_retryable(self._delete_group, group_id=group_id)
+        return self._ensure_retryable(self._delete_group, group_id)
 
     def cleanup(self):
         """Backend cleanup."""
@@ -995,6 +1074,147 @@ class Backend:
 
     def set_chord_size(self, group_id, chord_size):
         pass
+
+    #: How long (in seconds) a chord_unlock dispatch claim counts as
+    #: owned by a live worker.  A claim older than this is treated as
+    #: abandoned (its owner was lost before it could finish), so a
+    #: redelivered chord_unlock may take it over instead of losing
+    #: the chord body.  The lease only has to cover publishing the
+    #: body (or failing the chord), which happens right after the
+    #: claim is taken; joining the header happens before it.
+    #: The trade-off is deliberate: a worker killed while it holds
+    #: the claim delays the body by up to the lease, where the body
+    #: used to be dispatched again almost immediately.
+    #: Each chord also leaves one more stored result,
+    #: ``chord-unlock-claim-<group_id>``, until results expire, so
+    #: anyone counting or cleaning the result table sees one extra
+    #: row (or file) per chord.
+    chord_unlock_claim_lease = 60.0
+
+    def _chord_unlock_claim_id(self, group_id):
+        """Synthetic result id under which the dispatch claim is stored."""
+        return f'chord-unlock-claim-{group_id}'
+
+    def try_claim_chord_unlock(self, group_id):
+        """Claim the right to finish the chord waiting on ``group_id``.
+
+        Backends without native chord support finish a chord in the
+        ``celery.chord_unlock`` task, which records nothing about
+        having dispatched the body.  With ``task_acks_late`` a worker
+        lost after dispatching the body but before acking causes the
+        broker to redeliver ``chord_unlock``, and the copy dispatched
+        the body again (#11037).
+
+        The claim is stored as an ordinary result under a synthetic
+        id derived from the group id, so every backend that can store
+        a result supports it through the semantics it already has:
+        a lease is stored with state ``STARTED`` carrying a unique
+        token and the time it was taken, and a finished dispatch is
+        stored with state ``SUCCESS``, which the key/value, database,
+        MongoDB and Cassandra backends already refuse to overwrite
+        with a later result.  The stored claim expires like any other
+        result (``result_expires`` and backend cleanup), mirroring
+        the expiring ``done`` marker of the Redis backend.
+
+        Returns a ``(status, token)`` pair:
+
+        - ``('claimed', token)``: the caller owns the claim and must
+          finish the chord, then call
+          :meth:`mark_chord_unlock_dispatched`.  This is also
+          returned when the backend cannot store or read the claim
+          at all (for example the disabled backend): failing open
+          preserves the previous at-least-once behaviour instead of
+          losing the body.
+        - ``('dispatched', None)``: a previous run already finished
+          this chord; the caller must not dispatch or fail it again.
+        - ``('in_progress', None)``: another live worker holds a
+          fresh claim; the caller should poll again later rather
+          than finish the chord itself.
+
+        This is a check-and-set built from separate reads and
+        writes, not a single atomic operation, so two copies running
+        at exactly the same moment can still both claim.  It closes
+        the reported case -- a redelivery that starts after the
+        first run stored its claim -- and the token re-read after
+        taking over an abandoned lease narrows the remaining race
+        to copies whose claim writes interleave before either
+        re-reads.  Backends that can decide the claim in one step
+        override this: the database backend inserts the claim row
+        against the unique ``task_id``, so exactly one copy wins.
+        """
+        from kombu.utils.uuid import uuid
+
+        token = uuid()
+        claim_id = self._chord_unlock_claim_id(group_id)
+        try:
+            meta = self.get_task_meta(claim_id, cache=False)
+        except Exception:  # pylint: disable=broad-except
+            return 'claimed', token
+        if meta.get('status') == states.SUCCESS:
+            return 'dispatched', None
+        if meta.get('status') == states.STARTED:
+            payload = meta.get('result')
+            claimed_at = payload.get('claimed_at', 0) if isinstance(payload, dict) else 0
+            try:
+                claimed_at = float(claimed_at)
+            except (TypeError, ValueError):
+                claimed_at = 0.0
+            if time.time() - claimed_at < self.chord_unlock_claim_lease:
+                return 'in_progress', None
+            # The lease was abandoned: fall through and take it over.
+        try:
+            self.store_result(
+                claim_id,
+                {'token': token, 'claimed_at': time.time()},
+                states.STARTED,
+            )
+            meta = self.get_task_meta(claim_id, cache=False)
+        except Exception:  # pylint: disable=broad-except
+            return 'claimed', token
+        if meta.get('status') == states.SUCCESS:
+            return 'dispatched', None
+        payload = meta.get('result')
+        if not isinstance(payload, dict) or payload.get('token') != token:
+            # Another copy stored its claim after ours.
+            return 'in_progress', None
+        return 'claimed', token
+
+    def mark_chord_unlock_dispatched(self, group_id, token=None):
+        """Record that the chord waiting on ``group_id`` was finished.
+
+        Best effort: if storing the marker fails the claim lease is
+        left behind and expires, after which a redelivery may finish
+        the chord again -- the previous behaviour -- rather than the
+        body being lost because of a failed marker write.
+        """
+        try:
+            self.store_result(
+                self._chord_unlock_claim_id(group_id),
+                {'token': token, 'dispatched_at': time.time()},
+                states.SUCCESS,
+            )
+        except Exception:  # pylint: disable=broad-except
+            logger.warning(
+                'Chord %r: could not store the chord_unlock dispatch '
+                'marker; a redelivered chord_unlock may dispatch the '
+                'body again', group_id, exc_info=True,
+            )
+
+    def reset_chord_unlock_claim(self, group_id):
+        """Forget any dispatch claim for ``group_id``.
+
+        Called when a new chord run is launched for the group, as a
+        frozen chord can be reapplied under the same group id for a
+        new run whose body must be dispatched again.  Best effort,
+        like :meth:`mark_chord_unlock_dispatched`.
+        """
+        try:
+            self.forget(self._chord_unlock_claim_id(group_id))
+        except Exception:  # pylint: disable=broad-except
+            logger.debug(
+                'Chord %r: could not reset the chord_unlock dispatch '
+                'claim', group_id, exc_info=True,
+            )
 
     def fallback_chord_unlock(self, header_result, body, countdown=1,
                               **kwargs):
@@ -1031,6 +1251,11 @@ class Backend:
         if 'exchange_type' in routing_options:
             # unlock_chord needs this for retries.
             kwargs['_chord_unlock_exchange_type'] = routing_options['exchange_type']
+
+        # A new chord run starts here: clear the dispatch claim of
+        # any previous run under the same group id, so only copies of
+        # this run's chord_unlock are deduplicated against each other.
+        self.reset_chord_unlock_claim(header_result.id)
 
         self.app.tasks['celery.chord_unlock'].apply_async(
             (header_result.id, body,), kwargs,
@@ -1114,11 +1339,16 @@ class SyncBackendMixin:
         time_elapsed = 0.0
 
         while 1:
+            started = monotonic()
             meta = self.get_task_meta(task_id)
             if meta['status'] in states.READY_STATES:
                 return meta
             if on_interval:
                 on_interval()
+            # Count the poll itself (backend request + callback) against
+            # the deadline, not just the sleep between polls, so a slow
+            # backend cannot push the wait past the timeout.
+            time_elapsed += monotonic() - started
             if timeout is not None and time_elapsed >= timeout:
                 raise TimeoutError('The operation timed out.')
             # avoid hammering the CPU checking status. Never sleep past the
@@ -1153,6 +1383,8 @@ class BaseKeyValueStoreBackend(Backend):
     group_keyprefix = 'celery-taskset-meta-'
     chord_keyprefix = 'chord-unlock-'
     implements_incr = False
+    #: Set by backends with ``_add_chord_key(key, token)``: add unless present.
+    implements_add = False
 
     def __init__(self, *args, **kwargs):
         if hasattr(self.key_t, '__func__'):  # pragma: no cover
@@ -1216,6 +1448,112 @@ class BaseKeyValueStoreBackend(Backend):
 
     def incr(self, key):
         raise NotImplementedError('Does not implement incr')
+
+    def _chord_key_expires(self, result_ttl=None):
+        # Twice the header results' lifetime, including the backend's own
+        # result TTL: a header's key outlives its result, and the done key
+        # outlives late copies of header tasks. 0 means no expiry.
+        expires = self._chord_result_expires
+        return 2 * int(max(expires, result_ttl or 0)) if expires else 0
+
+    def _claim_chord(self, group_id):
+        """Return :const:`True` for the one run that completes or fails it."""
+        return self._add_chord_key(self._get_key_for_chord_done(group_id), uuid())
+
+    def _fail_chord_once(self, request, message):
+        if self._claim_chord(request.group):
+            try:
+                raise ChordError(message)
+            except ChordError as exc:
+                self.chord_error_from_stack(
+                    maybe_signature(request.chord, app=self.app), exc)
+
+    def _chord_part_returns(self, request):
+        """Record that a header part returned; fail the chord if it can't."""
+        if not self.implements_add:
+            return True
+        # A failure is stored even when the result is ignored, if the task
+        # sets store_errors_even_if_ignored: only a header with nothing
+        # stored fails the chord here.
+        if (_is_request_ignore_result(request)
+                and self._missing_results([request.id])):
+            self._fail_chord_once(
+                request, f'Chord header task {request.task}[{request.id}] '
+                'ignores its result: header tasks must store it')
+            return False
+        self._add_chord_key(
+            self._get_key_for_chord_part(request.group, request.id), uuid())
+        return True
+
+    def _delete_chord_part_keys(self, group_id, deps):
+        # The chord's done key stays: it stops a late copy of a header task.
+        # Header entries can share a task id, and so a key.
+        if self.implements_add:
+            self._delete_keys(list(dict.fromkeys(
+                self._get_key_for_chord_part(group_id, task_id)
+                for task_id in self._chord_header_task_ids(deps))))
+
+    def _chord_header_task_ids(self, deps):
+        """Return the ids of the tasks that return to the chord.
+
+        A header entry is a group when a chain in the header ends in one:
+        the tasks of the group return to the chord, each with its own
+        result, and the group stores none.
+        """
+        def task_ids(results):
+            for result in results:
+                if isinstance(result, ResultSet):
+                    yield from task_ids(result.results)
+                else:
+                    yield result.id
+        return list(task_ids(deps.results))
+
+    def _chord_header_size(self, deps):
+        """Return the number of header tasks that return to the chord."""
+        # A group in the header is one entry, and each of its tasks returns.
+        return len(deps) + (
+            len(self._chord_header_task_ids(deps)) - len(deps.results))
+
+    def _delete_keys(self, keys):
+        for key in keys:
+            self.delete(key)
+
+    def _get_key_for_chord_done(self, group_id):
+        # As a str, so that every backend reads it back with mget().
+        return bytes_to_str(self.get_key_for_chord(group_id, '.done'))
+
+    def _get_key_for_chord_part(self, group_id, task_id):
+        # As a str, so that every backend reads it back with mget().
+        return bytes_to_str(self.get_key_for_chord(group_id, f'.{task_id}'))
+
+    def _chord_keys_exist(self, keys):
+        values = self.mget(keys)
+        if hasattr(values, 'items'):
+            values = [values.get(key) for key in keys]
+        return [value is not None for value in values]
+
+    def _complete_chord_once(self, request, deps):
+        """Return :const:`True` for the one run that completes the chord.
+
+        A missing result whose header returned was lost: fail the chord.
+        """
+        missing = self._missing_results(self._chord_header_task_ids(deps))
+        if missing and all(self._chord_keys_exist([
+                self._get_key_for_chord_part(request.group, task_id)
+                for task_id in missing])):
+            # A header stores its result before its key, so one that
+            # returned between the two reads shows up on a second read.
+            missing = self._missing_results(missing)
+            if missing:
+                self._fail_chord_once(
+                    request,
+                    f'Chord header results missing: {", ".join(missing)}')
+        return not missing and self._claim_chord(request.group)
+
+    def _missing_results(self, ids):
+        ready = self._mget_to_results(
+            self.mget([self.get_key_for_task(task_id) for task_id in ids]), ids)
+        return [task_id for task_id in ids if task_id not in ready]
 
     def expire(self, key, value):
         pass
@@ -1298,10 +1636,15 @@ class BaseKeyValueStoreBackend(Backend):
         time_elapsed = 0.0
         while ids:
             keys = list(ids)
+            started = monotonic()
             r = self._mget_to_results(self.mget([self.get_key_for_task(k)
                                                  for k in keys]), keys, READY_STATES)
             cache.update(r)
             ids.difference_update({bytes_to_str(v) for v in r})
+            # Count the backend request against the deadline, not just the
+            # sleep between polls, so a slow backend cannot push the wait
+            # past the timeout.
+            time_elapsed += monotonic() - started
             for key, value in r.items():
                 if on_message is not None:
                     on_message(value)
@@ -1314,7 +1657,17 @@ class BaseKeyValueStoreBackend(Backend):
             if timeout is not None and time_elapsed >= timeout:
                 raise TimeoutError(f'Operation timed out ({timeout})')
             if on_interval:
+                started = monotonic()
                 on_interval()
+                time_elapsed += monotonic() - started
+            if timeout is not None and time_elapsed >= timeout:
+                raise TimeoutError(f'Operation timed out ({timeout})')
+            iterations += 1
+            if max_iterations and iterations >= max_iterations:
+                # no further check follows this one, so sleeping would only
+                # delay the caller (e.g. ResultSet._iter_meta polls with
+                # max_iterations=1 and paid one full interval for it)
+                break
             # don't busy loop, and never sleep past the deadline: with the
             # deadline counted in whole intervals, timeout=0 waited forever
             # and any timeout below interval overshot to interval.
@@ -1322,9 +1675,6 @@ class BaseKeyValueStoreBackend(Backend):
                                                        timeout - time_elapsed)
             time.sleep(nap)
             time_elapsed += nap
-            iterations += 1
-            if max_iterations and iterations >= max_iterations:
-                break
 
     def _forget(self, task_id):
         self.delete(self.get_key_for_task(task_id))
@@ -1411,35 +1761,45 @@ class BaseKeyValueStoreBackend(Backend):
         if not gid:
             return
         key = self.get_key_for_chord(gid)
-        try:
-            deps = GroupResult.restore(gid, backend=self)
-        except Exception as exc:  # pylint: disable=broad-except
-            callback = maybe_signature(request.chord, app=app)
-            logger.exception('Chord %r raised: %r', gid, exc)
-            return self.chord_error_from_stack(
-                callback,
-                ChordError(f'Cannot restore group: {exc!r}'),
-            )
-        if deps is None:
-            try:
-                raise ValueError(gid)
-            except ValueError as exc:
-                callback = maybe_signature(request.chord, app=app)
-                logger.exception('Chord callback %r raised: %r', gid, exc)
-                return self.chord_error_from_stack(
-                    callback,
-                    ChordError(f'GroupResult {gid} no longer exists'),
-                )
-        val = self.incr(key)
-        # Set the chord size to the value defined in the request, or fall back
-        # to the number of dependencies we can see from the restored result
+        # The chord size is set in the request when the chord is applied.
+        # Restoring the group loads every header result, so with the size
+        # only the part completing the chord restores it, else a chord of
+        # N tasks loads the group N times (#11045).  Before counting, the
+        # done key stops a copy of a header task returning after the chord
+        # completed, as the restored group does without the size.
         size = request.chord.get("chord_size")
+        sized = size is not None and self.implements_add
+        if sized:
+            if self._chord_keys_exist([self._get_key_for_chord_done(gid)])[0]:
+                return
+        else:
+            deps = self._restore_chord_group(request)
+            if deps is None:
+                return
+        if not self._chord_part_returns(request):
+            return
+        val = self.incr(key)
+        if sized:
+            if val < size:
+                self._expire_chord_part(gid, request)
+                return
+            deps = self._restore_chord_group(request)
+            if deps is None:
+                return
+        # Fall back to the number of dependencies in the restored group
+        # for chords applied without a size (a generator header, or a
+        # message from an older version).
         if size is None:
-            size = len(deps)
-        if val > size:  # pragma: no cover
+            size = self._chord_header_size(deps)
+        if val > size and not self.implements_add:  # pragma: no cover
             logger.warning('Chord counter incremented too many times for %r',
                            gid)
-        elif val == size:
+        elif val >= size:
+            # A header task that runs again counts again, so the counter can
+            # reach the size before every header returned.
+            if self.implements_add and not self._complete_chord_once(
+                    request, deps):
+                return
             callback = maybe_signature(request.chord, app=app)
             j = deps.join_native if deps.supports_native_join else deps.join
             try:
@@ -1460,7 +1820,7 @@ class BaseKeyValueStoreBackend(Backend):
                 self.chord_error_from_stack(callback=callback, exc=chord_error)
             else:
                 try:
-                    callback.delay(ret)
+                    app.amqp._retry_publish(callback.delay, ret)
                 except Exception as exc:  # pylint: disable=broad-except
                     logger.exception('Chord %r raised: %r', gid, exc)
                     chord_error = _create_chord_error_with_cause(
@@ -1470,16 +1830,50 @@ class BaseKeyValueStoreBackend(Backend):
             finally:
                 deps.delete()
                 self.delete(key)
+                self._delete_chord_part_keys(gid, deps)
                 # The chord is done: give the header results back their
                 # normal lifetime.
-                for dep in deps.results:
-                    self.expire(self.get_key_for_task(dep.id), self.expires)
+                for task_id in self._chord_header_task_ids(deps):
+                    self.expire(self.get_key_for_task(task_id), self.expires)
         else:
-            self.expire(key, self.chord_expires)
-            # The last part joins every header result, so keep this one too.
-            self.expire(self.get_key_for_group(gid), self._chord_result_expires)
-            self.expire(self.get_key_for_task(request.id),
-                        self._chord_result_expires)
+            self._expire_chord_part(gid, request)
+
+    def _restore_chord_group(self, request):
+        """Return the chord's header group, or :const:`None` once handled."""
+        gid = request.group
+        try:
+            deps = GroupResult.restore(gid, backend=self)
+        except Exception as exc:  # pylint: disable=broad-except
+            callback = maybe_signature(request.chord, app=self.app)
+            logger.exception('Chord %r raised: %r', gid, exc)
+            self.chord_error_from_stack(
+                callback,
+                ChordError(f'Cannot restore group: {exc!r}'),
+            )
+            return None
+        if deps is None:
+            # A copy that returns after the chord completed finds it claimed.
+            # Otherwise the group expired: fail the chord, once.
+            if self.implements_add and not self._claim_chord(gid):
+                return None
+            try:
+                raise ValueError(gid)
+            except ValueError as exc:
+                callback = maybe_signature(request.chord, app=self.app)
+                logger.exception('Chord callback %r raised: %r', gid, exc)
+                self.chord_error_from_stack(
+                    callback,
+                    ChordError(f'GroupResult {gid} no longer exists'),
+                )
+        return deps
+
+    def _expire_chord_part(self, gid, request):
+        """Keep the chord alive after a part that doesn't complete it."""
+        self.expire(self.get_key_for_chord(gid), self.chord_expires)
+        # The last part joins every header result, so keep this one too.
+        self.expire(self.get_key_for_group(gid), self._chord_result_expires)
+        self.expire(self.get_key_for_task(request.id),
+                    self._chord_result_expires)
 
 
 class KeyValueStoreBackend(BaseKeyValueStoreBackend, SyncBackendMixin):

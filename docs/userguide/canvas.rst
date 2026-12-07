@@ -911,6 +911,29 @@ They do not delay the body callback, and they do not change the
 ``chord_unlock`` retry interval (that remains the ``countdown`` argument of
 :meth:`~celery.chord.run`).
 
+On backends without native chord support the body is dispatched by the
+``celery.chord_unlock`` task. If a worker is lost after dispatching the
+body but before acknowledging the task (with :setting:`task_acks_late`),
+the broker redelivers ``chord_unlock``. To stop the redelivered copy from
+dispatching the body a second time, the backend first records a dispatch
+claim under the synthetic result id ``chord-unlock-claim-<group_id>``, and
+only the copy holding the claim finishes the chord.
+
+A claim is leased: if the worker holding it has not finished within
+``chord_unlock_claim_lease`` seconds (a result backend attribute,
+60 seconds by default), the claim counts as abandoned and a redelivered
+``chord_unlock`` may take it over and finish the chord. The trade-off is
+deliberate: a worker killed while it holds the claim delays the body by
+up to the lease, where the body used to be dispatched again almost
+immediately. Each chord also leaves one extra stored result (the claim)
+until results expire.
+
+The database backend decides claims and lease takeovers atomically.
+Backends without such a primitive, such as the filesystem backend, use
+the base read-after-write claim instead: each copy stores its claim and
+reads it back, and a copy whose token is no longer the stored one treats
+the chord as already claimed by another copy.
+
 Let's calculate the sum of the expression
 :math:`1 + 1 + 2 + 2 + 3 + 3 ... n + n` up to a hundred digits.
 
@@ -1036,6 +1059,76 @@ or errbacks just once if any task in the chord header or body fails.
 This behavior can be manipulated to allow error handling of the chord header
 using the :setting:`task_allow_error_cb_on_chord_header` flag.
 Enabling this flag will cause the chord header to invoke the errback for the body (default behavior) *and* any task in the chord's header that fails.
+
+.. versionchanged:: 5.7
+
+    You can also pass ``link`` and ``link_error`` to ``chord.apply_async()``.
+    ``link`` is linked to the body the same way ``chord.link()`` links it.
+    ``link_error`` is added to the body's options or, when the body is a
+    group, to each of its tasks, the same way ``chord.link_error()`` links
+    it, so the tasks keep their own errbacks. If the group has its own
+    ``link_error``, which replaces those of its tasks when it runs, it's
+    added there instead, and runs wherever the group's own errbacks run.
+    The :setting:`task_allow_error_cb_on_chord_header` setting doesn't
+    apply to ``link_error``, so an errback passed this way isn't added to
+    the header tasks. Previously, passing them raised :exc:`TypeError`.
+
+    When a header task fails and the body is a group, each task of the
+    group now calls its own errbacks as well as those of the group, each
+    errback once, so an errback linked with ``chord.link_error()`` or
+    passed as ``link_error`` runs once for each task of the group. A chord
+    in the group calls those of its body, and a chain those linked to the
+    chain itself.
+
+.. _canvas-replacing-tasks:
+
+Replacing a task with a workflow
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+A bound task can use :meth:`~@Task.replace` to replace itself with another
+signature at runtime.  This is useful when the input determines the shape of
+the workflow, such as splitting a variable-length collection into parallel
+tasks and reducing their results afterwards.
+
+For example, this task replaces itself with a group followed by a callback:
+
+.. code-block:: python
+
+    from celery import group
+
+
+    @app.task
+    def add_one(value):
+        return value + 1
+
+
+    @app.task
+    def total(values):
+        return sum(values)
+
+
+    @app.task(bind=True)
+    def add_and_total(self, values):
+        workflow = group(add_one.s(value) for value in values) | total.s()
+        return self.replace(workflow)
+
+The replacement inherits the task ID and Celery links the callbacks,
+errbacks, and any remaining tasks in the original chain to the replacement.
+As a result, callers can continue to track the original result while workers
+execute the dynamically created workflow.
+
+The replacement above is a chord, so it requires a result backend that
+supports chords (see :ref:`chord-important-notes`).  Replacing a task with a
+bare group also creates a chord, and the original result becomes the list of
+results returned by that group.
+
+Pass an unevaluated signature to ``replace``; do not call ``delay`` or
+``apply_async`` on it first.  Always return ``self.replace(...)``.  In a
+worker, ``replace`` raises :exc:`~celery.exceptions.Ignore` to end the task,
+so nothing after it runs.  When the task runs eagerly, ``replace`` returns the
+replacement's result instead, and returning it makes that the task's result.
+As with other canvas workflows, avoid waiting for the replacement result
+inside the task.
 
 .. _chord-important-notes:
 

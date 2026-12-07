@@ -101,6 +101,14 @@ you should configure these settings::
 For a complete list of options supported by the Redis result backend, see
 :ref:`conf-redis-result-backend`.
 
+.. versionchanged:: 5.7
+
+    A chord now counts each header task only once, even when the task runs
+    again. It saves header results with a Lua script. If you limit the
+    commands the Redis user can run, also allow ``EVALSHA``,
+    ``SCRIPT LOAD``, ``SISMEMBER`` and ``SADD``. A Redis-compatible service
+    or proxy has to support ``EVALSHA`` and ``SCRIPT LOAD`` too.
+
 If you are using Sentinel, you should specify the master_name using the :setting:`result_backend_transport_options` setting:
 
 .. code-block:: python
@@ -415,3 +423,25 @@ workers running 4.4.7, it is recommended that `result_chord_ordered` be set to
 `True` for all workers to ease future migration. Migration between behaviours
 will disrupt results currently held in the Redis backend and cause breakage if
 downstream tasks are run by migrated workers - plan accordingly.
+
+.. _redis-result-backend-stall:
+
+Sending tasks while Redis stops answering
+-----------------------------------------
+
+.. versionchanged:: 5.7.1
+
+A process that sends tasks reads the replies and results already received
+on its result backend connection before it subscribes for the next task, so
+they don't pile up when nobody waits for results
+(`#6963 <https://github.com/celery/celery/issues/6963>`_).
+
+With redis-py older than 8.2, if Redis stops answering while only part of a
+result message has been received, that read waits for
+:setting:`redis_socket_timeout` and the connection is then re-established.
+Sending the next task can then wait for the socket timeout and the reconnect
+retries (a little over two minutes with the defaults) and fail with
+``Retry limit exceeded while trying to reconnect to the Celery result store
+backend``. redis-py 8.2 or newer returns at once in this case and finishes
+reading the message once Redis answers again.
+

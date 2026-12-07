@@ -165,6 +165,10 @@ Cold Shutdown
 Cold shutdown is initiated when the worker receives the :sig:`QUIT` signal. The worker will stop
 all currently executing tasks and terminate immediately.
 
+.. versionchanged:: 5.7
+    The threads pool cancels queued tasks and lets running tasks finish during cold shutdown.
+    Running threads cannot be safely interrupted, so they may outlast the soft shutdown timeout.
+
 .. _worker-REMAP_SIGTERM:
 
 .. note::
@@ -589,6 +593,12 @@ persistent on disk (see :ref:`worker-persistent-revokes`).
 When a worker receives a revoke request it will skip executing
 the task, but it won't terminate an already executing task unless
 the `terminate` option is set.
+
+A worker that isn't running the task marks it ``REVOKED``, unless it has
+finished or another worker has started it. A started task shows
+``STARTED`` (with :setting:`task_track_started`) or a custom state it set.
+Without :setting:`task_track_started`, a running task shows ``PENDING``, so
+it's marked ``REVOKED`` and then stores its result when it's done.
 
 .. note::
 

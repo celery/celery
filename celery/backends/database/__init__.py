@@ -1,6 +1,7 @@
 """SQLAlchemy result store backend."""
 import logging
 import pickle
+import time
 from contextlib import contextmanager
 from datetime import datetime, timezone
 
@@ -17,8 +18,9 @@ from .models import Task, TaskExtended, TaskSet
 from .session import SessionManager
 
 try:
-    from sqlalchemy.exc import DatabaseError, InterfaceError, InvalidRequestError
+    from sqlalchemy.exc import DatabaseError, IntegrityError, InterfaceError, InvalidRequestError
     from sqlalchemy.orm import defer
+    from sqlalchemy.orm.attributes import flag_modified
     from sqlalchemy.orm.exc import StaleDataError
 except ImportError:
     raise ImproperlyConfigured(
@@ -68,8 +70,12 @@ class DatabaseBackend(BaseBackend):
         # Override retry defaults to preserve backward compatibility.
         # Previously, DatabaseBackend used a custom @retry decorator that always
         # retried with max_retries=3. We maintain this behavior by default.
-        self.always_retry = conf.get('result_backend_always_retry', True)
-        self.max_retries = conf.get('result_backend_max_retries', 3)
+        # Both settings always have a value, so check if the user set them.
+        # None also means the default.
+        if not conf.value_set_for('result_backend_always_retry') or self.always_retry is None:
+            self.always_retry = True
+        if not conf.value_set_for('result_backend_max_retries') or self.max_retries is None:
+            self.max_retries = 3
 
         if self.extended_result:
             self.task_cls = TaskExtended
@@ -114,7 +120,17 @@ class DatabaseBackend(BaseBackend):
 
         create_tables_at_setup = conf.database_create_tables_at_setup
         if create_tables_at_setup is True:
-            self._create_tables()
+            try:
+                self._create_tables()
+            except Exception as exc:
+                # The database is unreachable for now. Creating the backend
+                # must not fail on that, or a client can't send tasks and a
+                # worker can't start: the tables are created on first use.
+                if not self.exception_safe_to_retry(exc):
+                    raise
+                logger.warning(
+                    'Could not create the result tables at setup, they will '
+                    'be created when the database is first used: %r', exc)
 
     @property
     def extended_result(self):
@@ -138,10 +154,14 @@ class DatabaseBackend(BaseBackend):
             short_lived_sessions=self.short_lived_sessions,
             **self.engine_options)
 
-    def _query_task(self, session, task_id):
+    def _query_task(self, session, task_id, for_update=False):
         """Query task by id, falling back to deferring missing columns from database."""
+        query = session.query(self.task_cls)
+        if for_update:
+            # Lock the row, and read it again even if the session has it.
+            query = query.with_for_update().populate_existing()
         try:
-            tasks = list(session.query(self.task_cls).filter(self.task_cls.task_id == task_id))
+            tasks = list(query.filter(self.task_cls.task_id == task_id))
             return tasks and tasks[0]
         except DatabaseError as exc:
             exc_str = str(exc).lower()
@@ -151,7 +171,7 @@ class DatabaseBackend(BaseBackend):
             if 'stamps' in exc_str and hasattr(self.task_cls, 'stamps'):
                 defers.append(defer(self.task_cls.stamps))
             if defers:
-                tasks = list(session.query(self.task_cls).options(*defers).filter(
+                tasks = list(query.options(*defers).filter(
                     self.task_cls.task_id == task_id
                 ))
                 return tasks and tasks[0]
@@ -163,13 +183,28 @@ class DatabaseBackend(BaseBackend):
         session = self.ResultSession()
         with session_cleanup(session):
             task = self._query_task(session, task_id)
+            if task:
+                # Lock the row and read it again, so a run that stores SUCCESS
+                # at the same time can't be written over. Only an existing row
+                # is locked: on MySQL, locking a missing row takes a gap lock,
+                # which deadlocks concurrent inserts.
+                task = self._query_task(session, task_id, for_update=True)
             if not task:
                 task = self.task_cls(task_id)
                 task.task_id = task_id
                 session.add(task)
                 session.flush()
+            elif task.status == states.SUCCESS:
+                # Like BaseKeyValueStoreBackend, ignore any write after a
+                # SUCCESS is saved, so a repeated run of the task doesn't
+                # replace its result.
+                return
 
             self._update_result(task, result, state, traceback=traceback, request=request)
+            # Write the state even if it looks unchanged. Without row locks, as
+            # on SQLite, another run may have saved a SUCCESS after we read the
+            # row, and that SUCCESS must not stay next to the result written here.
+            flag_modified(task, 'status')
             session.commit()
 
     def _update_result(self, task, result, state, traceback=None,
@@ -286,6 +321,115 @@ class DatabaseBackend(BaseBackend):
             return session.query(self.task_cls).filter(
                 self.task_cls.task_id == task_id
             ).first() is not None
+
+    def try_claim_chord_unlock(self, group_id):
+        """Claim the right to finish the chord waiting on ``group_id``.
+
+        Atomic version of :meth:`BaseBackend.try_claim_chord_unlock`:
+        ``task_id`` is unique in the task table, so inserting the claim
+        row decides the winner in a single step -- two copies claiming
+        at the same moment cannot both succeed.  Taking over an
+        abandoned lease is decided with a conditional ``UPDATE`` on
+        the stored lease, which is atomic on every database -- the
+        row lock (``SELECT ... FOR UPDATE``) SQLite ignores is not
+        relied on.  The generic read-then-write implementation stays
+        the fallback for backends without a unique key to insert
+        against.
+
+        Returns the same ``(status, token)`` pair as the base method.
+        A storage failure fails open to ``('claimed', token)``, so the
+        body is never lost because the claim could not be stored.
+        """
+        from kombu.utils.uuid import uuid
+
+        token = uuid()
+        claim_id = self._chord_unlock_claim_id(group_id)
+        session = self.ResultSession()
+        with session_cleanup(session):
+            try:
+                task = self.task_cls(claim_id)
+                self._update_result(
+                    task,
+                    {'token': token, 'claimed_at': time.time()},
+                    states.STARTED,
+                )
+                session.add(task)
+                try:
+                    session.flush()
+                except IntegrityError:
+                    # Another copy inserted the claim row first: the
+                    # unique task_id decides the winner in one step.
+                    session.rollback()
+                    task = None
+                if task is not None:
+                    session.commit()
+                    return 'claimed', token
+                # Lost the insert race (or the row pre-existed): decide
+                # on the stored row under a lock.
+                task = self._query_task(session, claim_id, for_update=True)
+                if not task:
+                    # The row vanished (reset) between the insert and
+                    # the read: try the insert once more.  (_query_task
+                    # returns [] -- not None -- when the row is missing,
+                    # like everywhere else in this file.)
+                    task = self.task_cls(claim_id)
+                    self._update_result(
+                        task,
+                        {'token': token, 'claimed_at': time.time()},
+                        states.STARTED,
+                    )
+                    session.add(task)
+                    try:
+                        session.flush()
+                    except IntegrityError:
+                        session.rollback()
+                        return 'in_progress', None
+                    session.commit()
+                    return 'claimed', token
+                return self._decide_chord_unlock_claim(session, task, token)
+            except Exception:  # pylint: disable=broad-except
+                logger.warning(
+                    'Chord %r: could not claim the chord_unlock dispatch; '
+                    'finishing the chord without a claim', group_id,
+                    exc_info=True,
+                )
+                return 'claimed', token
+
+    def _decide_chord_unlock_claim(self, session, task, token):
+        """Decide a claim against the stored claim row, locked for update.
+
+        The caller reads the row under a row lock (``SELECT ... FOR
+        UPDATE``) where the database supports it, but the takeover
+        below does not rely on the lock: it is a conditional
+        ``UPDATE`` on the stored lease, so only one copy can replace
+        it -- also on databases without row locks (SQLite).
+        """
+        if task.status == states.SUCCESS:
+            return 'dispatched', None
+        payload = self._decode_stored_result(task.result)
+        claimed_at = payload.get('claimed_at', 0) if isinstance(payload, dict) else 0
+        try:
+            claimed_at = float(claimed_at)
+        except (TypeError, ValueError):
+            claimed_at = 0.0
+        if time.time() - claimed_at < self.chord_unlock_claim_lease:
+            return 'in_progress', None
+        # The lease was abandoned: take it over with a conditional
+        # UPDATE on the stored lease, so no other copy can take it at
+        # the same moment -- even where the row lock above is ignored.
+        taken = session.query(self.task_cls).filter(
+            self.task_cls.id == task.id,
+            self.task_cls.status == states.STARTED,
+            self.task_cls.result == task.result,
+        ).update({
+            'result': ensure_bytes(self.encode(
+                {'token': token, 'claimed_at': time.time()})),
+            'date_done': datetime.now(timezone.utc),
+        }, synchronize_session=False)
+        session.commit()
+        if taken == 1:
+            return 'claimed', token
+        return 'in_progress', None
 
     def _save_group(self, group_id, result):
         """Store the result of an executed group."""

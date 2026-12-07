@@ -81,7 +81,7 @@ from the Django settings; but you can also separate them if wanted.
 
     app.config_from_object('django.conf:settings', namespace='CELERY')
 
-The uppercase name-space means that all
+The uppercase namespace means that all
 :ref:`Celery configuration options <configuration>`
 must be specified in uppercase instead of lowercase, and start with
 ``CELERY_``, so for example the :setting:`task_always_eager` setting
@@ -215,9 +215,9 @@ will NOT return the task ID back to the caller. The task is not sent to the brok
 when you call the method, only when the Django transaction finishes. If you need the
 task ID, best to stick to :meth:`~celery.app.task.Task.delay`.
 
-This task class should be used automatically if you've follow the setup steps above.
+This task class should be used automatically if you've followed the setup steps above.
 However, if your app :ref:`uses a custom task base class <task-custom-classes>`,
-you'll need inherit from :class:`~celery.contrib.django.task.DjangoTask` instead of
+you'll need to inherit from :class:`~celery.contrib.django.task.DjangoTask` instead of
 :class:`~celery.app.task.Task` to get this behaviour.
 
 Django Connection pool
