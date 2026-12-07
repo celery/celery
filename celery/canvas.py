@@ -483,14 +483,12 @@ class Signature(dict):
             # Copy the nested kwargs mapping so mutating the caller's
             # dict afterwards does not change this signature (cf. #11109,
             # which fixed the same sharing for the kwargs argument).
-            # NOTE: 'options' is deliberately not copied here.  clone()
-            # stores linked signatures as plain dicts, and stamping a
-            # reconstructed link (via signature()/maybe_signature())
-            # must write through to that stored dict's options; copying
-            # it here would make the stamp land on a throwaway copy and
-            # the next reconstruction would not see it.
-            if isinstance(self.get('kwargs'), dict):
-                self['kwargs'] = dict(self['kwargs'])
+            # Copy 'options' as well, so two signatures built from the
+            # same dict do not share one options mapping and inherit
+            # the same task_id (cf. #11209).
+            for key in ('kwargs', 'options'):
+                if isinstance(self.get(key), dict):
+                    self[key] = dict(self[key])
         else:
             # Also supports using task class/instance instead of string name.
             try:
@@ -809,7 +807,8 @@ class Signature(dict):
         return self.set(**headers)
 
     def stamp_links(self, visitor, append_stamps=False, **headers):
-        """Stamp this signature links (callbacks and errbacks).
+        """Stamp this signature links (callbacks, errbacks and chord body).
+
         Using a visitor will pass on responsibility for the stamping
         to the visitor.
 
@@ -827,35 +826,54 @@ class Signature(dict):
         # If it's enabled, the link copies the stamps of the linked signature, and we don't want that.
         self_headers = False
 
-        # Stamp all of the callbacks of this signature
-        for link in maybe_list(self.options.get('link')) or []:
-            headers = deepcopy(non_visitor_headers)
-            link = maybe_signature(link, app=self.app)
-            visitor_headers = None
-            if visitor is not None:
-                visitor_headers = visitor.on_callback(link, **headers) or {}
-            headers = self._stamp_headers(
-                visitor_headers=visitor_headers,
-                append_stamps=append_stamps,
-                self_headers=self_headers,
-                **headers
-            )
-            link.stamp(visitor, append_stamps, **headers)
+        # A linked signature stored as a plain dict is reconstructed into
+        # a fresh Signature before stamping (see maybe_signature), and
+        # Signature.__init__ copies its 'options' mapping (cf. #11192),
+        # so the stamp would land on a throwaway copy and be lost.
+        # Write each stamped link back into this signature's options, in
+        # the form it was stored in (a Signature stays a Signature, a
+        # plain dict is stored back as its __json__() dict).  A link
+        # stored under several keys (e.g. the same callback as both
+        # 'link' and 'link_error') is stamped through the same stored
+        # form, as before.
+        stamped = {}
 
-        # Stamp all of the errbacks of this signature
-        for link in maybe_list(self.options.get('link_error')) or []:
-            headers = deepcopy(non_visitor_headers)
-            link = maybe_signature(link, app=self.app)
+        def _stamp_link(entry, on_event):
+            orig_id = id(entry)
+            if orig_id in stamped:
+                entry = stamped[orig_id]
+            link = maybe_signature(entry, app=self.app)
+            if link is None:
+                return entry
+            link_headers = deepcopy(non_visitor_headers)
             visitor_headers = None
             if visitor is not None:
-                visitor_headers = visitor.on_errback(link, **headers) or {}
-            headers = self._stamp_headers(
+                visitor_headers = getattr(visitor, on_event)(link, **link_headers) or {}
+            link_headers = self._stamp_headers(
                 visitor_headers=visitor_headers,
                 append_stamps=append_stamps,
                 self_headers=self_headers,
-                **headers
+                **link_headers
             )
-            link.stamp(visitor, append_stamps, **headers)
+            link.stamp(visitor, append_stamps, **link_headers)
+            stored = link if isinstance(entry, abstract.CallableSignature) else link.__json__()
+            stamped[orig_id] = stored
+            return stored
+
+        def _stamp_option(key, on_event):
+            raw = self.options.get(key)
+            if raw is None:
+                return
+            entries = maybe_list(raw)
+            stamped_entries = [_stamp_link(entry, on_event) for entry in entries]
+            self.options[key] = stamped_entries if is_list(raw) else stamped_entries[0]
+
+        # Stamp all of the callbacks of this signature
+        _stamp_option('link', 'on_callback')
+        # Stamp all of the errbacks of this signature
+        _stamp_option('link_error', 'on_errback')
+        # Stamp the chord body linked to this signature, if any
+        _stamp_option('chord', 'on_chord_body')
 
     def _with_list_option(self, key):
         """Gets the value at the given self.options[key] as a list.

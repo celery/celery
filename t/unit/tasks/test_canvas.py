@@ -211,6 +211,22 @@ class test_Signature(CanvasCase):
 
         assert sig() == 11
 
+    def test_init_from_dict_preserves_options_when_caller_mutates_dict(self):
+        d = {'task': self.add.name, 'args': (10,), 'kwargs': {'y': 1},
+             'options': {}, 'subtask_type': '', 'immutable': False}
+        sig = Signature(d, app=self.app)
+        d['options']['queue'] = 'caller-queue'
+
+        assert 'queue' not in sig.options
+
+    def test_init_from_dict_keeps_task_ids_distinct(self):
+        d = {'task': self.add.name, 'args': (10,), 'kwargs': {'y': 1},
+             'options': {}, 'subtask_type': '', 'immutable': False}
+        first = Signature(d, app=self.app)
+        second = Signature(d, app=self.app)
+
+        assert first.freeze().id != second.freeze().id
+
     def test_call(self):
         x = Signature('foo', (1, 2), {'arg1': 33}, app=self.app)
         x.type = Mock(name='type')
