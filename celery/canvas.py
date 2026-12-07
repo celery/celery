@@ -704,11 +704,11 @@ class Signature(dict):
         """
         signature = self.clone()
         if args is not None:
-            signature.args = args
+            signature.args = tuple(args)
         if kwargs is not None:
-            signature.kwargs = kwargs
+            signature.kwargs = dict(kwargs)
         if options is not None:
-            signature.options = options
+            signature.options = dict(options)
         return signature
 
     def set(self, immutable=None, **options):
@@ -757,7 +757,7 @@ class Signature(dict):
         #   _merge_dictionaries(headers, visitor_headers, aggregate_duplicates=False)
         #   headers["foo"] == "bar2" -> "bar1" is lost, but the stamp is according to the visitor
 
-        headers = headers.copy()
+        headers = deepcopy(headers)
 
         if "stamped_headers" not in headers:
             headers["stamped_headers"] = list(headers.keys())
@@ -828,8 +828,8 @@ class Signature(dict):
         self_headers = False
 
         # Stamp all of the callbacks of this signature
-        headers = deepcopy(non_visitor_headers)
         for link in maybe_list(self.options.get('link')) or []:
+            headers = deepcopy(non_visitor_headers)
             link = maybe_signature(link, app=self.app)
             visitor_headers = None
             if visitor is not None:
@@ -843,8 +843,8 @@ class Signature(dict):
             link.stamp(visitor, append_stamps, **headers)
 
         # Stamp all of the errbacks of this signature
-        headers = deepcopy(non_visitor_headers)
         for link in maybe_list(self.options.get('link_error')) or []:
+            headers = deepcopy(non_visitor_headers)
             link = maybe_signature(link, app=self.app)
             visitor_headers = None
             if visitor is not None:
@@ -2312,7 +2312,7 @@ class group(Signature):
             task = maybe_signature(stack.popleft(), app=self._app).clone()
             # if this is a group, flatten it by adding all of the group's tasks to the stack
             if isinstance(task, group):
-                stack.extendleft(task.tasks)
+                stack.extendleft(reversed(task.tasks))
             elif isinstance(task, _chain) and not task.tasks:
                 # An empty chain contributes no task and has no result to
                 # freeze; drop it here as ``_prepared`` does.  (Issue #9772)
@@ -2735,6 +2735,13 @@ class _chord(Signature):
         options.pop('task_id', None)
 
         header.options['task_id'] = group_id
+        # Tell the header tasks how many parts the chord waits for, so
+        # backends counting with ``incr`` don't restore the whole group on
+        # every part just to learn its size (#11045).  A header built from
+        # a generator is left lazy (#3021): those backends fall back to
+        # the size of the restored group.
+        if not isinstance(header.tasks, _regen):
+            body['chord_size'] = self._descend(header)
         # Reattach the callback stripped by _strip_chord_header_links before
         # publishing the header.
         header_result_args = header._freeze_group_tasks(group_id=group_id, chord=body, root_id=root_id)

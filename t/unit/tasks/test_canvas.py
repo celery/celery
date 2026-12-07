@@ -245,6 +245,34 @@ class test_Signature(CanvasCase):
             'task_id': '123',
         }
 
+    def test_reusing_options_in_replace_keeps_task_ids_distinct(self):
+        options = {}
+        first = self.add.s(1, 2).replace(options=options)
+        second = self.add.s(3, 4).replace(options=options)
+
+        first_id = first.freeze().id
+        second_id = second.freeze().id
+
+        assert first_id != second_id
+
+    def test_replace_isolates_queue_changes_between_signatures(self):
+        options = {"queue": "batch"}
+        first = self.add.s(1, 2).replace(options=options)
+        second = self.add.s(3, 4).replace(options=options)
+
+        first.set(queue="urgent")
+
+        assert second.options["queue"] == "batch"
+
+    def test_replace_preserves_arguments_when_caller_mutates_inputs(self):
+        args = [1]
+        kwargs = {'y': 2}
+        sig = self.add.s().replace(args=args, kwargs=kwargs)
+
+        args[0] = 10
+        kwargs['y'] = 20
+        assert sig() == 3
+
     def test_set(self):
         assert Signature('TASK', x=1).set(task_id='2').options == {
             'x': 1, 'task_id': '2',
@@ -2822,6 +2850,12 @@ class test_group(CanvasCase):
         assert len(prepared) == 1
         task, result, gid = prepared[0]
         assert task.args == (1, 2)
+
+    def test_group_freeze_preserves_nested_group_order(self):
+        a, b, c, d, e, f = (self.add.s(1, 2).set(task_id=task_id) for task_id in "abcdef")
+        result = group(a, group(b, group(c, d, e)), f).freeze()
+
+        assert [child.id for child in result.results] == ["a", "b", "c", "d", "e", "f"]
 
     def test_group_freeze_skips_empty_chain(self):
         """freeze() must skip empty chains so the frozen results match the
