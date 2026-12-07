@@ -374,7 +374,7 @@ class Request:
             args=(self._type, task_id,
                   _with_time_limits(self._request_dict, pool, timeout, soft_timeout),
                   self._body, self._content_type, self._content_encoding),
-            accept_callback=self.on_accepted,
+            accept_callback=self._new_accept_callback(pool),
             timeout_callback=self.on_timeout,
             callback=self.on_success,
             error_callback=self.on_failure,
@@ -578,6 +578,18 @@ class Request:
     def send_event(self, type, **fields):
         if self._eventer and self._eventer.enabled and self.task.send_events:
             self._eventer.send(type, uuid=self.id, **fields)
+
+    def _new_accept_callback(self, pool: BasePool):
+        """Return an accept callback that re-checks revocation for non-signal pools."""
+        if getattr(pool, 'signal_safe', True):
+            return self.on_accepted
+
+        def on_accepted(pid, time_accepted):
+            if self.revoked():
+                raise TaskRevokedError(self.id)
+            return self.on_accepted(pid, time_accepted)
+
+        return on_accepted
 
     def on_accepted(self, pid, time_accepted):
         """Handler called when task is accepted by worker pool."""
@@ -1128,7 +1140,7 @@ def create_request_cls(base, task, pool, hostname, eventer,
                 args=(self.type, task_id,
                       _with_time_limits(self.request_dict, pool, timeout, soft_timeout),
                       self.body, self.content_type, self.content_encoding),
-                accept_callback=self.on_accepted,
+                accept_callback=self._new_accept_callback(pool),
                 timeout_callback=self.on_timeout,
                 callback=self.on_success,
                 error_callback=self.on_failure,
