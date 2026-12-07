@@ -11,7 +11,7 @@ from kombu.serialization import prepare_accept_content
 from kombu.utils.encoding import bytes_to_str, ensure_bytes
 
 import celery
-from celery import chord, group, signature, states, uuid
+from celery import chain, chord, group, signature, states, uuid
 from celery.app.task import Context, Task
 from celery.backends.base import (COMPRESSED_PAYLOAD_MAGIC, BaseBackend, DisabledBackend, KeyValueStoreBackend,
                                   _create_chord_error_with_cause, _create_fake_task_request, _nulldict,
@@ -1182,6 +1182,68 @@ class test_BaseBackend_dict:
 
         # get_state should be called for chord members
         get_state.assert_called_once_with('member-id')
+
+    def test_fail_chain_descends_into_group(self):
+        """Group steps are containers: the failure reaches their leaf tasks
+        and nothing is stored under the group id (see issue #11223)."""
+        options = {'task_id': 'member-id', 'chord': signature('outer'), 'group_id': 'gid'}
+        members = [
+            signature('m1', options={**options, 'task_id': 'm1-id'}),
+            signature('m2', options={**options, 'task_id': 'm2-id'}),
+        ]
+        grp = group(members, options={'task_id': 'group-id', **options})
+
+        with patch.object(self.b, 'store_result') as store_result, \
+                patch.object(self.b, 'get_state', return_value=states.PENDING) as get_state, \
+                patch.object(self.b, 'on_chord_part_return') as part_return:
+            self.b._fail_chain([grp], ValueError('header failed'))
+
+        assert [call_[0][0] for call_ in store_result.call_args_list] == ['m1-id', 'm2-id']
+        assert part_return.call_count == 2
+        assert [c[0][0].id for c in part_return.call_args_list] == ['m1-id', 'm2-id']
+        # the container itself is never looked up or stored
+        assert 'group-id' not in [c.args[0] for c in get_state.call_args_list]
+
+    def test_fail_chain_descends_into_nested_chain_in_group(self):
+        """A chain nested inside a group is descended into as well."""
+        options = {'task_id': 'member-id', 'chord': signature('outer'), 'group_id': 'gid'}
+        inner = chain(
+            signature('a', options={**options, 'task_id': 'a-id'}),
+            signature('b', options={**options, 'task_id': 'b-id'}),
+        )
+        grp = group([
+            signature('m1', options={**options, 'task_id': 'm1-id'}),
+            inner,
+        ], options={'task_id': 'group-id', **options})
+
+        with patch.object(self.b, 'store_result') as store_result, \
+                patch.object(self.b, 'get_state', return_value=states.PENDING), \
+                patch.object(self.b, 'on_chord_part_return') as part_return:
+            self.b._fail_chain([grp], ValueError('header failed'))
+
+        assert [call_[0][0] for call_ in store_result.call_args_list] == ['m1-id', 'a-id', 'b-id']
+        assert part_return.call_count == 3
+
+    def test_fail_chain_descends_into_group_chord_body(self):
+        """A chord step whose body is a group fails the group's leaves."""
+        body = group([
+            signature('c1', options={'task_id': 'c1-id'}),
+            signature('c2', options={'task_id': 'c2-id'}),
+        ], options={'task_id': 'body-group-id'})
+        ch = chord([signature('h', options={'task_id': 'h-id'})], body)
+
+        with patch.object(self.b, 'store_result') as store_result:
+            self.b._fail_chain([ch], ValueError('header failed'))
+
+        assert [call_[0][0] for call_ in store_result.call_args_list] == ['c1-id', 'c2-id']
+
+    def test_fail_chain_skips_empty_group(self):
+        grp = group([], options={'task_id': 'group-id'})
+
+        with patch.object(self.b, 'store_result') as store_result:
+            self.b._fail_chain([grp], ValueError('header failed'))
+
+        store_result.assert_not_called()
 
     def test_chord_error_from_stack_resolves_the_current_exception_for_the_chain(self):
         after = signature('after', options={'task_id': 'after-id'})
