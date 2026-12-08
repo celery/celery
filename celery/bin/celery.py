@@ -11,7 +11,7 @@ import click.exceptions
 from click_didyoumean import DYMGroup
 from click_plugins import with_plugins
 
-from celery import VERSION_BANNER
+from celery import VERSION_BANNER, platforms
 from celery.app.utils import find_app
 from celery.bin.amqp import amqp
 from celery.bin.base import CeleryCommand, CeleryOption, CLIContext, consume_preload_options
@@ -53,6 +53,15 @@ else:
         _PLUGINS = entry_points().select(group='celery.commands')
 
 
+def _exit_on_early_sigterm(signum, frame):
+    """Exit when SIGTERM arrives before the worker/beat installs its handler.
+
+    Nothing has been consumed yet, so this is a warm shutdown with no tasks to
+    wait for.
+    """
+    raise SystemExit(platforms.EX_OK)
+
+
 def _install_early_sigterm_handler():
     """Install an early SIGTERM handler before app loading.
 
@@ -62,10 +71,7 @@ def _install_early_sigterm_handler():
     the process proceeds to start and consume tasks (issue #11194).
     """
     if hasattr(signal, 'SIGTERM') and signal.getsignal(signal.SIGTERM) == signal.SIG_DFL:
-        def _early_sigterm_handler(signum, frame):
-            raise SystemExit(128 + signum)
-
-        signal.signal(signal.SIGTERM, _early_sigterm_handler)
+        platforms.signals['TERM'] = _exit_on_early_sigterm
 
 
 @with_plugins(_PLUGINS)
