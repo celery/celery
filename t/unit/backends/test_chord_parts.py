@@ -20,6 +20,7 @@ from moto import mock_aws
 from celery import uuid
 from celery.app.task import Context
 from celery.backends.cache import CacheBackend
+from celery.result import ResultSet
 from t.unit import conftest
 from t.unit.backends.test_cache import MockPyMemcacheMixin
 
@@ -30,6 +31,9 @@ class Killed(BaseException):
 
 class ChordParts:
     """A chord whose body and errback record what they were called with."""
+
+    #: Whether the body carries the header's size, as _chord.run sets it.
+    sized = False
 
     def __init__(self, app, backend, size=2, task_ids=None, headers=None,
                  shape=None):
@@ -62,6 +66,13 @@ class ChordParts:
         self.headers = headers or (
             entries(shape) if shape else list(self.tasks))
         self.body = body.s().on_error(errback.s())
+        if self.sized:
+            # As _chord._descend counts it: each task of a group in the
+            # header returns to the chord.
+            def count(results):
+                return sum(count(r.results) if isinstance(r, ResultSet)
+                           else 1 for r in results)
+            self.body['chord_size'] = count(self.headers)
         self.body.freeze()
         backend.apply_chord((self.group_id, self.headers), self.body)
 
@@ -181,6 +192,14 @@ class FakeFirestore:
         return SimpleNamespace(
             delete=deletes.append,
             commit=lambda: [doc.delete() for doc in deletes])
+
+
+@pytest.fixture(autouse=True, params=[False, True], ids=['unsized', 'sized'])
+def sized(request, monkeypatch):
+    # _chord.run puts the header's size in the body (#11045). A body from a
+    # generator header, or from an earlier version, has none.
+    monkeypatch.setattr(ChordParts, 'sized', request.param)
+    return request.param
 
 
 @pytest.fixture(params=['memory', 'pymemcache', 'dynamodb', 'gcs'])
