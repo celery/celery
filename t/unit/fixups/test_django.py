@@ -385,7 +385,7 @@ class test_DjangoWorkerFixup(FixupCase):
                         f.on_worker_process_init()
                         mcf.assert_called_with(conns[1].connection)
                         f.close_cache.assert_called_with()
-                        f._close_database.assert_called_with()
+                        f._close_database.assert_called_with(close_pool=True)
 
                         f.validate_models = Mock(name='validate_models')
                         patching.setenv('FORKED_BY_MULTIPROCESSING', '1')
@@ -519,12 +519,18 @@ class test_DjangoWorkerFixup(FixupCase):
             assert not hasattr(conn, "close_pool")
             conn.close.assert_called_once_with()
 
-    def test_close_database_suppresses_close_pool_keyerror(self):
+    def test_close_pool_suppresses_close_pool_keyerror(self):
+        class DJSettings:
+            DATABASES = {"default": {"OPTIONS": {"pool": True}}}
+
         with self.fixup_context(self.app) as (f, _, _):
             conn = Mock()
+            conn.alias = "default"
             conn.close_pool = Mock(side_effect=KeyError("pool already closed"))
             f._db.connections.all = Mock(return_value=[conn])
-            f.close_database()  # should not raise
+            f._settings = DJSettings
+            # Closing the pool is requested only at worker process init.
+            f._close_database(close_pool=True)  # should not raise
             conn.close.assert_called_once_with()
             conn.close_pool.assert_called_once_with()
 
@@ -548,7 +554,9 @@ class test_DjangoWorkerFixup(FixupCase):
             f._settings.DATABASES["default"] = {"OPTIONS": {"pool": True}}
             f.close_database()
             conn.close.assert_called_once_with()
-            conn.close_pool.assert_called_once_with()
+            # Per-task cleanup must not close the pool (#10554): closing
+            # connections releases them back to Django's pool for reuse.
+            conn.close_pool.assert_not_called()
 
             conn.reset_mock()
             f._settings.DATABASES["default"] = {"OPTIONS": {"pool": False}}
@@ -570,13 +578,42 @@ class test_DjangoWorkerFixup(FixupCase):
             f._settings.DATABASES["default"] = {"OPTIONS": {"pool": True}}
             f.close_database()
             conn.close.assert_called_once_with()
-            conn.close_pool.assert_called_once_with()
+            # Per-task cleanup never closes the pool, whatever the pool type.
+            conn.close_pool.assert_not_called()
 
             conn.reset_mock()
             f.worker.pool_cls = ThreadTaskPool
             assert "prefork" not in ThreadTaskPool.__module__
             f.close_database()
             conn.close.assert_called_once_with()
+            conn.close_pool.assert_not_called()
+
+    def test__close_database_close_pool_only_when_requested(self):
+        class DJSettings:
+            DATABASES = {"default": {"OPTIONS": {"pool": True}}}
+
+        with self.fixup_context(self.app) as (f, _, _):
+            conn = Mock()
+            conn.alias = "default"
+            conn.close_pool = Mock()
+            f._db.connections.all = Mock(return_value=[conn])
+            f._settings = DJSettings
+
+            # Default (per-task) path: pool is left open for reuse.
+            f._close_database()
+            conn.close.assert_called_once_with()
+            conn.close_pool.assert_not_called()
+
+            conn.reset_mock()
+            # Worker-process-init path in a prefork child: the inherited
+            # parent pool is discarded exactly once.
+            f._close_database(close_pool=True)
+            conn.close.assert_called_once_with()
+            conn.close_pool.assert_called_once_with()
+
+            conn.reset_mock()
+            f.worker.pool_cls = ThreadTaskPool
+            f._close_database(close_pool=True)
             conn.close_pool.assert_not_called()
 
     def test_close_cache_raises_error(self):
