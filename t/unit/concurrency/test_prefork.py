@@ -1513,6 +1513,59 @@ class test_AsynPool:
             for p in (dying, alive):
                 p.inq.close()
 
+    def test_on_process_down_cleans_stale_fds_when_proc_dead(self):
+        pool = Mock(spec=asynpool.AsynPool)
+        dead_proc = Mock(name='dead_proc', dead=True)
+        live_proc = Mock(name='live_proc', dead=False)
+        pool._cache = {}
+        pool._all_inqueues = {10, 11, 12}
+        pool._fileno_to_inq = {10: dead_proc, 11: live_proc, 12: live_proc}
+        pool._fileno_to_outq = {20: dead_proc, 21: live_proc, 22: live_proc}
+        pool._fileno_to_synq = {30: dead_proc, 31: live_proc}
+        pool._busy_workers = {10, 12}
+        pool._active_writes = {10, 11}
+        pool._waiting_to_start = {dead_proc, live_proc}
+        hub = Mock(name='hub')
+
+        asynpool.AsynPool._create_process_handlers(pool, hub)
+        pool.on_process_down(dead_proc)
+
+        assert pool._fileno_to_outq == {21: live_proc, 22: live_proc}
+        assert pool._fileno_to_synq == {31: live_proc}
+        assert pool._fileno_to_inq == {11: live_proc, 12: live_proc}
+        assert pool._all_inqueues == {11, 12}
+        assert pool._busy_workers == {12}
+        assert pool._active_writes == {11}
+        assert pool._waiting_to_start == {live_proc}
+        pool._untrack_child_process.assert_called_once_with(dead_proc, hub)
+        pool.process_flush_queues.assert_not_called()
+
+    def test_destroy_queues_cleans_outq_and_synq_indices(self):
+        pool = Mock(spec=asynpool.AsynPool)
+        dead_proc = Mock(name='dead_proc')
+        dead_proc._is_alive.return_value = False
+        live_proc = Mock(name='live_proc')
+        in_sock = Mock(closed=True)
+        in_sock.fileno.return_value = 10
+        inq = Mock(_reader=in_sock, _writer=in_sock)
+        out_sock = Mock(closed=True)
+        outq = Mock(_reader=out_sock, _writer=out_sock)
+        queues = (inq, outq)
+
+        pool._waiting_to_start = {dead_proc, live_proc}
+        pool._queues = {queues: dead_proc}
+        pool._fileno_to_outq = {20: dead_proc, 21: live_proc}
+        pool._fileno_to_synq = {30: dead_proc, 31: live_proc}
+        pool.on_inqueue_close = Mock()
+
+        removed = asynpool.AsynPool.destroy_queues(pool, queues, dead_proc)
+
+        assert removed == 1
+        pool.on_inqueue_close.assert_called_once_with(10, dead_proc)
+        assert pool._fileno_to_outq == {21: live_proc}
+        assert pool._fileno_to_synq == {31: live_proc}
+        assert pool._waiting_to_start == {live_proc}
+
 
 class test_TaskPool:
 

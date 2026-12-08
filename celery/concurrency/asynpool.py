@@ -776,6 +776,17 @@ class AsynPool(_pool.Pool):
         def on_process_down(proc):
             """Called when a worker process exits."""
             if getattr(proc, 'dead', None):
+                for fd in [fd for fd, p in fileno_to_outq.items() if p is proc]:
+                    fileno_to_outq.pop(fd, None)
+                for fd in [fd for fd, p in fileno_to_synq.items() if p is proc]:
+                    fileno_to_synq.pop(fd, None)
+                for fd in [fd for fd, p in fileno_to_inq.items() if p is proc]:
+                    fileno_to_inq.pop(fd, None)
+                    all_inqueues.discard(fd)
+                    busy_workers.discard(fd)
+                    self._active_writes.discard(fd)
+                self._untrack_child_process(proc, hub)
+                waiting_to_start.discard(proc)
                 return
             process_flush_queues(proc)
             _remove_from_index(
@@ -1453,6 +1464,9 @@ class AsynPool(_pool.Pool):
             self.on_inqueue_close(queues[0]._writer.fileno(), proc)
         except OSError:
             pass
+        for index in (self._fileno_to_outq, self._fileno_to_synq):
+            for fd in [fd for fd, p in index.items() if p is proc]:
+                index.pop(fd, None)
         for queue in queues:
             if queue:
                 for sock in (queue._reader, queue._writer):
