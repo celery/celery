@@ -1339,6 +1339,23 @@ class test_chain:
         assert c.apply_async((5,)).get(timeout=TIMEOUT) == 35
 
     @flaky
+    def test_compose_empty_chain_with_callback(self, manager):
+        """Regression test for https://github.com/celery/celery/issues/11162.
+
+        Composing an empty chain that has a success callback used to raise
+        ``IndexError``.  The empty chain runs nothing, so the result is the
+        other task's.
+        """
+        empty = chain()
+        empty.link(add.s(100))
+        for c in (
+            add.si(2, 2) | empty,
+            chain(add.si(1, 1), add.s(2)) | empty,
+            empty | add.si(2, 2),
+        ):
+            assert c.apply_async().get(timeout=TIMEOUT) == 4
+
+    @flaky
     @pytest.mark.parametrize('with_task_id', [False, True])
     def test_chain_of_two_groups_as_tuple_holds_each_task_once(self, manager, with_task_id):
         """Regression test for https://github.com/celery/celery/issues/9608.
@@ -1493,6 +1510,45 @@ class test_result_set:
         # the deadline.
         rs.backend._cache.clear()
         assert rs.join_native(timeout=0, interval=30) == [2, 4, 6]
+
+    def test_get_many_slow_backend_counts_towards_timeout(self, manager, monkeypatch):
+        """A slow backend poll must count against the get_many timeout (#11111).
+
+        The fake clock advances 0.5s inside counting_mget, so each poll
+        costs 0.5s against a 1s timeout: the wait must raise after
+        exactly 2 polls. Without the fix the poll time is ignored and the
+        wait only times out after 6 polls (one per 0.2s sleep). Advancing
+        the clock in the mocked backend call, rather than on every
+        monotonic() call, keeps the test independent of how the
+        implementation reads the clock. The poll-interval sleep is
+        patched out too, so the test never really sleeps. Everything
+        else (real backend, real round-trip) is live. get_many is called
+        directly: ResultSet.join_native() takes the async consumer path
+        on backends that have one, which never calls get_many.
+        """
+        if not isinstance(manager.app.backend, BaseKeyValueStoreBackend):
+            raise pytest.skip('get_many is the key/value backend poll loop')
+
+        backend = manager.app.backend
+        polls = []
+        orig_mget = backend.mget
+        clock = [0.0]
+
+        def counting_mget(keys):
+            polls.append(1)
+            clock[0] += 0.5
+            return orig_mget(keys)
+
+        def fake_monotonic():
+            return clock[0]
+
+        monkeypatch.setattr(backend, 'mget', counting_mget)
+        monkeypatch.setattr('celery.backends.base.monotonic', fake_monotonic)
+        monkeypatch.setattr('time.sleep', lambda s: None)
+        task_ids = [str(uuid.uuid4()) for _ in range(3)]
+        with pytest.raises(TimeoutError):
+            list(backend.get_many(task_ids, timeout=1, interval=0.2))
+        assert len(polls) == 2
 
 
 class test_group:
@@ -2061,6 +2117,21 @@ class test_chord:
         c = chord((identity.si(i) for i in inputs), identity.s())
         result = c()
         assert result.get() == inputs
+
+    def test_chord_preserves_nested_group_result_order(self, manager):
+        try:
+            manager.app.backend.ensure_chords_allowed()
+        except NotImplementedError as exc:
+            pytest.skip(str(exc))
+
+        header = [
+            identity.s("a"),
+            group(identity.s("b"), identity.s("c"), identity.s("d")),
+            identity.s("e"),
+        ]
+        result = chord(header, identity.s()).apply_async()
+
+        assert result.get(timeout=TIMEOUT) == ["a", "b", "c", "d", "e"]
 
     @pytest.mark.parametrize(
         "errback_task", [errback_old_style, errback_new_style, ],
@@ -4125,6 +4196,15 @@ class test_xmap_xstarmap:
         assert result.id == frozen.id
         assert result.get(timeout=TIMEOUT) == [2, 4]
         await_redis_echo({'starmap done'}, timeout=10)
+
+    def test_chunks_keeps_frozen_id(self, manager):
+        sig = add.chunks(zip(range(4), range(4)), 2)
+        frozen = sig.freeze()
+
+        result = sig.apply_async()
+
+        assert result.id == frozen.id
+        assert result.get(timeout=TIMEOUT) == [[0, 2], [4, 6]]
 
     def test_starmap_in_a_group_and_a_chain(self, manager):
         in_group = group(add.starmap([(1, 1), (2, 2)]), add.s(3, 3))
