@@ -8,11 +8,7 @@ from click.testing import CliRunner
 
 from celery.app.log import Logging
 from celery.app.utils import find_app
-from celery.bin.celery import (
-    _exit_on_early_sigterm,
-    _install_early_sigterm_handler,
-    celery,
-)
+from celery.bin.celery import _exit_on_early_sigterm, _install_early_sigterm_handler, celery
 from celery.bin.worker import AUTOSCALE, _concurrency_value
 from celery.platforms import EX_OK
 from celery.worker.consumer.tasks import Tasks
