@@ -1772,13 +1772,6 @@ class BaseKeyValueStoreBackend(Backend):
         self.expire(self.get_key_for_group(header_result.id),
                     self._chord_result_expires)
 
-    def _chord_size_from_results(self, results):
-        """Count the tasks reporting completion for a restored chord header."""
-        return len(results) + sum(
-            self._chord_size_from_results(result) - 1
-            for result in results.results if isinstance(result, ResultSet)
-        )
-
     def on_chord_part_return(self, request, state, result, **kwargs):
         if not self.implements_incr:
             return

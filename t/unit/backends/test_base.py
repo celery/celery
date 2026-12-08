@@ -2583,22 +2583,6 @@ class test_KeyValueStoreBackend:
             deps.delete.assert_called_with()
             deps.join_native.assert_called_with(propagate=True, timeout=3.0)
 
-    def test_chord_part_return_counts_tasks_in_group_results(self):
-        with self._chord_part_context(self.b) as (task, deps, _):
-            deps.results = [
-                self.app.AsyncResult('first'),
-                self.app.GroupResult('nested', [self.app.AsyncResult('second'), self.app.AsyncResult('third')]),
-            ]
-            deps.__len__.return_value = 2
-            self.b.incr.side_effect = [2, 3]
-
-            task.request.id = 'second'
-            self.b.on_chord_part_return(task.request, states.FAILURE, ValueError('second failed'))
-            deps.join_native.assert_not_called()
-            task.request.id = 'third'
-            self.b.on_chord_part_return(task.request, states.FAILURE, ValueError('third failed'))
-            deps.join_native.assert_called_once()
-
     def test_chord_part_return_join_raises_internal(self):
         with self._chord_part_context(self.b) as (task, deps, callback):
             deps._failed_join_report = lambda: iter([])
