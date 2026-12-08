@@ -3491,6 +3491,7 @@ class test_chord:
 
     @pytest.mark.parametrize('how', [
         'method', 'frozen', 'chain_method', 'chain_option', 'deep_chain', 'option', 'group_body',
+        'chain_in_group_body', 'chain_ending_in_group_body', 'chord_body', 'chord_in_group_body',
     ])
     def test_nested_chord_header_link_error(self, how, manager, tmp_path):
         try:
@@ -3501,7 +3502,16 @@ class test_chord:
         manager.app.conf.task_allow_error_cb_on_chord_header = False
         calls = tmp_path / 'errback-calls'
         errback = write_errback_to_file.s(file_name=str(calls))
-        inner_body = group(identity.si(2), identity.si(3)) if how == 'group_body' else identity.si(2)
+        # The tasks that return the inner body's result to the outer chord
+        # are the last task of a chain and the tasks of a group in it.
+        inner_body = {
+            'group_body': lambda: group(identity.si(2), identity.si(3)),
+            'chain_in_group_body': lambda: group(chain(identity.si(2), identity.s()), identity.si(3)),
+            'chain_ending_in_group_body': lambda: chain(identity.si(2), group(identity.s(), identity.s())),
+            'chord_body': lambda: chord([identity.si(2)], identity.s()),
+            'chord_in_group_body': lambda: group(
+                chord([identity.si(2)], chain(identity.s(), identity.s())), identity.si(3)),
+        }.get(how, lambda: identity.si(2))()
         inner = chord([identity.si(1), fail.si()], inner_body)
         outer = chord([identity.si(3), inner], identity.si(4))
         if how == 'deep_chain':

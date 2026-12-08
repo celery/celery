@@ -29,6 +29,7 @@ import celery.exceptions
 from celery import chord, current_app, group, maybe_signature, states
 from celery._state import get_current_task
 from celery.app.task import Context
+from celery.canvas import _chain
 from celery.exceptions import (BackendGetMetaError, BackendStoreError, ChordError, ImproperlyConfigured,
                                NotRegistered, SecurityError, TaskRevokedError, TimeoutError)
 from celery.result import GroupResult, ResultBase, ResultSet, allow_join_result, result_from_tuple
@@ -179,15 +180,52 @@ def _create_fake_task_request(task_id, errbacks=None, task_name='unknown', **ext
     })
 
 
+def _chord_parts(sig, app):
+    """Yield the signatures in ``sig`` that return their result to a chord.
+
+    A chain returns the result of its last task, a chord that of its body,
+    and each task of a group its own. Freezing gives each of them the
+    ``chord`` option of the chord it returns to.
+    """
+    sig = maybe_signature(sig, app=app)
+    if isinstance(sig, _chain):
+        if sig.tasks:
+            yield from _chord_parts(sig.tasks[-1], app)
+    elif isinstance(sig, chord):
+        if sig.body is not None:
+            yield from _chord_parts(sig.body, app)
+    elif isinstance(sig, group):
+        for task in sig.tasks:
+            yield from _chord_parts(task, app)
+    else:
+        yield sig
+
+
 def _return_failed_chord_part(backend, callback, exc):
-    """Report a callback that failed before dispatch to its enclosing chord."""
-    options = callback.options
-    if outer := options.get("chord"):
-        part = _create_fake_task_request(
-            task_id=options.get("task_id"), task_name=callback.task, chord=outer,
+    """Report a callback that failed before dispatch to its enclosing chord.
+
+    Each task in it that would have returned a part to that chord fails as
+    it would have when it ran: its failure is stored, as the chord joins
+    the results of its parts, and then its part returns. The caller has
+    stored the failure of the callback itself.
+    """
+    callback_id = callback.options.get("task_id")
+    parts = [part for part in _chord_parts(callback, backend.app) if part.options.get("chord")]
+    if not parts and callback.options.get("chord"):
+        # Task.replace() gives the chord option of the task it replaces to
+        # the replacing chord only, which passes it on to its body but not
+        # to the tasks in the body.
+        parts = [callback]
+    for part in parts:
+        options = part.options
+        task_id = options.get("task_id")
+        request = _create_fake_task_request(
+            task_id=task_id, task_name=part.task, chord=options["chord"],
             group=options.get("group_id"), group_index=options.get("group_index"),
         )
-        backend.on_chord_part_return(part, states.FAILURE, exc)
+        if task_id != callback_id:
+            backend.fail_from_current_stack(task_id, exc=exc)
+        backend.on_chord_part_return(request, states.FAILURE, exc)
 
 
 def _result_errbacks(sig, app):

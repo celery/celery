@@ -11,11 +11,11 @@ from kombu.serialization import prepare_accept_content
 from kombu.utils.encoding import bytes_to_str, ensure_bytes
 
 import celery
-from celery import chord, group, signature, states, uuid
+from celery import chain, chord, group, signature, states, uuid
 from celery.app.task import Context, Task
 from celery.backends.base import (COMPRESSED_PAYLOAD_MAGIC, BaseBackend, DisabledBackend, KeyValueStoreBackend,
                                   _create_chord_error_with_cause, _create_fake_task_request, _nulldict,
-                                  compress_payload, decompress_payload)
+                                  _return_failed_chord_part, compress_payload, decompress_payload)
 from celery.exceptions import (BackendGetMetaError, BackendStoreError, ChordError, ImproperlyConfigured,
                                SecurityError, TimeoutError)
 from celery.result import GroupResult, result_from_tuple
@@ -1819,6 +1819,75 @@ class test_BaseBackend_dict:
             assert request.chord == outer
             assert request.group == 'outer-header-id'
             assert request.group_index == index
+
+    def test_handle_group_chord_error_returns_the_last_task_of_a_chain_to_the_outer_chord(self):
+        # Freezing gives the chord option of a chain to its last task, which
+        # returns the result of the chain.
+        original = ValueError('inner header failed')
+        b, backend, group_callback, _, exc = self._setup_group_chord_error_test(
+            exc=_create_chord_error_with_cause('Dependency raised', original), task_ids=['last-id', 'task-id'])
+        outer = signature('outer', options={'task_id': 'outer-id'})
+        routing = {'chord': outer, 'group_id': 'outer-header-id'}
+        group_callback.tasks = [
+            chain(
+                signature('first', options={'task_id': 'first-id'}),
+                signature('last', options={'task_id': 'last-id', 'group_index': 0, **routing}),
+            ).set(task_id='last-id'),
+            signature('task', options={'task_id': 'task-id', 'group_index': 1, **routing}),
+        ]
+
+        b._handle_group_chord_error(group_callback, backend, exc)
+
+        parts = [c.args[0] for c in backend.on_chord_part_return.call_args_list]
+        assert [(part.id, part.task, part.chord, part.group, part.group_index) for part in parts] == [
+            ('last-id', 'last', outer, 'outer-header-id', 0),
+            ('task-id', 'task', outer, 'outer-header-id', 1),
+        ]
+        # The parts fail with the exception of the header, not the ChordError
+        assert all(c.args[1:] == (states.FAILURE, original) for c in backend.on_chord_part_return.call_args_list)
+        # The failures were stored under these ids already
+        assert [c.args[0] for c in backend.fail_from_current_stack.call_args_list] == ['last-id', 'task-id']
+
+    @pytest.mark.parametrize('make_callback, expected', [
+        (lambda routing: chain(
+            signature('first', options={'task_id': 'first-id'}),
+            group(
+                signature('b', options={'task_id': 'b-id', 'group_index': 0, **routing}),
+                signature('c', options={'task_id': 'c-id', 'group_index': 1, **routing}),
+            ),
+        ).set(task_id='group-id', **routing),
+         ['store b-id', 'return b-id 0', 'store c-id', 'return c-id 1']),
+        (lambda routing: chord(
+            [signature('header', options={'task_id': 'header-task-id'})],
+            signature('body', options={'task_id': 'body-id', 'group_index': 2, **routing}),
+        ).set(task_id='header-id', **routing),
+         ['store body-id', 'return body-id 2']),
+        # A chord replacing a task with Task.replace() has its tasks frozen
+        # without the chord option: the body returns its own part.
+        (lambda routing: chain(
+            signature('first', options={'task_id': 'first-id'}),
+            signature('last', options={'task_id': 'chain-id'}),
+        ).set(task_id='chain-id', group_index=0, **routing),
+         ['return chain-id 0']),
+    ], ids=['chain_ending_in_a_group', 'chord', 'replaced_with_a_chord'])
+    def test_return_failed_chord_part_returns_the_tasks_in_the_callback(self, make_callback, expected):
+        # Each task that returns a part to the outer chord stores its failure
+        # first, as the outer chord joins the results of its parts. The
+        # caller has stored the failure of the callback itself.
+        outer = signature('outer', options={'task_id': 'outer-id'})
+        backend = Mock(app=self.app)
+        calls = []
+        backend.fail_from_current_stack.side_effect = lambda task_id, exc=None: calls.append(f'store {task_id}')
+
+        def return_part(request, state, exc):
+            assert (request.chord, request.group, state) == (outer, 'outer-header-id', states.FAILURE)
+            calls.append(f'return {request.id} {request.group_index}')
+        backend.on_chord_part_return.side_effect = return_part
+
+        callback = make_callback({'chord': outer, 'group_id': 'outer-header-id'})
+        _return_failed_chord_part(backend, callback, ValueError('inner header failed'))
+
+        assert calls == expected
 
     def test_handle_group_chord_error_stores_failures_before_revoke(self):
         # The revoke handler keeps a result that is already ready, so every
