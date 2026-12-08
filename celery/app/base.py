@@ -1124,6 +1124,8 @@ class Celery:
         ignore_result = options.pop('ignore_result', None)
         options = router.route(
             options, route_name or name, args, kwargs, task_type)
+        if conf.task_default_priority is not None:
+            options.setdefault('priority', conf.task_default_priority)
 
         if eta or countdown:
             driver_type = self.producer_pool.connections.connection.transport.driver_type

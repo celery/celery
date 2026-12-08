@@ -2439,6 +2439,109 @@ class test_App:
         plain_func.assert_not_called()
         self.app.amqp.send_task_message.assert_called_once()
 
+    @patch('celery.app.base.detect_quorum_queues', return_value=[False, ""])
+    def test_send_task_unregistered_uses_task_default_priority(self, detect_quorum_queues):
+        """send_task for unregistered tasks should apply task_default_priority."""
+        self.app.conf.task_default_priority = 5
+
+        connection = Mock(name='connection')
+        router = Mock(name='router')
+        router.route.side_effect = lambda opts, *a, **kw: opts
+        self.app.amqp = Mock(name='amqp')
+        self.app.amqp.Producer.attach_mock(ContextMock(), 'return_value')
+
+        self.app.send_task('unregistered_task', (1,),
+                           connection=connection, router=router)
+
+        call_kwargs = self.app.amqp.send_task_message.call_args[1]
+        assert call_kwargs.get('priority') == 5
+
+    @patch('celery.app.base.detect_quorum_queues', return_value=[False, ""])
+    def test_send_task_unregistered_signature_uses_task_default_priority(
+        self, detect_quorum_queues
+    ):
+        """Calling apply_async on an unregistered signature should apply task_default_priority."""
+        self.app.conf.task_default_priority = 0
+
+        connection = Mock(name='connection')
+        router = Mock(name='router')
+        router.route.side_effect = lambda opts, *a, **kw: opts
+        self.app.amqp = Mock(name='amqp')
+        self.app.amqp.Producer.attach_mock(ContextMock(), 'return_value')
+
+        self.app.signature('unregistered_task', args=(1,)).apply_async(
+            connection=connection, router=router
+        )
+
+        call_kwargs = self.app.amqp.send_task_message.call_args[1]
+        assert call_kwargs.get('priority') == 0
+
+    @patch('celery.app.base.detect_quorum_queues', return_value=[False, ""])
+    def test_send_task_unregistered_explicit_priority_overrides_default(
+        self, detect_quorum_queues
+    ):
+        """Explicit priority (including 0) should override task_default_priority."""
+        self.app.conf.task_default_priority = 5
+
+        connection = Mock(name='connection')
+        router = Mock(name='router')
+        router.route.side_effect = lambda opts, *a, **kw: opts
+        self.app.amqp = Mock(name='amqp')
+        self.app.amqp.Producer.attach_mock(ContextMock(), 'return_value')
+
+        self.app.send_task('unregistered_task', (1,),
+                           connection=connection, router=router, priority=0)
+
+        call_kwargs = self.app.amqp.send_task_message.call_args[1]
+        assert call_kwargs.get('priority') == 0
+
+    @patch('celery.app.base.detect_quorum_queues', return_value=[False, ""])
+    def test_send_task_unregistered_route_priority_overrides_default(
+        self, detect_quorum_queues
+    ):
+        """Route priority should take precedence over task_default_priority."""
+        self.app.conf.task_default_priority = 5
+
+        connection = Mock(name='connection')
+        router = Mock(name='router')
+        router.route.side_effect = lambda opts, *a, **kw: dict(opts, priority=8)
+        self.app.amqp = Mock(name='amqp')
+        self.app.amqp.Producer.attach_mock(ContextMock(), 'return_value')
+
+        self.app.send_task('unregistered_task', (1,),
+                           connection=connection, router=router)
+
+        call_kwargs = self.app.amqp.send_task_message.call_args[1]
+        assert call_kwargs.get('priority') == 8
+
+    @patch('celery.app.base.detect_quorum_queues', return_value=[False, ""])
+    def test_send_task_inherit_parent_priority_with_default_none(
+        self, detect_quorum_queues
+    ):
+        """task_default_priority=None must not block task_inherit_parent_priority."""
+        self.app.conf.task_default_priority = None
+        self.app.conf.task_inherit_parent_priority = True
+
+        parent_task = Mock()
+        parent_task.request.id = 'parent-id'
+        parent_task.request.root_id = 'root-id'
+        parent_task.request.delivery_info = {'priority': 7}
+
+        connection = Mock(name='connection')
+        router = Mock(name='router')
+        router.route.side_effect = lambda opts, *a, **kw: opts
+        self.app.amqp = Mock(name='amqp')
+        self.app.amqp.Producer.attach_mock(ContextMock(), 'return_value')
+
+        with patch.object(
+            type(self.app), 'current_worker_task', new=parent_task
+        ):
+            self.app.send_task('unregistered_task', (1,),
+                               connection=connection, router=router)
+
+        call_kwargs = self.app.amqp.send_task_message.call_args[1]
+        assert call_kwargs.get('priority') == 7
+
     def test_send_task_sent_event(self):
 
         class Dispatcher:
