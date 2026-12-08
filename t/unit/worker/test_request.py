@@ -15,9 +15,9 @@ from kombu.utils.uuid import uuid
 
 from celery import states
 from celery.app.task import Context
-from celery.app.trace import (TraceInfo, build_tracer, fast_trace_task, mro_lookup, reset_worker_optimizations,
-                              set_callbacks_marker_dir, setup_worker_optimizations, trace_task, trace_task_ret,
-                              write_callbacks_marker)
+from celery.app.trace import (TraceInfo, _set_callbacks_marker_dir, _write_callbacks_marker, build_tracer,
+                              fast_trace_task, mro_lookup, reset_worker_optimizations, setup_worker_optimizations,
+                              trace_task, trace_task_ret)
 from celery.backends.base import BaseDictBackend
 from celery.exceptions import (Ignore, InvalidTaskError, Reject, Replaced, Retry, TaskRevokedError, Terminated,
                                TimeLimitExceeded, WorkerLostError)
@@ -2732,9 +2732,9 @@ class test_callbacks_marker(RequestCase):
 
     @pytest.fixture(autouse=True)
     def marker_dir(self, tmp_path):
-        set_callbacks_marker_dir(str(tmp_path))
+        _set_callbacks_marker_dir(str(tmp_path))
         yield str(tmp_path)
-        set_callbacks_marker_dir(None)
+        _set_callbacks_marker_dir(None)
 
     def _tasks(self):
         errbacks = []
@@ -2757,7 +2757,7 @@ class test_callbacks_marker(RequestCase):
         return tracer(job.id, job.args, job.kwargs, child_request)
 
     def _write_marker(self, job, result=42):
-        write_callbacks_marker(self.mytask.backend, job.id, result, job._context)
+        _write_callbacks_marker(self.mytask.backend, job.id, result, job._context)
 
     def _run_crash(self, crash_at):
         announce, report_failure, errbacks = self._tasks()
@@ -2913,6 +2913,22 @@ class test_callbacks_marker(RequestCase):
         except KeyError:
             job.on_failure(ExceptionInfo())
         assert self.mytask.backend.get_status(job.id) == states.FAILURE
+
+    def test_hard_time_limit_after_callbacks_stores_success(self, marker_dir):
+        # A hard time limit kills the pool process too. The pool calls
+        # on_failure() and then on_timeout() for it.
+        _, report_failure, errbacks = self._tasks()
+        job = self.xRequest(errbacks=[report_failure.s()])
+        self._write_marker(job)
+        try:
+            raise TimeLimitExceeded(2)
+        except TimeLimitExceeded:
+            job.on_failure(ExceptionInfo())
+        job.on_timeout(soft=False, timeout=2)
+        assert self.mytask.backend.get_status(job.id) == states.SUCCESS
+        assert self.mytask.backend.get_result(job.id) == 42
+        assert errbacks == []
+        assert os.listdir(marker_dir) == []
 
 
 class test_create_request_class(RequestCase):

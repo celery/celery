@@ -202,10 +202,10 @@ class TaskPool(BasePool):
         # on_failure() can tell after losing one (#10954).
         self._remove_callbacks_marker_dir()
         self._callbacks_marker_dir = _make_callbacks_marker_dir()
-        trace.set_callbacks_marker_dir(self._callbacks_marker_dir)
+        trace._set_callbacks_marker_dir(self._callbacks_marker_dir)
         if self._callbacks_marker_dir is not None:
             # Forked children inherit the setting. Spawned ones read this variable.
-            os.environ[trace.CALLBACKS_MARKER_DIR_ENV] = self._callbacks_marker_dir
+            os.environ[trace._CALLBACKS_MARKER_DIR_ENV] = self._callbacks_marker_dir
         P = self._pool = Pool(processes=self.limit,
                               initializer=process_initializer,
                               on_process_exit=process_destructor,
@@ -307,9 +307,9 @@ class TaskPool(BasePool):
         path, self._callbacks_marker_dir = self._callbacks_marker_dir, None
         if path is not None:
             if trace._callbacks_marker_dir == path:
-                trace.set_callbacks_marker_dir(None)
-            if os.environ.get(trace.CALLBACKS_MARKER_DIR_ENV) == path:
-                del os.environ[trace.CALLBACKS_MARKER_DIR_ENV]
+                trace._set_callbacks_marker_dir(None)
+            if os.environ.get(trace._CALLBACKS_MARKER_DIR_ENV) == path:
+                del os.environ[trace._CALLBACKS_MARKER_DIR_ENV]
             shutil.rmtree(path, ignore_errors=True)
 
     def on_close(self):

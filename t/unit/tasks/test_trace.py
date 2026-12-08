@@ -26,9 +26,9 @@ from t.unit.utils.test_dispatcher import garbage_collect
 
 @pytest.fixture
 def callbacks_marker_dir(tmp_path):
-    trace_module.set_callbacks_marker_dir(str(tmp_path))
+    trace_module._set_callbacks_marker_dir(str(tmp_path))
     yield str(tmp_path)
-    trace_module.set_callbacks_marker_dir(None)
+    trace_module._set_callbacks_marker_dir(None)
 
 
 def trace(
@@ -301,7 +301,7 @@ class test_trace(TraceCase):
         assert os.listdir(callbacks_marker_dir) == []
 
     def test_trace_without_link_writes_no_marker(self, callbacks_marker_dir):
-        with patch('celery.app.trace.write_callbacks_marker') as write:
+        with patch('celery.app.trace._write_callbacks_marker') as write:
             self.trace(self.add, (2, 2), {}, eager=False)
         write.assert_not_called()
 
@@ -310,7 +310,7 @@ class test_trace(TraceCase):
         def announce(result):
             return result
 
-        with patch('celery.app.trace.write_callbacks_marker') as write:
+        with patch('celery.app.trace._write_callbacks_marker') as write:
             self.trace(self.add, (2, 2), {}, request={'callbacks': [announce.s()]})
         write.assert_not_called()
 
@@ -319,13 +319,13 @@ class test_trace(TraceCase):
         def announce(result):
             return result
 
-        trace_module.set_callbacks_marker_dir(str(tmp_path / 'missing'))
+        trace_module._set_callbacks_marker_dir(str(tmp_path / 'missing'))
         try:
             retval, info, _ = self.trace(
                 self.add, (2, 2), {}, request={'callbacks': [announce.s()]}, eager=False,
             )
         finally:
-            trace_module.set_callbacks_marker_dir(None)
+            trace_module._set_callbacks_marker_dir(None)
         assert retval == 4
         assert info is None
         assert self.add.backend.get_state('id-1') == states.SUCCESS
@@ -334,16 +334,25 @@ class test_trace(TraceCase):
         context = Context()
         context.children.append(self.app.AsyncResult('child-1'))
         backend = self.add.backend
-        path = trace_module.write_callbacks_marker(backend, 'id-1', 4, context)
+        path = trace_module._write_callbacks_marker(backend, 'id-1', 4, context)
         assert os.path.dirname(path) == callbacks_marker_dir
-        meta = backend.decode(trace_module.pop_callbacks_marker('id-1'))
+        meta = backend.decode(trace_module._pop_callbacks_marker('id-1'))
         assert meta['result'] == 4
         assert len(meta['children']) == 1
-        assert trace_module.pop_callbacks_marker('id-1') is None
+        assert trace_module._pop_callbacks_marker('id-1') is None
+
+    def test_callbacks_marker_is_written_whole_or_not_at_all(self, callbacks_marker_dir, monkeypatch):
+        # A process lost while it writes must not leave half a marker
+        # under the name the worker reads.
+        monkeypatch.setattr(trace_module.os, 'replace', Mock(side_effect=OSError('lost')))
+        assert trace_module._write_callbacks_marker(self.add.backend, 'id-1', 4, Context()) is None
+        monkeypatch.undo()
+        assert trace_module._pop_callbacks_marker('id-1') is None
+        assert os.listdir(callbacks_marker_dir) == []
 
     def test_callbacks_marker_disabled_without_directory(self):
-        assert trace_module.write_callbacks_marker(self.add.backend, 'id-1', 4, Context()) is None
-        assert trace_module.pop_callbacks_marker('id-1') is None
+        assert trace_module._write_callbacks_marker(self.add.backend, 'id-1', 4, Context()) is None
+        assert trace_module._pop_callbacks_marker('id-1') is None
 
     def test_trace_stores_children_of_link(self):
         # #1936: the stored result lists the link it published.

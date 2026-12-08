@@ -137,11 +137,11 @@ _STORE_RETRY_LIMIT_MARGIN = 1.0
 #: (#10954). The prefork pool sets it, and pool processes started with
 #: spawn pick it up from this environment variable. It stays None
 #: elsewhere: only a lost pool process needs a marker.
-CALLBACKS_MARKER_DIR_ENV = 'CELERY_CALLBACKS_MARKER_DIR'
-_callbacks_marker_dir = os.environ.get(CALLBACKS_MARKER_DIR_ENV) or None
+_CALLBACKS_MARKER_DIR_ENV = '_CELERY_CALLBACKS_MARKER_DIR'
+_callbacks_marker_dir = os.environ.get(_CALLBACKS_MARKER_DIR_ENV) or None
 
 
-def set_callbacks_marker_dir(path):
+def _set_callbacks_marker_dir(path):
     """Set the directory for callbacks-sent markers, or None to disable."""
     global _callbacks_marker_dir
     _callbacks_marker_dir = path
@@ -155,7 +155,7 @@ def _callbacks_marker_path(task_id):
     return os.path.join(_callbacks_marker_dir, name)
 
 
-def write_callbacks_marker(backend, task_id, retval, request):
+def _write_callbacks_marker(backend, task_id, retval, request):
     """Record on the worker host that a task's link or chain step was sent.
 
     The pool process writes this right after publishing and removes it once
@@ -170,6 +170,9 @@ def write_callbacks_marker(backend, task_id, retval, request):
     path = _callbacks_marker_path(task_id)
     if path is None:
         return None
+    # Written under a temporary name and renamed, so the worker never reads
+    # half a marker.
+    tmp = f'{path}.{os.getpid()}.tmp'
     try:
         payload = backend.encode({
             'result': backend.prepare_value(retval),
@@ -177,19 +180,19 @@ def write_callbacks_marker(backend, task_id, retval, request):
         })
         if isinstance(payload, str):
             payload = payload.encode('utf-8')
-        tmp = f'{path}.{os.getpid()}.tmp'
         with open(tmp, 'wb') as fh:
             fh.write(payload)
         os.replace(tmp, path)
     except Exception:  # pylint: disable=broad-except
         logger.debug('Could not write callbacks-sent marker for %s',
                      task_id, exc_info=True)
+        _remove_callbacks_marker(tmp)
         return None
     return path
 
 
-def remove_callbacks_marker(path):
-    """Remove a marker written by :func:`write_callbacks_marker`."""
+def _remove_callbacks_marker(path):
+    """Remove a marker written by :func:`_write_callbacks_marker`."""
     if path is not None:
         try:
             os.unlink(path)
@@ -197,7 +200,7 @@ def remove_callbacks_marker(path):
             pass
 
 
-def pop_callbacks_marker(task_id):
+def _pop_callbacks_marker(task_id):
     """Return and remove the marker payload for a task, or None."""
     path = _callbacks_marker_path(task_id)
     if path is None:
@@ -207,7 +210,7 @@ def pop_callbacks_marker(task_id):
             payload = fh.read()
     except OSError:
         return None
-    remove_callbacks_marker(path)
+    _remove_callbacks_marker(path)
     return payload
 
 
@@ -728,7 +731,7 @@ def build_tracer(name, task, loader=None, hostname=None, store_errors=True,
                         # went out (#10954).
                         marker = None
                         if links_sent and not eager:
-                            marker = write_callbacks_marker(
+                            marker = _write_callbacks_marker(
                                 task.backend, uuid, retval, task_request,
                             )
                         try:
@@ -736,11 +739,11 @@ def build_tracer(name, task, loader=None, hostname=None, store_errors=True,
                                 uuid, retval, task_request, publish_result,
                             )
                         except Exception:
-                            remove_callbacks_marker(marker)
+                            _remove_callbacks_marker(marker)
                             raise
                         # Kept on SystemExit and the like: this process is
                         # going away and the worker should find it.
-                        remove_callbacks_marker(marker)
+                        _remove_callbacks_marker(marker)
                     except (EncodeError, OperationalError) as exc:
                         if callbacks_sent and isinstance(exc, OperationalError):
                             raise

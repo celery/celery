@@ -1525,7 +1525,7 @@ class test_TaskPool:
         monkeypatch.setattr(mp, '_make_callbacks_marker_dir',
                             lambda: tempfile.mkdtemp(dir=tmp_path))
         yield tmp_path
-        trace.set_callbacks_marker_dir(None)
+        trace._set_callbacks_marker_dir(None)
 
     def test_make_callbacks_marker_dir(self, monkeypatch):
         monkeypatch.undo()
@@ -1548,7 +1548,7 @@ class test_TaskPool:
         try:
             assert os.path.isdir(path)
             assert trace._callbacks_marker_dir == path
-            assert os.environ[trace.CALLBACKS_MARKER_DIR_ENV] == path
+            assert os.environ[trace._CALLBACKS_MARKER_DIR_ENV] == path
             initializer = pool.BlockingPool.call_args.kwargs['initializer']
             assert initializer is mp.process_initializer
         finally:
@@ -1556,12 +1556,12 @@ class test_TaskPool:
             pool.on_stop()
         assert not os.path.exists(path)
         assert trace._callbacks_marker_dir is None
-        assert trace.CALLBACKS_MARKER_DIR_ENV not in os.environ
+        assert trace._CALLBACKS_MARKER_DIR_ENV not in os.environ
         assert pool._callbacks_marker_dir is None
 
     def test_spawned_child_reads_callbacks_marker_dir(self, tmp_path):
         from celery.app import trace
-        env = dict(os.environ, **{trace.CALLBACKS_MARKER_DIR_ENV: str(tmp_path)})
+        env = dict(os.environ, **{trace._CALLBACKS_MARKER_DIR_ENV: str(tmp_path)})
         out = subprocess.run(
             [sys.executable, '-c',
              'from celery.app import trace; print(trace._callbacks_marker_dir)'],
@@ -1578,6 +1578,31 @@ class test_TaskPool:
         path = pool._callbacks_marker_dir
         pool.on_terminate()
         assert not os.path.exists(path)
+
+    @patch('celery.concurrency.prefork.forking_enable')
+    def test_on_start_again_removes_the_previous_callbacks_marker_dir(self, _forking_enable):
+        app = Mock(conf=AttributeDict(DEFAULTS))
+        pool = TaskPool(4, app=app)
+        pool.BlockingPool = Mock()
+        pool.on_start()
+        first = pool._callbacks_marker_dir
+        try:
+            pool.on_start()
+            assert pool._callbacks_marker_dir != first
+            assert not os.path.exists(first)
+        finally:
+            pool._pool = None
+            pool.on_stop()
+
+    def test_make_callbacks_marker_dir_prefers_shared_memory(self, monkeypatch):
+        monkeypatch.undo()
+        made = []
+        monkeypatch.setattr(mp.os.path, 'isdir', lambda path: True)
+        monkeypatch.setattr(mp.os, 'access', lambda path, mode: True)
+        monkeypatch.setattr(mp.tempfile, 'mkdtemp',
+                            lambda prefix, dir: made.append(dir) or 'made')
+        assert mp._make_callbacks_marker_dir() == 'made'
+        assert made == ['/dev/shm']
 
     def test_callbacks_marker_dir_creation_error(self, monkeypatch):
         monkeypatch.undo()

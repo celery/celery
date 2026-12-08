@@ -16,7 +16,7 @@ from kombu.utils.objects import cached_property
 
 from celery import current_app, signals, states
 from celery.app.task import Context
-from celery.app.trace import fast_trace_task, pop_callbacks_marker, task_has_custom, trace_task, trace_task_ret
+from celery.app.trace import _pop_callbacks_marker, fast_trace_task, task_has_custom, trace_task, trace_task_ret
 from celery.concurrency.base import BasePool
 from celery.exceptions import (BackendGetMetaError, Ignore, InvalidTaskError, Reject, Replaced, Retry,
                                TaskRevokedError, Terminated, TimeLimitExceeded, WorkerLostError)
@@ -76,6 +76,7 @@ class Request:
     _already_revoked = False
     _already_cancelled = False
     _time_limit_failure_handled = False
+    _callbacks_sent_promoted = False
     _terminate_on_ack = None
     _apply_result = None
     _tzlocal = None
@@ -601,6 +602,10 @@ class Request:
                  timeout, self.name, self.id)
         else:
             task_ready(self)
+            if self._callbacks_sent_promoted:
+                # on_failure() stored SUCCESS for this same hard limit: the
+                # task's link was already sent (#10954).
+                return
             # A message that is requeued below runs the task again, so the
             # task has not failed: store no result and run no failure hooks,
             # as on_failure() does when it requeues.
@@ -783,7 +788,9 @@ class Request:
         is_worker_lost = isinstance(exc, WorkerLostError)
         # A pool process that sent the task's link leaves a marker on this
         # host until the result is stored. Remove it whatever happens next.
-        marker = pop_callbacks_marker(self.id) if is_worker_lost else None
+        # A hard time limit kills the pool process too.
+        process_lost = is_worker_lost or isinstance(exc, TimeLimitExceeded)
+        marker = _pop_callbacks_marker(self.id) if process_lost else None
 
         # _success_was_stored() returns the meta dictionary if the task
         # already stored SUCCESS, or False otherwise. This allows us to reuse
@@ -815,6 +822,7 @@ class Request:
         if marker is not None and self._promote_callbacks_sent(marker):
             # The pool process sent the link or next chain step and was lost
             # before storing the result (#10954).
+            self._callbacks_sent_promoted = True
             return
 
         max_retries_exceeded = False
@@ -976,7 +984,7 @@ class Request:
         """Store SUCCESS for a task lost after its link was sent (#10954).
 
         ``marker`` is what the pool process wrote with
-        :func:`~celery.app.trace.write_callbacks_marker` right after it
+        ``celery.app.trace._write_callbacks_marker()`` right after it
         published the link or next chain step: the return value and the
         children. The link will run, so recording FAILURE and calling the
         errbacks would give the task both outcomes. Store what the pool

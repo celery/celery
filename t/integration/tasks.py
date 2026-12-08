@@ -2,6 +2,7 @@ import os
 from collections.abc import Iterable
 from time import sleep
 
+from kombu.exceptions import EncodeError
 from pydantic import BaseModel
 
 from celery import Signature, Task, chain, chord, group, shared_task
@@ -691,3 +692,20 @@ def task_with_declared_time_limits(self):
         'time_limit': self.request.time_limit,
         'soft_time_limit': self.request.soft_time_limit,
     }
+
+
+@shared_task(bind=True)
+def fail_to_store_result(self):
+    """Return 1 with a result store that fails once.
+
+    The store runs after the task's link was sent.
+    """
+    backend = self.backend
+    mark_as_done = backend.mark_as_done
+
+    def fail_once(*args, **kwargs):
+        backend.mark_as_done = mark_as_done
+        raise EncodeError("cannot store the result")
+
+    backend.mark_as_done = fail_once
+    return 1
