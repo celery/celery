@@ -62,39 +62,6 @@ _OMITTED = object()
 
 logger = get_logger(__name__)
 
-
-class _ThreadLocal:
-    """``threading.local`` replacement keyed only by OS thread identity.
-
-    eventlet/gevent monkey-patch ``threading.local`` into greenlet-local
-    storage, so every greenthread/greenlet would create (and keep) its own
-    result backend -- thousands of backend objects per worker (see #7960).
-    Greenlets sharing one OS thread run cooperatively without preemption,
-    so sharing per-thread storage between them is safe, and is what the
-    threads pool effectively gets today.
-    """
-
-    def __init__(self):
-        object.__setattr__(self, '_data', {})
-
-    def __getattr__(self, name):
-        try:
-            return self._data[(threading.get_ident(), name)]
-        except KeyError:
-            raise AttributeError(name) from None
-
-    def __setattr__(self, name, value):
-        if name == '_data':
-            object.__setattr__(self, name, value)
-        else:
-            self._data[(threading.get_ident(), name)] = value
-
-    def __delattr__(self, name):
-        try:
-            del self._data[(threading.get_ident(), name)]
-        except KeyError:
-            raise AttributeError(name) from None
-
 if sys.version_info >= (3, 14):
     import annotationlib
 
@@ -474,7 +441,7 @@ class Celery:
     task_cls = 'celery.app.task:Task'
     registry_cls = 'celery.app.registry:TaskRegistry'
 
-    #: Thread/greenlet local storage.
+    #: Thread local storage.
     _local = None
     _fixups = None
     _pool = None
@@ -1448,13 +1415,19 @@ class Celery:
 
     @staticmethod
     def _get_local_storage():
-        # If eventlet/gevent has monkey-patched threading.local into
-        # greenlet-local storage, use _ThreadLocal (keyed by OS thread)
-        # instead, so greenlets in one worker thread share a single
-        # result backend instead of creating one per greenthread (#7960).
+        # eventlet/gevent monkey-patch threading.local (and
+        # threading.get_ident) into greenlet-local storage, so every
+        # greenthread would create its own result backend (see #7960).
+        # Both libraries keep the original _thread._local, which has
+        # plain per-OS-thread semantics; use that when patched.
         local_type = type(threading.local())
-        if local_type.__module__.split('.')[0] in {'eventlet', 'gevent'}:
-            return _ThreadLocal()
+        package = local_type.__module__.split('.')[0]
+        if package == 'gevent':
+            from gevent import monkey
+            return monkey.get_original('_thread', '_local')()
+        if package == 'eventlet':
+            from eventlet import patcher
+            return patcher.original('_thread')._local()
         return threading.local()
 
     def _get_backend(self):

@@ -2594,53 +2594,97 @@ class test_App:
             assert isinstance(thread_backend, Backend)
             assert main_backend is thread_backend
 
+    def _patched_local_storage_context(self, package):
+        # Simulate a monkey-patched threading.local for gevent/eventlet:
+        # a fake local type from the library's module, plus a fake module
+        # whose "original" _thread._local is the real _thread._local.
+        import sys
+        import types
+        import _thread
+
+        if package == 'gevent':
+            fake_type = type(
+                'FakeLocal', (), {'__module__': 'gevent.local'})
+            fake_gevent = types.ModuleType('gevent')
+            fake_monkey = types.ModuleType('gevent.monkey')
+            fake_monkey.get_original = (
+                lambda modname, attr: getattr(_thread, attr))
+            fake_gevent.monkey = fake_monkey
+            modules = {'gevent': fake_gevent, 'gevent.monkey': fake_monkey}
+        else:
+            fake_type = type(
+                'FakeLocal', (), {'__module__': 'eventlet.corolocal'})
+            fake_eventlet = types.ModuleType('eventlet')
+            fake_patcher = types.ModuleType('eventlet.patcher')
+
+            class _OriginalThread:
+                _local = _thread._local
+
+            fake_patcher.original = lambda modname: _OriginalThread
+            fake_eventlet.patcher = fake_patcher
+            modules = {
+                'eventlet': fake_eventlet,
+                'eventlet.patcher': fake_patcher,
+            }
+
+        fake_local = lambda: fake_type()  # noqa: E731
+        return _thread, fake_local, modules
+
+    def test_get_local_storage_unpatched(self):
+        import _thread
+
+        from celery.app.base import Celery
+        storage = Celery._get_local_storage()
+        assert isinstance(storage, _thread._local)
+
+    @pytest.mark.parametrize('package', ['gevent', 'eventlet'])
+    def test_get_local_storage_when_patched(self, package):
+        # When threading.local is patched by gevent/eventlet, the app must
+        # use the original _thread._local (per-OS-thread semantics), not
+        # the patched greenlet-local storage (#7960).
+        import sys
+        import threading
+
+        from celery.app.base import Celery
+
+        _thread, fake_local, modules = (
+            self._patched_local_storage_context(package))
+        with patch.object(threading, 'local', fake_local), \
+                patch.dict(sys.modules, modules):
+            storage = Celery._get_local_storage()
+        assert isinstance(storage, _thread._local)
+
     def test_backend_shared_across_greenlets(self):
-        # eventlet/gevent monkey-patch threading.local into greenlet-local
-        # storage, which created one result backend per greenthread (#7960).
-        # With _ThreadLocal storage (keyed by OS thread), greenlets on the
-        # same thread must share a single backend.
+        # With patched storage selection, greenlets on the same OS thread
+        # must share a single result backend (#7960).
         greenlet = pytest.importorskip('greenlet')
-        from celery.app.base import _ThreadLocal
+        import sys
+        import threading
 
-        with self.Celery() as app:
-            # Simulate the storage selected when threading.local is patched
-            app._local = _ThreadLocal()
-            calls = []
-            backend = Mock(thread_safe=False)
+        _thread, fake_local, modules = (
+            self._patched_local_storage_context('gevent'))
+        with patch.object(threading, 'local', fake_local), \
+                patch.dict(sys.modules, modules):
+            with self.Celery() as app:
+                calls = []
+                backend = Mock(thread_safe=False)
 
-            def make_backend():
-                calls.append(1)
-                return backend
+                def make_backend():
+                    calls.append(1)
+                    return backend
 
-            with patch.object(app, '_get_backend', side_effect=make_backend):
-                results = []
+                with patch.object(
+                        app, '_get_backend', side_effect=make_backend):
+                    results = []
 
-                def grab():
-                    results.append(app.backend)
+                    def grab():
+                        results.append(app.backend)
 
-                for _ in range(5):
-                    greenlet.greenlet(grab).switch()
+                    for _ in range(5):
+                        greenlet.greenlet(grab).switch()
 
-            assert results == [backend] * 5
-            assert len(calls) == 1
-
-    def test_thread_local_storage_isolated_by_thread(self):
-        # _ThreadLocal must still isolate regular threads from each other,
-        # like threading.local does.
-        from concurrent.futures import ThreadPoolExecutor
-
-        from celery.app.base import _ThreadLocal
-
-        local = _ThreadLocal()
-        local.value = 'main'
-        with ThreadPoolExecutor(max_workers=1) as executor:
-            def set_and_get():
-                assert not hasattr(local, 'value')
-                local.value = 'worker'
-                return local.value
-
-            assert executor.submit(set_and_get).result() == 'worker'
-        assert local.value == 'main'
+                assert results == [backend] * 5
+                assert len(calls) == 1
 
     def test_send_task_expire_as_string(self):
         try:
