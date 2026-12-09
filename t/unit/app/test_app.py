@@ -2594,6 +2594,54 @@ class test_App:
             assert isinstance(thread_backend, Backend)
             assert main_backend is thread_backend
 
+    def test_backend_shared_across_greenlets(self):
+        # eventlet/gevent monkey-patch threading.local into greenlet-local
+        # storage, which created one result backend per greenthread (#7960).
+        # With _ThreadLocal storage (keyed by OS thread), greenlets on the
+        # same thread must share a single backend.
+        greenlet = pytest.importorskip('greenlet')
+        from celery.app.base import _ThreadLocal
+
+        with self.Celery() as app:
+            # Simulate the storage selected when threading.local is patched
+            app._local = _ThreadLocal()
+            calls = []
+            backend = Mock(thread_safe=False)
+
+            def make_backend():
+                calls.append(1)
+                return backend
+
+            with patch.object(app, '_get_backend', side_effect=make_backend):
+                results = []
+
+                def grab():
+                    results.append(app.backend)
+
+                for _ in range(5):
+                    greenlet.greenlet(grab).switch()
+
+            assert results == [backend] * 5
+            assert len(calls) == 1
+
+    def test_thread_local_storage_isolated_by_thread(self):
+        # _ThreadLocal must still isolate regular threads from each other,
+        # like threading.local does.
+        from concurrent.futures import ThreadPoolExecutor
+
+        from celery.app.base import _ThreadLocal
+
+        local = _ThreadLocal()
+        local.value = 'main'
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            def set_and_get():
+                assert not hasattr(local, 'value')
+                local.value = 'worker'
+                return local.value
+
+            assert executor.submit(set_and_get).result() == 'worker'
+        assert local.value == 'main'
+
     def test_send_task_expire_as_string(self):
         try:
             self.app.send_task(
