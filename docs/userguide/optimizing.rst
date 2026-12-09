@@ -230,8 +230,8 @@ instantly). A similar issue can occur when your tasks always exceed
 
 .. _optimizing-pool-start-method:
 
-Pool start method (fork vs spawn)
----------------------------------
+Pool start methods
+------------------
 
 .. versionadded:: 5.7
 
@@ -258,6 +258,16 @@ The trade-offs of ``"spawn"`` are slower start-up, higher memory usage (no
 copy-on-write sharing), and the requirement that your app and task arguments
 are picklable and that your worker entry point is guarded by
 ``if __name__ == '__main__':``.
+
+On Linux and macOS, ``"forkserver"`` is another opt-in choice:
+
+.. code-block:: python
+
+    worker_pool_start_method = "forkserver"
+
+The fork server starts in a separate process, so the pool children don't
+inherit the running worker's open connections or other runtime state.
+Each child imports the application itself.
 
 
 .. rubric:: Footnotes
