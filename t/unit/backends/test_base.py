@@ -1109,7 +1109,11 @@ class test_BaseBackend_dict:
                 self.b.chord_error_from_stack(callback, exc=exc)
 
         failed = {call_[0][0]: call_[0][2] for call_ in store_result.call_args_list}
-        assert failed == {'body-id': states.FAILURE, 'after-id': states.FAILURE}
+        assert failed == {
+            'body-id': states.FAILURE,
+            'h-id': states.FAILURE,
+            'after-id': states.FAILURE,
+        }
 
     def test_chord_error_from_stack_fails_the_chain_after_a_group_body(self):
         after = signature('after', options={'task_id': 'after-id'})
@@ -1235,7 +1239,36 @@ class test_BaseBackend_dict:
         with patch.object(self.b, 'store_result') as store_result:
             self.b._fail_chain([ch], ValueError('header failed'))
 
-        assert [call_[0][0] for call_ in store_result.call_args_list] == ['c1-id', 'c2-id']
+        assert [call_[0][0] for call_ in store_result.call_args_list] == [
+            'h-id', 'c1-id', 'c2-id',
+        ]
+
+    def test_fail_chain_descends_into_chord_header(self):
+        """A chord step fails its header members too, or anyone waiting
+        on their results hangs (see issue #11223). Each member returns
+        its chord part exactly once."""
+        options = {'task_id': 'member-id', 'chord': signature('outer'), 'group_id': 'gid'}
+        header = group([
+            signature('m1', options={**options, 'task_id': 'm1-id'}),
+            signature('m2', options={**options, 'task_id': 'm2-id'}),
+        ], options={'task_id': 'header-group-id', **options})
+        body = signature('body', options={'task_id': 'body-id'})
+        ch = chord(header, body)
+
+        with patch.object(self.b, 'store_result') as store_result, \
+                patch.object(self.b, 'get_state', return_value=states.PENDING), \
+                patch.object(self.b, 'on_chord_part_return') as part_return:
+            self.b._fail_chain([ch], ValueError('header failed'))
+
+        assert [call_[0][0] for call_ in store_result.call_args_list] == [
+            'm1-id', 'm2-id', 'body-id',
+        ]
+        assert part_return.call_count == 2
+        assert [c[0][0].id for c in part_return.call_args_list] == ['m1-id', 'm2-id']
+        # the header group itself is never stored
+        assert 'header-group-id' not in [
+            call_[0][0] for call_ in store_result.call_args_list
+        ]
 
     def test_fail_chain_skips_empty_group(self):
         grp = group([], options={'task_id': 'group-id'})

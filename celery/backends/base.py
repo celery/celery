@@ -400,8 +400,19 @@ class Backend:
             # the chord body, not the chord's own id. Descend into it so
             # the failure reaches that result (see issue #9674).
             if getattr(chain_elem_ctx, 'subtask_type', None) == 'chord':
-                chord_body = (chain_elem_ctx.kwargs or {}).get('body')
+                chord_kwargs = chain_elem_ctx.kwargs or {}
+                chord_body = chord_kwargs.get('body')
                 if chord_body is not None:
+                    # The header tasks are the results anyone waiting on
+                    # the chord actually waits on, so fail them too or
+                    # they stay PENDING forever (see issue #11223). A
+                    # chord without a body is skipped entirely, as before.
+                    chord_header = chord_kwargs.get('header')
+                    if chord_header is not None:
+                        if isinstance(chord_header, dict):
+                            chain_elems.append(chord_header)
+                        else:
+                            chain_elems.extend(chord_header)
                     chain_elems.append(chord_body)
 
     def _errback_arity_greater(self, errback, n):
