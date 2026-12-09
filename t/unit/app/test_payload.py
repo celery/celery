@@ -171,6 +171,12 @@ class test_offload(PayloadCase):
         _, kw = self.send(self.measure.name, (BIG,))
         assert store.expires[kw['headers'][PAYLOAD_REF_HEADER]['key']] == 120
 
+    def test_store_expires_setting_in_seconds(self):
+        store = self.app._payload_store = DictStore(self.app)
+        self.app.conf.task_payload_store_expires = 90.5
+        _, kw = self.send(self.measure.name, (BIG,))
+        assert store.expires[kw['headers'][PAYLOAD_REF_HEADER]['key']] == 90
+
     def test_store_expires_default(self):
         store = self.app._payload_store = DictStore(self.app)
         _, kw = self.send(self.measure.name, (BIG,))
