@@ -5,6 +5,7 @@ from pickle import dumps, loads
 from unittest.mock import Mock, patch
 
 import pytest
+from freezegun import freeze_time
 from kombu.utils.encoding import ensure_bytes
 
 from celery import states, uuid
@@ -959,6 +960,25 @@ class test_DatabaseBackend:
         assert meta['status'] == states.SUCCESS
         assert meta['result'] == 42
 
+    @pytest.mark.parametrize('enable_utc', [True, False])
+    @pytest.mark.parametrize('result_extended', [False, True])
+    def test_store_result_update_stores_utc_date_done(self, enable_utc, result_extended):
+        self.app.conf.update(timezone='America/New_York', enable_utc=enable_utc, result_extended=result_extended)
+        tb = DatabaseBackend(self.uri, app=self.app)
+        tid = uuid()
+        started_at = datetime(2026, 1, 1, 12, tzinfo=timezone.utc)
+        completed_at = started_at + timedelta(minutes=5)
+
+        with freeze_time(started_at) as clock:
+            tb.mark_as_started(tid)
+            assert tb.get_task_meta(tid, cache=False)['status'] == states.STARTED
+            clock.move_to(completed_at)
+            tb.mark_as_done(tid, 42)
+
+        meta = tb.get_task_meta(tid, cache=False)
+        assert meta['status'] == states.SUCCESS
+        assert meta['date_done'] == completed_at.replace(tzinfo=None)
+
     def start_while_other_run_succeeds(self, tb, tid, on_locked_read):
         # A second run starts just as the first one saves its SUCCESS
         query_task = tb._query_task
@@ -1110,6 +1130,41 @@ class test_DatabaseBackend:
         finally:
             self.app.conf.timezone = original_timezone
             self.app.conf.result_expires = original_expires
+
+    @pytest.mark.parametrize('enable_utc', [True, False])
+    def test_cleanup_keeps_fresh_result_in_timezone_west_of_utc(self, enable_utc):
+        self.app.conf.update(timezone='America/New_York', enable_utc=enable_utc, result_expires=3600)
+        tb = DatabaseBackend(self.uri, app=self.app)
+        tid = uuid()
+        completed_at = datetime(2026, 1, 1, 12, tzinfo=timezone.utc)
+
+        # Let the INSERT default and the result update sample different times.
+        with freeze_time(completed_at, ignore=['celery.backends.database.models']) as clock:
+            tb.mark_as_done(tid, 42)
+            clock.tick(timedelta(seconds=1))
+            tb.cleanup()
+
+        assert tb.get_task_meta(tid, cache=False)['status'] == states.SUCCESS
+
+    @pytest.mark.parametrize('enable_utc', [True, False])
+    def test_cleanup_expires_result_on_time_in_timezone_east_of_utc(self, enable_utc):
+        self.app.conf.update(timezone='Asia/Tokyo', enable_utc=enable_utc, result_expires=3600)
+        tb = DatabaseBackend(self.uri, app=self.app)
+        tid = uuid()
+        completed_at = datetime(2026, 1, 1, 12, tzinfo=timezone.utc)
+
+        with freeze_time(completed_at, ignore=['celery.backends.database.models']) as clock:
+            tb.mark_as_done(tid, 42)
+            clock.tick(timedelta(seconds=3599))
+            tb.cleanup()
+            meta = tb.get_task_meta(tid, cache=False)
+            assert meta['status'] == states.SUCCESS
+
+            clock.tick(timedelta(seconds=2))
+            tb.cleanup()
+            assert tb.get_task_meta(tid, cache=False)['status'] == states.PENDING
+
+        assert meta['date_done'] == completed_at.replace(tzinfo=None)
 
     def test_Task__repr__(self):
         assert 'foo' in repr(Task('foo'))

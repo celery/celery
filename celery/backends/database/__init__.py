@@ -12,7 +12,7 @@ from celery.backends.base import BaseBackend
 from celery.exceptions import ImproperlyConfigured
 from celery.result import result_from_tuple
 from celery.utils.imports import symbol_by_name
-from celery.utils.time import maybe_timedelta
+from celery.utils.time import is_naive, maybe_timedelta
 
 from .models import Task, TaskExtended, TaskSet
 from .session import SessionManager
@@ -213,6 +213,11 @@ class DatabaseBackend(BaseBackend):
         meta = self._get_result_meta(result=ensure_bytes(self.encode(result)), state=state,
                                      traceback=traceback, request=request,
                                      format_date=False, encode=True)
+
+        date_done = meta.get('date_done')
+        if date_done is not None and not is_naive(date_done):
+            # The database column stores a naive UTC timestamp.
+            meta['date_done'] = date_done.astimezone(timezone.utc).replace(tzinfo=None)
 
         # Exclude the primary key id, task_id, children, and stamps columns
         # as we should not set it None or handle them separately
