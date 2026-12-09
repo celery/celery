@@ -693,11 +693,11 @@ class Signature(dict):
         """
         signature = self.clone()
         if args is not None:
-            signature.args = args
+            signature.args = tuple(args)
         if kwargs is not None:
-            signature.kwargs = kwargs
+            signature.kwargs = dict(kwargs)
         if options is not None:
-            signature.options = options
+            signature.options = dict(options)
         return signature
 
     def set(self, immutable=None, **options):
@@ -746,7 +746,7 @@ class Signature(dict):
         #   _merge_dictionaries(headers, visitor_headers, aggregate_duplicates=False)
         #   headers["foo"] == "bar2" -> "bar1" is lost, but the stamp is according to the visitor
 
-        headers = headers.copy()
+        headers = deepcopy(headers)
 
         if "stamped_headers" not in headers:
             headers["stamped_headers"] = list(headers.keys())
@@ -817,8 +817,8 @@ class Signature(dict):
         self_headers = False
 
         # Stamp all of the callbacks of this signature
-        headers = deepcopy(non_visitor_headers)
         for link in maybe_list(self.options.get('link')) or []:
+            headers = deepcopy(non_visitor_headers)
             link = maybe_signature(link, app=self.app)
             visitor_headers = None
             if visitor is not None:
@@ -832,8 +832,8 @@ class Signature(dict):
             link.stamp(visitor, append_stamps, **headers)
 
         # Stamp all of the errbacks of this signature
-        headers = deepcopy(non_visitor_headers)
         for link in maybe_list(self.options.get('link_error')) or []:
+            headers = deepcopy(non_visitor_headers)
             link = maybe_signature(link, app=self.app)
             visitor_headers = None
             if visitor is not None:
@@ -1744,9 +1744,22 @@ class chunks(Signature):
     def apply_async(self, args=None, kwargs=None, **opts):
         args = args if args else ()
         kwargs = kwargs if kwargs else {}
+        # options stored on the signature (e.g. via .set() or freeze())
+        # are merged with the ones given to this call, as in Signature.apply_async
+        call_options = {k: v for k, v in opts.items() if v is not None}
+        _merged_args, _merged_kwargs, options = self._merge(options=call_options)
+        # A group cannot carry link/link_error (a chord is the group
+        # equivalent of a callback). A link stored on the signature was
+        # always ignored here, so keep ignoring it; one given to the call
+        # must still reach the group so that it raises as it always did,
+        # instead of being dropped and the callback never running.
+        for name in ('link', 'link_error'):
+            if name not in call_options:
+                options.pop(name, None)
+        route_name = options.pop('route_name', None) or task_name_from(self.kwargs.get('task'))
         return self.group().apply_async(
             args, kwargs,
-            route_name=task_name_from(self.kwargs.get('task')), **opts
+            route_name=route_name, **options
         )
 
     def group(self):
@@ -2274,7 +2287,7 @@ class group(Signature):
             task = maybe_signature(stack.popleft(), app=self._app).clone()
             # if this is a group, flatten it by adding all of the group's tasks to the stack
             if isinstance(task, group):
-                stack.extendleft(task.tasks)
+                stack.extendleft(reversed(task.tasks))
             elif isinstance(task, _chain) and not task.tasks:
                 # An empty chain contributes no task and has no result to
                 # freeze; drop it here as ``_prepared`` does.  (Issue #9772)
@@ -2697,6 +2710,13 @@ class _chord(Signature):
         options.pop('task_id', None)
 
         header.options['task_id'] = group_id
+        # Tell the header tasks how many parts the chord waits for, so
+        # backends counting with ``incr`` don't restore the whole group on
+        # every part just to learn its size (#11045).  A header built from
+        # a generator is left lazy (#3021): those backends fall back to
+        # the size of the restored group.
+        if not isinstance(header.tasks, _regen):
+            body['chord_size'] = self._descend(header)
         # Reattach the callback stripped by _strip_chord_header_links before
         # publishing the header.
         header_result_args = header._freeze_group_tasks(group_id=group_id, chord=body, root_id=root_id)
@@ -2783,13 +2803,6 @@ class _chord(Signature):
                 stacklevel=2,
             )
 
-        # Edge case for nested chords in the header
-        for task in maybe_list(self.tasks) or []:
-            if isinstance(task, chord):
-                # Let the nested chord do the error linking itself on its
-                # header and body where needed, based on the current configuration
-                task.link_error(errback)
-
         self.body.link_error(errback)
         return errback
 
@@ -2802,7 +2815,7 @@ class _chord(Signature):
         Arguments:
             immutable (bool): The new mutability value for chord header.
         """
-        for task in self.tasks:
+        for task in getattr(self.tasks, 'tasks', self.tasks):
             task.set_immutable(immutable)
 
     def __repr__(self):

@@ -11,11 +11,11 @@ from kombu.serialization import prepare_accept_content
 from kombu.utils.encoding import bytes_to_str, ensure_bytes
 
 import celery
-from celery import chord, group, signature, states, uuid
+from celery import chain, chord, group, signature, states, uuid
 from celery.app.task import Context, Task
 from celery.backends.base import (COMPRESSED_PAYLOAD_MAGIC, BaseBackend, DisabledBackend, KeyValueStoreBackend,
                                   _create_chord_error_with_cause, _create_fake_task_request, _nulldict,
-                                  compress_payload, decompress_payload)
+                                  _return_failed_chord_part, compress_payload, decompress_payload)
 from celery.exceptions import (BackendGetMetaError, BackendStoreError, ChordError, ImproperlyConfigured,
                                SecurityError, TimeoutError)
 from celery.result import GroupResult, result_from_tuple
@@ -1111,6 +1111,29 @@ class test_BaseBackend_dict:
         failed = {call_[0][0]: call_[0][2] for call_ in store_result.call_args_list}
         assert failed == {'body-id': states.FAILURE, 'after-id': states.FAILURE}
 
+    def test_chord_error_from_stack_returns_the_failed_part_to_the_outer_chord(self):
+        outer = signature('outer', options={'task_id': 'outer-id'})
+        callback = signature('body', options={
+            'task_id': 'body-id', 'chord': outer, 'group_id': 'outer-header-id', 'group_index': 2,
+        })
+
+        with patch.object(self.b, 'store_result') as store_result, \
+                patch.object(self.b, 'on_chord_part_return') as return_part:
+            return_part.side_effect = lambda *args: store_result.assert_called_once()
+            try:
+                raise ValueError('inner header failed')
+            except ValueError as exc:
+                self.b.chord_error_from_stack(callback, exc=exc)
+                assert store_result.call_args.args[:3] == ('body-id', exc, states.FAILURE)
+                return_part.assert_called_once_with(ANY, states.FAILURE, exc)
+
+        request = return_part.call_args.args[0]
+        assert request.id == 'body-id'
+        assert request.task == 'body'
+        assert request.chord == outer
+        assert request.group == 'outer-header-id'
+        assert request.group_index == 2
+
     def test_chord_error_from_stack_fails_the_chain_after_a_group_body(self):
         after = signature('after', options={'task_id': 'after-id'})
         callback = group([signature('x1', options={'task_id': 'x1-id'})], options={'chain': [after]})
@@ -1777,6 +1800,95 @@ class test_BaseBackend_dict:
         backend.fail_from_current_stack.assert_any_call("task-id-1", exc=exc)
         backend.fail_from_current_stack.assert_any_call("task-id-2", exc=exc)
 
+    def test_handle_group_chord_error_returns_each_failed_part_to_the_outer_chord(self):
+        task_ids = ['first-id', 'second-id']
+        b, backend, group_callback, _, exc = self._setup_group_chord_error_test(task_ids=task_ids)
+        outer = signature('outer', options={'task_id': 'outer-id'})
+        for index, task in enumerate(group_callback.tasks):
+            task.set(chord=outer, group_id='outer-header-id', group_index=index)
+        backend.on_chord_part_return.side_effect = lambda *args: backend.mark_as_failure.assert_called_once()
+
+        b._handle_group_chord_error(group_callback, backend, exc)
+
+        assert backend.on_chord_part_return.call_args_list == [
+            call(ANY, states.FAILURE, exc), call(ANY, states.FAILURE, exc),
+        ]
+        for index, call_ in enumerate(backend.on_chord_part_return.call_args_list):
+            request = call_.args[0]
+            assert request.id == task_ids[index]
+            assert request.chord == outer
+            assert request.group == 'outer-header-id'
+            assert request.group_index == index
+
+    def test_handle_group_chord_error_returns_the_last_task_of_a_chain_to_the_outer_chord(self):
+        # Freezing gives the chord option of a chain to its last task, which
+        # returns the result of the chain.
+        original = ValueError('inner header failed')
+        b, backend, group_callback, _, exc = self._setup_group_chord_error_test(
+            exc=_create_chord_error_with_cause('Dependency raised', original), task_ids=['last-id', 'task-id'])
+        outer = signature('outer', options={'task_id': 'outer-id'})
+        routing = {'chord': outer, 'group_id': 'outer-header-id'}
+        group_callback.tasks = [
+            chain(
+                signature('first', options={'task_id': 'first-id'}),
+                signature('last', options={'task_id': 'last-id', 'group_index': 0, **routing}),
+            ).set(task_id='last-id'),
+            signature('task', options={'task_id': 'task-id', 'group_index': 1, **routing}),
+        ]
+
+        b._handle_group_chord_error(group_callback, backend, exc)
+
+        parts = [c.args[0] for c in backend.on_chord_part_return.call_args_list]
+        assert [(part.id, part.task, part.chord, part.group, part.group_index) for part in parts] == [
+            ('last-id', 'last', outer, 'outer-header-id', 0),
+            ('task-id', 'task', outer, 'outer-header-id', 1),
+        ]
+        # The parts fail with the exception of the header, not the ChordError
+        assert all(c.args[1:] == (states.FAILURE, original) for c in backend.on_chord_part_return.call_args_list)
+        # The failures were stored under these ids already
+        assert [c.args[0] for c in backend.fail_from_current_stack.call_args_list] == ['last-id', 'task-id']
+
+    @pytest.mark.parametrize('make_callback, expected', [
+        (lambda routing: chain(
+            signature('first', options={'task_id': 'first-id'}),
+            group(
+                signature('b', options={'task_id': 'b-id', 'group_index': 0, **routing}),
+                signature('c', options={'task_id': 'c-id', 'group_index': 1, **routing}),
+            ),
+        ).set(task_id='group-id', **routing),
+         ['store b-id', 'return b-id 0', 'store c-id', 'return c-id 1']),
+        (lambda routing: chord(
+            [signature('header', options={'task_id': 'header-task-id'})],
+            signature('body', options={'task_id': 'body-id', 'group_index': 2, **routing}),
+        ).set(task_id='header-id', **routing),
+         ['store body-id', 'return body-id 2']),
+        # A chord replacing a task with Task.replace() has its tasks frozen
+        # without the chord option: the body returns its own part.
+        (lambda routing: chain(
+            signature('first', options={'task_id': 'first-id'}),
+            signature('last', options={'task_id': 'chain-id'}),
+        ).set(task_id='chain-id', group_index=0, **routing),
+         ['return chain-id 0']),
+    ], ids=['chain_ending_in_a_group', 'chord', 'replaced_with_a_chord'])
+    def test_return_failed_chord_part_returns_the_tasks_in_the_callback(self, make_callback, expected):
+        # Each task that returns a part to the outer chord stores its failure
+        # first, as the outer chord joins the results of its parts. The
+        # caller has stored the failure of the callback itself.
+        outer = signature('outer', options={'task_id': 'outer-id'})
+        backend = Mock(app=self.app)
+        calls = []
+        backend.fail_from_current_stack.side_effect = lambda task_id, exc=None: calls.append(f'store {task_id}')
+
+        def return_part(request, state, exc):
+            assert (request.chord, request.group, state) == (outer, 'outer-header-id', states.FAILURE)
+            calls.append(f'return {request.id} {request.group_index}')
+        backend.on_chord_part_return.side_effect = return_part
+
+        callback = make_callback({'chord': outer, 'group_id': 'outer-header-id'})
+        _return_failed_chord_part(backend, callback, ValueError('inner header failed'))
+
+        assert calls == expected
+
     def test_handle_group_chord_error_stores_failures_before_revoke(self):
         # The revoke handler keeps a result that is already ready, so every
         # failure has to be in the backend before the revoke goes out.
@@ -2352,11 +2464,13 @@ class test_KeyValueStoreBackend:
     def test_chord_part_return_restore_raises(self, maybe_signature,
                                               GroupResult):
         self.b.implements_incr = True
+        self.b.incr = Mock(return_value=1)
         GroupResult.restore.side_effect = KeyError()
         self.b.chord_error_from_stack = Mock()
         callback = Mock(name='callback')
         request = Mock(name='request')
         request.group = 'gid'
+        request.chord = {}
         maybe_signature.return_value = callback
         self.b.on_chord_part_return(request, states.SUCCESS, 10)
         self.b.chord_error_from_stack.assert_called_with(
@@ -2368,16 +2482,106 @@ class test_KeyValueStoreBackend:
     def test_chord_part_return_restore_empty(self, maybe_signature,
                                              GroupResult):
         self.b.implements_incr = True
+        self.b.incr = Mock(return_value=1)
         GroupResult.restore.return_value = None
         self.b.chord_error_from_stack = Mock()
         callback = Mock(name='callback')
         request = Mock(name='request')
         request.group = 'gid'
+        request.chord = {}
         maybe_signature.return_value = callback
         self.b.on_chord_part_return(request, states.SUCCESS, 10)
         self.b.chord_error_from_stack.assert_called_with(
             callback, ANY,
         )
+
+    @patch('celery.backends.base.GroupResult')
+    def test_chord_part_return_sized_skips_restore_until_last(self, GroupResult):
+        # #11045: with the size in the request, only the part completing
+        # the chord restores the group, not every part.
+        self.b.implements_incr = self.b.implements_add = True
+        self.b._chord_keys_exist = Mock(return_value=[False])
+        self.b._chord_part_returns = Mock(return_value=True)
+        self.b.incr = Mock(side_effect=[1, 2])
+        self.b.expire = Mock()
+        self.b.chord_error_from_stack = Mock()
+        request = Mock(name='request')
+        request.group = 'gid'
+        request.id = 'tid'
+        request.chord = {'chord_size': 3}
+
+        self.b.on_chord_part_return(request, states.SUCCESS, 10)
+        self.b.on_chord_part_return(request, states.SUCCESS, 10)
+
+        GroupResult.restore.assert_not_called()
+        self.b.chord_error_from_stack.assert_not_called()
+        self.b.expire.assert_has_calls([
+            call(self.b.get_key_for_chord('gid'), self.b.chord_expires),
+            call(self.b.get_key_for_group('gid'),
+                 self.b._chord_result_expires),
+            call(self.b.get_key_for_task('tid'),
+                 self.b._chord_result_expires),
+        ] * 2)
+
+    @patch('celery.backends.base.GroupResult')
+    @patch('celery.backends.base.maybe_signature')
+    def test_chord_part_return_sized_last_part_restores(self, maybe_signature,
+                                                        GroupResult):
+        self.b.implements_incr = self.b.implements_add = True
+        self.b._chord_keys_exist = Mock(return_value=[False])
+        self.b._chord_part_returns = Mock(return_value=True)
+        self.b._claim_chord = Mock(return_value=True)
+        self.b.incr = Mock(return_value=3)
+        GroupResult.restore.return_value = None
+        self.b.chord_error_from_stack = Mock()
+        callback = maybe_signature.return_value = Mock(name='callback')
+        request = Mock(name='request')
+        request.group = 'gid'
+        request.chord = {'chord_size': 3}
+
+        self.b.on_chord_part_return(request, states.SUCCESS, 10)
+
+        GroupResult.restore.assert_called_once_with('gid', backend=self.b)
+        self.b.chord_error_from_stack.assert_called_once_with(callback, ANY)
+
+    @patch('celery.backends.base.GroupResult')
+    @patch('celery.backends.base.maybe_signature')
+    def test_chord_part_return_sized_without_add_restores_first(
+            self, maybe_signature, GroupResult):
+        # Without implements_add there's no done key: as before, the group
+        # restored before counting stops a copy after the chord completed.
+        self.b.implements_incr = True
+        self.b.incr = Mock()
+        GroupResult.restore.return_value = None
+        self.b.chord_error_from_stack = Mock()
+        request = Mock(name='request')
+        request.group = 'gid'
+        request.chord = {'chord_size': 3}
+
+        self.b.on_chord_part_return(request, states.SUCCESS, 10)
+
+        GroupResult.restore.assert_called_once_with('gid', backend=self.b)
+        self.b.incr.assert_not_called()
+
+    @patch('celery.backends.base.GroupResult')
+    def test_chord_part_return_sized_copy_after_completion(self, GroupResult):
+        # The counter is gone once the chord completed: its done key stops
+        # a later copy of a header task before it counts.
+        self.b.implements_incr = self.b.implements_add = True
+        self.b._chord_keys_exist = Mock(return_value=[True])
+        self.b._chord_part_returns = Mock()
+        self.b.incr = Mock()
+        request = Mock(name='request')
+        request.group = 'gid'
+        request.chord = {'chord_size': 3}
+
+        self.b.on_chord_part_return(request, states.SUCCESS, 10)
+
+        self.b._chord_keys_exist.assert_called_once_with(
+            [self.b._get_key_for_chord_done('gid')])
+        self.b._chord_part_returns.assert_not_called()
+        self.b.incr.assert_not_called()
+        GroupResult.restore.assert_not_called()
 
     def test_filter_ready(self):
         self.b.decode_result = Mock()
