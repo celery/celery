@@ -864,7 +864,8 @@ class BufferMap(OrderedDict, Evictable):
         self.maxsize and self.evict()
 
     def __enter__(self):
-        return self.mutex.__enter__()
+        self.mutex.acquire()
+        return self
 
     def __exit__(self, *args):
         return self.mutex.__exit__(*args)
@@ -928,6 +929,11 @@ class BufferMap(OrderedDict, Evictable):
         with self.mutex:
             return self[self._LRUkey()].take(*default)
 
+    def _evict(self, limit=100, range=range):
+        # type: (int, Any) -> None
+        with self.mutex:
+            super()._evict(limit=limit, range=range)
+
     def _pop_to_evict(self):
         # type: () -> None
         with self.mutex:
@@ -948,7 +954,7 @@ class BufferMap(OrderedDict, Evictable):
                     else:
                         # move to least recently used.
                         self.move_to_end(key)
-                break
+                    break
 
     def clear(self):
         # type: () -> None

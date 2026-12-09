@@ -1,4 +1,5 @@
 import pickle
+import sys
 import threading
 from collections.abc import Mapping
 from copy import copy
@@ -754,31 +755,95 @@ class test_BufferMap:
 
     def test_context_manager_locks_mutex(self):
         b = BufferMap(10)
-        with b:
+
+        def can_acquire():
+            result = []
+
+            def probe():
+                acquired = b.mutex.acquire(blocking=False)
+                result.append(acquired)
+                if acquired:
+                    b.mutex.release()
+
+            th = threading.Thread(target=probe)
+            th.start()
+            th.join()
+            return result[0]
+
+        with b as ctx:
+            assert ctx is b
+            assert can_acquire() is False
             b.put('k1', 1)
             assert b.total == 1
+        assert can_acquire() is True
+
+    def test_evict_holds_mutex(self):
+        b = BufferMap(None, {'a': [1, 2, 3, 4]})
+        b.maxsize = 2
+        held = []
+        original_pop_to_evict = b._pop_to_evict
+
+        def wrapped_pop_to_evict():
+            def probe():
+                acquired = b.mutex.acquire(blocking=False)
+                held.append(not acquired)
+                if acquired:
+                    b.mutex.release()
+
+            th = threading.Thread(target=probe)
+            th.start()
+            th.join()
+            return original_pop_to_evict()
+
+        b._pop_to_evict = wrapped_pop_to_evict
+        b.evict()
+        assert held == [True, True]
+        assert b.total == 2
+
+    def test_pop_to_evict_skips_empty_buffers(self):
+        b = BufferMap(None)
+        b.put('empty', 1)
+        assert b.take('empty') == 1
+        b.put('full', 2)
+        b.put('full', 3)
+        b.move_to_end('empty', last=False)
+
+        b._pop_to_evict()
+
+        assert 'empty' not in b
+        assert b.total == 1
+        assert list(b['full']) == [3]
 
     def test_concurrent_puts_preserve_total(self):
         b = BufferMap(maxsize=100000, bufmaxsize=100000)
         barrier = threading.Barrier(4)
+        prev_interval = sys.getswitchinterval()
 
         def worker(key):
             barrier.wait()
             for i in range(1000):
                 b.put(key, i)
 
-        threads = [threading.Thread(target=worker, args=(f'k{i % 2}',)) for i in range(4)]
-        for th in threads:
-            th.start()
-        for th in threads:
-            th.join()
+        threads = [
+            threading.Thread(target=worker, args=(f'k{i % 2}',))
+            for i in range(4)
+        ]
+        sys.setswitchinterval(1e-6)
+        try:
+            for th in threads:
+                th.start()
+            for th in threads:
+                th.join()
+        finally:
+            sys.setswitchinterval(prev_interval)
 
         true_count = sum(len(buf) for buf in b.values())
         assert b.total == true_count == 4000
 
     def test_concurrent_puts_and_takes_preserve_total(self):
-        b = BufferMap(maxsize=100, bufmaxsize=50)
+        b = BufferMap(maxsize=20, bufmaxsize=50)
         barrier = threading.Barrier(4)
+        prev_interval = sys.getswitchinterval()
 
         def producer(key):
             barrier.wait()
@@ -799,10 +864,14 @@ class test_BufferMap:
             threading.Thread(target=consumer, args=('a',)),
             threading.Thread(target=consumer, args=('b',)),
         ]
-        for th in threads:
-            th.start()
-        for th in threads:
-            th.join()
+        sys.setswitchinterval(1e-6)
+        try:
+            for th in threads:
+                th.start()
+            for th in threads:
+                th.join()
+        finally:
+            sys.setswitchinterval(prev_interval)
 
         true_count = sum(len(buf) for buf in b.values())
         assert b.total == true_count
