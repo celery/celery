@@ -1526,6 +1526,8 @@ class test_result_set:
             if manager.app.backend.get_task_meta(first.id, cache=False)["status"] == "SUCCESS":
                 break
             sleep(0.1)
+        else:
+            pytest.fail("first did not finish, so its result was never buffered")
         assert add.delay(2, 2).get(timeout=TIMEOUT) == 4
         assert build(first).get(timeout=TIMEOUT) == [2]
 
