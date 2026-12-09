@@ -776,6 +776,20 @@ class AsynPool(_pool.Pool):
         def on_process_down(proc):
             """Called when a worker process exits."""
             if getattr(proc, 'dead', None):
+                # Queues may no longer be mapped to this process, in which
+                # case on_partial_read could not call destroy_queues.
+                for index in (fileno_to_outq, fileno_to_synq):
+                    for fd, owner in list(index.items()):
+                        if owner is proc:
+                            index.pop(fd, None)
+                for fd, owner in list(fileno_to_inq.items()):
+                    if owner is proc:
+                        fileno_to_inq.pop(fd, None)
+                        all_inqueues.discard(fd)
+                        busy_workers.discard(fd)
+                        self._active_writes.discard(fd)
+                self._untrack_child_process(proc, hub)
+                waiting_to_start.discard(proc)
                 return
             process_flush_queues(proc)
             _remove_from_index(

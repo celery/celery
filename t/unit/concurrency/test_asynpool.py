@@ -63,6 +63,42 @@ def exited_pool():
 
 
 class test_AsynPool_queue_cleanup:
+    def test_missing_queues_cleans_dead_process_before_reregistering(
+            self, exited_pool):
+        pool, proc, _ = exited_pool(synack=True)
+        replacement = Mock(name='replacement')
+        pool._queues = {(Mock(), Mock(), None): replacement}
+        pool._fileno_to_inq[106] = replacement
+        pool._fileno_to_outq[107] = replacement
+        pool._fileno_to_synq[108] = replacement
+        pool._all_inqueues.add(106)
+        pool._busy_workers.add(proc.inqW_fd)
+        pool._active_writes.add(proc.inqW_fd)
+        pool._registered_with_event_loop = True
+        pool._result_handler = Mock()
+        hub = Mock()
+        AsynPool._create_process_handlers(pool, hub)
+
+        AsynPool.on_partial_read(
+            pool, Mock(spec=['_accepted'], _accepted=False), proc)
+        pool.on_process_down(proc)
+        AsynPool.register_with_event_loop(pool, hub)
+
+        readers = [call.args[0] for call in hub.add_reader.call_args_list]
+        assert proc.dead
+        assert proc.outqR_fd not in readers
+        assert 107 in readers
+        assert proc not in pool._fileno_to_outq.values()
+        assert proc not in pool._fileno_to_synq.values()
+        assert proc not in pool._fileno_to_inq.values()
+        assert pool._fileno_to_outq[107] is replacement
+        assert pool._fileno_to_synq[108] is replacement
+        assert pool._fileno_to_inq[106] is replacement
+        assert proc.inqW_fd not in pool._all_inqueues
+        assert proc.inqW_fd not in pool._busy_workers
+        assert proc.inqW_fd not in pool._active_writes
+        assert proc not in pool._waiting_to_start
+
     @pytest.mark.parametrize('synack', [False, True])
     def test_partial_read_removes_exited_process_indices(
             self, exited_pool, synack):
