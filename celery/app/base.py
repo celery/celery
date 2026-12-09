@@ -95,6 +95,7 @@ class _ThreadLocal:
         except KeyError:
             raise AttributeError(name) from None
 
+
 if sys.version_info >= (3, 14):
     import annotationlib
 
