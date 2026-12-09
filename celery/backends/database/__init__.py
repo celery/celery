@@ -429,7 +429,7 @@ class DatabaseBackend(BaseBackend):
         ).update({
             'result': ensure_bytes(self.encode(
                 {'token': token, 'claimed_at': time.time()})),
-            'date_done': datetime.now(timezone.utc),
+            'date_done': datetime.now(timezone.utc).replace(tzinfo=None),
         }, synchronize_session=False)
         session.commit()
         if taken == 1:
@@ -484,7 +484,8 @@ class DatabaseBackend(BaseBackend):
     def _cleanup(self):
         session = self.ResultSession()
         expires = self.expires
-        now = datetime.now(timezone.utc)
+        # date_done holds naive UTC, so compare with a naive UTC value.
+        now = datetime.now(timezone.utc).replace(tzinfo=None)
         with session_cleanup(session):
             session.query(self.task_cls).filter(
                 self.task_cls.date_done < (now - expires)).delete()

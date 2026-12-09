@@ -1180,6 +1180,38 @@ class test_DatabaseBackend:
 
         assert meta['date_done'] == completed_at.replace(tzinfo=None)
 
+    @pytest.mark.parametrize('tz', ['America/New_York', 'Asia/Tokyo'])
+    def test_only_naive_datetimes_reach_the_database(self, tz):
+        # A database converts an aware value to its own time zone before it
+        # compares it with, or stores it in, the naive date_done column. On
+        # PostgreSQL with a server time zone other than UTC that shifts the
+        # cleanup cutoff and the group's date_done by the server's offset.
+        from sqlalchemy import event
+        from sqlalchemy.engine import Engine
+
+        self.app.conf.update(timezone=tz, result_expires=3600)
+        tb = DatabaseBackend(self.uri, app=self.app)
+        gid = uuid()
+        seen = []
+
+        def record(conn, cursor, statement, parameters, context, executemany):
+            # compiled_parameters holds the values before the dialect turns
+            # them into what its driver wants (strings, on SQLite).
+            for row in context.compiled_parameters:
+                seen.extend(v for v in row.values() if isinstance(v, datetime))
+
+        event.listen(Engine, 'after_cursor_execute', record)
+        try:
+            tb.mark_as_done(uuid(), 42)
+            tb.save_group(gid, self.app.GroupResult(gid, []))
+            tb.cleanup()
+        finally:
+            event.remove(Engine, 'after_cursor_execute', record)
+
+        # Task insert and update, group insert, and one cutoff per table.
+        assert len(seen) == 5
+        assert [value for value in seen if value.tzinfo is not None] == []
+
     def test_Task__repr__(self):
         assert 'foo' in repr(Task('foo'))
 

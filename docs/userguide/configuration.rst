@@ -1337,6 +1337,16 @@ strings (this is the part of the URI that comes after the ``db+`` prefix).
         CREATE INDEX ix_celery_taskmeta_date_done ON celery_taskmeta (date_done);
         CREATE INDEX ix_celery_tasksetmeta_date_done ON celery_tasksetmeta (date_done);
 
+.. versionchanged:: 5.7.1
+
+    The database result backend now stores and compares ``date_done`` as
+    naive UTC timestamps everywhere. Previously, on SQLite and MySQL
+    ``date_done`` was stored in local time while
+    :meth:`~celery.backends.database.DatabaseBackend.cleanup` compared against
+    UTC, and on PostgreSQL with a non-UTC server time zone aware timestamps
+    were shifted to the server's local time. Rows written before upgrading keep
+    their original timestamp offset until they expire.
+
 .. setting:: database_create_tables_at_setup
 
 ``database_create_tables_at_setup``
