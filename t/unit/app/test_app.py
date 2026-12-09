@@ -2598,9 +2598,9 @@ class test_App:
         # Simulate a monkey-patched threading.local for gevent/eventlet:
         # a fake local type from the library's module, plus a fake module
         # whose "original" _thread._local is the real _thread._local.
+        import _thread
         import sys
         import types
-        import _thread
 
         if package == 'gevent':
             fake_type = type(
