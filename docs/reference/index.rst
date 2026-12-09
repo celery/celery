@@ -24,6 +24,7 @@
     celery.app.log
     celery.app.utils
     celery.app.autoretry
+    celery.app.payload
     celery.bootsteps
     celery.result
     celery.schedules

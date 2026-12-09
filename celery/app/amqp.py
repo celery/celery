@@ -19,6 +19,7 @@ from celery.utils.text import indent as textindent
 from celery.utils.time import add_seconds_to_datetime, maybe_make_aware
 
 from . import routes as _routes
+from .payload import PAYLOAD_REF_HEADER, maybe_offload_payload
 
 logger = get_logger(__name__)
 
@@ -528,6 +529,29 @@ class AMQP:
             raise ValueError(f'{what} is out of range: {s!r}')
         return s
 
+    def _maybe_offload_payload(self, headers, body, serializer, compression,
+                               threshold=None, payload_ref=None):
+        """Move large task arguments out of the message.
+
+        See :setting:`task_payload_offload_threshold`.
+        """
+        if not (isinstance(body, tuple) and len(body) == 3 and 'id' in headers):
+            return body  # not a protocol 2 task message
+        args, kwargs, embed = body
+        if payload_ref and not args and not kwargs:
+            # A copy of a request whose arguments were already offloaded,
+            # sent from the worker's main process: keep the reference.
+            headers[PAYLOAD_REF_HEADER] = payload_ref
+            return body
+        if threshold is None:
+            threshold = self.app.conf.task_payload_offload_threshold
+        if threshold is None:
+            return body
+        return maybe_offload_payload(
+            self.app, headers['id'], body, headers,
+            serializer, compression, threshold,
+        )
+
     def _create_task_sender(self):
         amqp = self
         default_retry = self.app.conf.task_publish_retry
@@ -554,12 +578,20 @@ class AMQP:
                               serializer=None, delivery_mode=None,
                               compression=None, declare=None,
                               headers=None, exchange_type=None,
-                              timeout=None, confirm_timeout=None, **kwargs):
+                              timeout=None, confirm_timeout=None,
+                              payload_offload_threshold=None,
+                              payload_ref=None, **kwargs):
             headers2, properties, body, sent_event = message
             if headers:
                 headers2.update(headers)
             if kwargs:
                 properties.update(kwargs)
+            body = amqp._maybe_offload_payload(
+                headers2, body,
+                serializer or default_serializer,
+                compression or default_compressor,
+                payload_offload_threshold, payload_ref,
+            )
 
             qname = queue
             if queue is None and exchange is None:
