@@ -14,6 +14,13 @@ from celery.exceptions import Ignore
 from t.integration.tasks import *  # noqa
 from t.integration.tasks import replaced_with_me
 
+IMPORT_PID = os.getpid()
+
+
+@shared_task
+def imported_by_parent_process():
+    return IMPORT_PID == os.getppid()
+
 
 @shared_task
 def noop(*args, **kwargs) -> None:

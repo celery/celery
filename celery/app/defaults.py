@@ -350,6 +350,7 @@ NAMESPACES = Namespace(
         enable_remote_control=Option(
             True, type='bool', old={'celery_enable_remote_control'},
         ),
+        forkserver_preload=Option([], type='any'),
         hijack_root_logger=Option(True, type='bool'),
         log_color=Option(type='bool'),
         log_datefmt=Option(None, type='string'),

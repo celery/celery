@@ -262,13 +262,21 @@ def detach(path, argv, logfile=None, pidfile=None, uid=None,
               help="Maximum number of tasks a pool worker can execute before "
                    "it's terminated and replaced by a new worker.")
 @click.option('--pool-start-method',
-              type=click.Choice(['fork', 'spawn']),
+              type=click.Choice(['fork', 'spawn', 'forkserver']),
               cls=CeleryOption,
               help_group="Pool Options",
               help="Start method used to create prefork pool child "
                    "processes. 'fork' (default) is faster and shares memory "
                    "copy-on-write but is unsafe with threads/C-extensions; "
-                   "'spawn' starts each child in a fresh interpreter.")
+                   "'spawn' starts each child in a fresh interpreter; "
+                   "'forkserver' starts children from a separate server "
+                   "process (Linux and macOS).")
+@click.option('--forkserver-preload',
+              type=COMMA_SEPARATED_LIST,
+              cls=CeleryOption,
+              help_group="Pool Options",
+              help="Comma-separated modules to import in the fork server. "
+                   "Requires the 'forkserver' pool start method.")
 @click.option('--max-memory-per-child',
               type=int,
               cls=CeleryOption,
