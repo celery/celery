@@ -264,15 +264,17 @@ class DjangoWorkerFixup:
             # Support Django < 4.1
             connections = self._db.connections.all()
 
+        # Closing the pool is a process-lifecycle operation, not
+        # per-task cleanup: conn.close() already releases the
+        # connection back to Django's pool for reuse.  Only close
+        # the pool where the caller asks for it (worker process
+        # init, after forking) -- see #10554.
+        should_close_pool = close_pool and self._is_prefork()
+
         for conn in connections:
             try:
                 conn.close()
-                # Closing the pool is a process-lifecycle operation, not
-                # per-task cleanup: conn.close() already releases the
-                # connection back to Django's pool for reuse.  Only close
-                # the pool where the caller asks for it (worker process
-                # init, after forking) -- see #10554.
-                if close_pool and self._is_prefork() and hasattr(conn, "close_pool"):
+                if should_close_pool and hasattr(conn, "close_pool"):
                     pool_enabled = self._settings.DATABASES.get(conn.alias, {}).get("OPTIONS", {}).get("pool")
                     if pool_enabled:
                         with contextlib.suppress(KeyError):

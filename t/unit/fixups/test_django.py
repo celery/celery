@@ -616,6 +616,52 @@ class test_DjangoWorkerFixup(FixupCase):
             f._close_database(close_pool=True)
             conn.close_pool.assert_not_called()
 
+    def test__close_database_close_pool_noop_when_pool_not_enabled(self):
+        class DJSettings:
+            DATABASES = {"default": {"OPTIONS": {}}}
+
+        with self.fixup_context(self.app) as (f, _, _):
+            conn = Mock()
+            conn.alias = "default"
+            conn.close_pool = Mock()
+            f._db.connections.all = Mock(return_value=[conn])
+            f._settings = DJSettings
+
+            # close_pool=True (worker init, prefork) but pooling is not
+            # enabled in settings: the pool must be left alone.
+            f._close_database(close_pool=True)
+            conn.close.assert_called_once_with()
+            conn.close_pool.assert_not_called()
+
+            conn.reset_mock()
+            f._settings.DATABASES = {"default": {"OPTIONS": {"pool": False}}}
+            f._close_database(close_pool=True)
+            conn.close_pool.assert_not_called()
+
+            conn.reset_mock()
+            f._settings.DATABASES = {}
+            f._close_database(close_pool=True)
+            conn.close_pool.assert_not_called()
+
+    def test__close_database_close_pool_noop_without_close_pool_attr(self):
+        class DJSettings:
+            DATABASES = {"default": {"OPTIONS": {"pool": True}}}
+
+        class Connection:
+            """Mock connection without a `close_pool` method."""
+            alias = 'default'
+
+            def close(self):
+                pass
+
+        with self.fixup_context(self.app) as (f, _, _):
+            conn = Mock(spec=Connection)
+            f._db.connections.all = Mock(return_value=[conn])
+            f._settings = DJSettings
+            # Should not raise, and the connection itself is still closed.
+            f._close_database(close_pool=True)
+            conn.close.assert_called_once_with()
+
     def test_close_cache_raises_error(self):
         with self.fixup_context(self.app) as (f, _, _):
             f._cache.close_caches.side_effect = AttributeError
