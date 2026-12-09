@@ -693,11 +693,11 @@ class Signature(dict):
         """
         signature = self.clone()
         if args is not None:
-            signature.args = args
+            signature.args = tuple(args)
         if kwargs is not None:
-            signature.kwargs = kwargs
+            signature.kwargs = dict(kwargs)
         if options is not None:
-            signature.options = options
+            signature.options = dict(options)
         return signature
 
     def set(self, immutable=None, **options):
@@ -746,7 +746,7 @@ class Signature(dict):
         #   _merge_dictionaries(headers, visitor_headers, aggregate_duplicates=False)
         #   headers["foo"] == "bar2" -> "bar1" is lost, but the stamp is according to the visitor
 
-        headers = headers.copy()
+        headers = deepcopy(headers)
 
         if "stamped_headers" not in headers:
             headers["stamped_headers"] = list(headers.keys())
@@ -817,8 +817,8 @@ class Signature(dict):
         self_headers = False
 
         # Stamp all of the callbacks of this signature
-        headers = deepcopy(non_visitor_headers)
         for link in maybe_list(self.options.get('link')) or []:
+            headers = deepcopy(non_visitor_headers)
             link = maybe_signature(link, app=self.app)
             visitor_headers = None
             if visitor is not None:
@@ -832,8 +832,8 @@ class Signature(dict):
             link.stamp(visitor, append_stamps, **headers)
 
         # Stamp all of the errbacks of this signature
-        headers = deepcopy(non_visitor_headers)
         for link in maybe_list(self.options.get('link_error')) or []:
+            headers = deepcopy(non_visitor_headers)
             link = maybe_signature(link, app=self.app)
             visitor_headers = None
             if visitor is not None:
@@ -2287,7 +2287,7 @@ class group(Signature):
             task = maybe_signature(stack.popleft(), app=self._app).clone()
             # if this is a group, flatten it by adding all of the group's tasks to the stack
             if isinstance(task, group):
-                stack.extendleft(task.tasks)
+                stack.extendleft(reversed(task.tasks))
             elif isinstance(task, _chain) and not task.tasks:
                 # An empty chain contributes no task and has no result to
                 # freeze; drop it here as ``_prepared`` does.  (Issue #9772)
@@ -2803,13 +2803,6 @@ class _chord(Signature):
                 stacklevel=2,
             )
 
-        # Edge case for nested chords in the header
-        for task in maybe_list(self.tasks) or []:
-            if isinstance(task, chord):
-                # Let the nested chord do the error linking itself on its
-                # header and body where needed, based on the current configuration
-                task.link_error(errback)
-
         self.body.link_error(errback)
         return errback
 
@@ -2822,7 +2815,7 @@ class _chord(Signature):
         Arguments:
             immutable (bool): The new mutability value for chord header.
         """
-        for task in self.tasks:
+        for task in getattr(self.tasks, 'tasks', self.tasks):
             task.set_immutable(immutable)
 
     def __repr__(self):

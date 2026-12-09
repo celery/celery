@@ -237,6 +237,34 @@ class test_Signature(CanvasCase):
             'task_id': '123',
         }
 
+    def test_reusing_options_in_replace_keeps_task_ids_distinct(self):
+        options = {}
+        first = self.add.s(1, 2).replace(options=options)
+        second = self.add.s(3, 4).replace(options=options)
+
+        first_id = first.freeze().id
+        second_id = second.freeze().id
+
+        assert first_id != second_id
+
+    def test_replace_isolates_queue_changes_between_signatures(self):
+        options = {"queue": "batch"}
+        first = self.add.s(1, 2).replace(options=options)
+        second = self.add.s(3, 4).replace(options=options)
+
+        first.set(queue="urgent")
+
+        assert second.options["queue"] == "batch"
+
+    def test_replace_preserves_arguments_when_caller_mutates_inputs(self):
+        args = [1]
+        kwargs = {'y': 2}
+        sig = self.add.s().replace(args=args, kwargs=kwargs)
+
+        args[0] = 10
+        kwargs['y'] = 20
+        assert sig() == 3
+
     def test_set(self):
         assert Signature('TASK', x=1).set(task_id='2').options == {
             'x': 1, 'task_id': '2',
@@ -2786,6 +2814,12 @@ class test_group(CanvasCase):
         task, result, gid = prepared[0]
         assert task.args == (1, 2)
 
+    def test_group_freeze_preserves_nested_group_order(self):
+        a, b, c, d, e, f = (self.add.s(1, 2).set(task_id=task_id) for task_id in "abcdef")
+        result = group(a, group(b, group(c, d, e)), f).freeze()
+
+        assert [child.id for child in result.results] == ["a", "b", "c", "d", "e", "f"]
+
     def test_group_freeze_skips_empty_chain(self):
         """freeze() must skip empty chains so the frozen results match the
         tasks that will actually be applied.  (Issue #9772)
@@ -3299,6 +3333,20 @@ class test_chord(CanvasCase):
         assert header_apply.call_count == 2
         for header_call in header_apply.call_args_list:
             assert key not in header_call.kwargs
+
+    def test_link_error_option_keeps_generator_header_lazy(self):
+        def header():
+            yield self.add.si(1, 1)
+            yield self.add.si(2, 2)
+            assert header_apply.called
+            yield self.add.si(3, 3)
+
+        workflow = chord(header(), self.xsum.s())
+        with patch.object(self.app.backend, 'apply_chord'), \
+                patch('celery.canvas.Signature.apply_async') as header_apply:
+            workflow.apply_async(link_error=self.div.si(2))
+
+        assert header_apply.call_count == 3
 
     def _body_to_run(self, x, eager, **options):
         """Apply the chord ``x`` and return the body it was going to run."""
@@ -3824,6 +3872,48 @@ class test_chord(CanvasCase):
         for header_task in c.tasks:
             assert header_task.options['link_error'] == [err.clone(immutable=True)]
         assert c.body.options["link_error"] == [err]
+
+    def _nested_chord_link_error(self, err, how):
+        inner = chord([self.add.si(1, 1), self.add.si(2, 2)], self.xsum.s())
+        outer = chord([inner, self.add.si(3, 3)], self.xsum.s())
+        if how == 'unfrozen':
+            outer.link_error(err)
+        elif how == 'frozen':
+            outer.freeze()
+            outer.link_error(err)
+        else:
+            # A chain freezes each step and then links the errback to it
+            c = chain(self.add.si(0, 0), outer)
+            c.prepare_steps(c.args, c.kwargs, c.tasks, app=self.app,
+                            link_error=[err], clone=False)
+            outer = c.tasks[-1]
+        nested, = (task for task in getattr(outer.tasks, 'tasks', outer.tasks)
+                   if isinstance(task, chord))
+        return outer, nested
+
+    @pytest.mark.parametrize('how', ['unfrozen', 'frozen', 'chain'])
+    def test_link_error_on_nested_chord(self, how):
+        self.app.conf.task_allow_error_cb_on_chord_header = False
+        err = signature('err')
+        outer, nested = self._nested_chord_link_error(err, how)
+        assert outer.body.options['link_error'] == [err]
+        assert not nested.body.options.get('link_error')
+
+    @pytest.mark.parametrize('how', ['unfrozen', 'frozen', 'chain'])
+    def test_link_error_on_nested_chord_with_header_errbacks(self, how):
+        self.app.conf.task_allow_error_cb_on_chord_header = True
+        err = signature('err')
+        outer, nested = self._nested_chord_link_error(err, how)
+        assert outer.body.options['link_error'] == [err]
+        # Linked once through the header, not a second time as a nested chord
+        assert nested.body.options['link_error'] == [err.clone(immutable=True)]
+
+    def test_set_immutable_after_freeze(self):
+        x = chord([self.add.s(2, 2), self.add.s(4, 4)], body=self.mul.s(4))
+        x.freeze()
+        x.set_immutable(True)
+        assert all(task.immutable for task in x.tasks.tasks)
+        assert not x.body.immutable
 
     def test_chord_run_ensures_body_has_valid_task_id(self):
         """Test that chord.run() ensures body always gets a valid task ID.
