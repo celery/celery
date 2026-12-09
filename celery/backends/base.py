@@ -201,24 +201,25 @@ def _chord_parts(sig, app):
         yield sig
 
 
-def _return_failed_chord_part(backend, callback, exc):
+def _return_failed_chord_part(backend, callback, exc, *, wrappers=()):
     """Report a callback that failed before dispatch to its enclosing chord.
 
     Each task in it that would have returned a part to that chord fails as
     it would have when it ran: its failure is stored, as the chord joins
     the results of its parts, and then its part returns. The caller has
-    stored the failure of the callback itself.
+    stored the failure of the callback itself. Return whether a part was sent.
     """
     callback_id = callback.options.get("task_id")
-    parts = [part for part in _chord_parts(callback, backend.app) if part.options.get("chord")]
-    if not parts and callback.options.get("chord"):
-        # Task.replace() gives the chord option of the task it replaces to
-        # the replacing chord only, which passes it on to its body but not
-        # to the tasks in the body.
-        parts = [callback]
-    for part in parts:
-        options = part.options
-        task_id = options.get("task_id")
+    parts = [(part, part.options) for part in _chord_parts(callback, backend.app) if part.options.get("chord")]
+    if not parts:
+        # Task.replace() can leave the chord routing on a wrapper whose
+        # result belongs to the body or the last task of the chain.
+        for sig in (callback, *reversed(wrappers)):
+            if sig.options.get("chord"):
+                parts.append((callback, sig.options))
+                break
+    for part, options in parts:
+        task_id = part.id
         request = _create_fake_task_request(
             task_id=task_id, task_name=part.task, chord=options["chord"],
             group=options.get("group_id"), group_index=options.get("group_index"),
@@ -226,6 +227,7 @@ def _return_failed_chord_part(backend, callback, exc):
         if task_id != callback_id:
             backend.fail_from_current_stack(task_id, exc=exc)
         backend.on_chord_part_return(request, states.FAILURE, exc)
+    return bool(parts)
 
 
 def _result_errbacks(sig, app):
@@ -532,47 +534,70 @@ class Backend:
         if exc is None:
             exc = sys.exc_info()[1]
 
+        # A chord returns its body's result, and a chain its last task's.
+        # Keep the wrappers for their errbacks, continuations and chord routing.
+        callback = maybe_signature(callback, app=app)
+        wrappers = []
+        while True:
+            if isinstance(callback, chord) and callback.body is not None:
+                result_callback = callback.body
+            elif isinstance(callback, _chain) and callback.tasks:
+                for task in reversed(callback.tasks):
+                    result_callback = maybe_signature(task, app=app)
+                    # Freezing can skip an empty step at the end of a chain.
+                    if (isinstance(result_callback, (group, _chain)) and not result_callback.tasks
+                            and result_callback.id != callback.id):
+                        continue
+                    break
+                else:
+                    break
+            else:
+                break
+            wrappers.append(callback)
+            callback = maybe_signature(result_callback, app=app)
+
         try:
             backend = app._tasks[callback.task].backend
         except KeyError:
             backend = self
 
         # Handle group callbacks specially to prevent hanging body tasks
-        if isinstance(callback, group):
-            exception_info = self._handle_group_chord_error(group_callback=callback, backend=backend, exc=exc)
-            backend._fail_chain(callback.options.get("chain"), exc)
-            return exception_info
-
-        # Generate an ID if missing so the error can be stored.
-        callback_id = callback.id
-        if not callback_id:
-            from kombu.utils.uuid import uuid
-            callback_id = callback.options['task_id'] = uuid()
-
-        # We have to make a fake request since either the callback failed or
-        # we're pretending it did since we don't have information about the
-        # chord part(s) which failed. This request is constructed as a best
-        # effort for new style errbacks and may be slightly misleading about
-        # what really went wrong, but at least we call them!
-        fake_request = _create_fake_task_request(
-            task_id=callback.options.get("task_id"),
-            # link_error may hold a single signature instead of a list:
-            # iterating it would call its keys as tasks (#10906).
-            errbacks=maybe_list(callback.options.get("link_error")) or [],
-            **callback
-        )
-        try:
-            self._call_task_errbacks(fake_request, exc, None)
-        except Exception as eb_exc:  # pylint: disable=broad-except
-            exc = eb_exc
-            exception_info = backend.fail_from_current_stack(callback_id, exc=exc)
+        is_group = isinstance(callback, group)
+        if is_group:
+            group_options = {'wrappers': wrappers} if wrappers else {}
+            exception_info = self._handle_group_chord_error(
+                group_callback=callback, backend=backend, exc=exc, **group_options,
+            )
         else:
-            exception_info = backend.fail_from_current_stack(callback_id, exc=exc)
-        backend._fail_chain(callback.options.get("chain"), exc)
-        _return_failed_chord_part(backend, callback, exc)
+            # Generate an ID if missing so the error can be stored.
+            callback_id = callback.id
+            if not callback_id:
+                callback_id = callback.options['task_id'] = uuid()
+
+            errbacks = []
+            for sig in (*wrappers, callback):
+                # link_error may hold a single signature (#10906).
+                for errback in maybe_list(sig.options.get("link_error")) or []:
+                    if errback not in errbacks:
+                        errbacks.append(errback)
+
+            # The body never ran, so new-style errbacks need a synthetic request.
+            fake_request = _create_fake_task_request(task_id=callback_id, errbacks=errbacks, **callback)
+            try:
+                self._call_task_errbacks(fake_request, exc, None)
+            except Exception as eb_exc:  # pylint: disable=broad-except
+                exc = eb_exc
+                exception_info = backend.fail_from_current_stack(callback_id, exc=exc)
+            else:
+                exception_info = backend.fail_from_current_stack(callback_id, exc=exc)
+
+        for sig in (callback, *reversed(wrappers)):
+            backend._fail_chain(sig.options.get("chain"), exc)
+        if not is_group:
+            _return_failed_chord_part(backend, callback, exc, wrappers=wrappers)
         return exception_info
 
-    def _handle_group_chord_error(self, group_callback, backend, exc=None):
+    def _handle_group_chord_error(self, group_callback, backend, exc=None, *, wrappers=()):
         """Handle chord errors when the callback is a group.
 
         When a chord header fails and the body is a group, we need to:
@@ -597,9 +622,12 @@ class Backend:
                 # Store the failures before broadcasting the revoke, so the
                 # revoke handler finds them and keeps them (see _revoke()).
 
-                # Each task calls its own errbacks, which chord.link_error()
-                # links there, and those of the group, each one once.
-                group_errbacks = maybe_list(group_callback.options.get("link_error")) or []
+                # Each task calls its own errbacks and those inherited from
+                # the group and its wrappers, each one once.
+                group_errbacks = [
+                    errback for sig in (group_callback, *wrappers)
+                    for errback in maybe_list(sig.options.get("link_error")) or []
+                ]
                 task_results = {
                     task.id: (task, errbacks)
                     for task, errbacks in (_result_errbacks(task, self.app) for task in group_callback.tasks)
@@ -645,8 +673,12 @@ class Backend:
                 if frozen_group_id:
                     backend.mark_as_failure(frozen_group_id, original_exc)
                 # The last part can trigger the outer chord to join its header.
+                returned_part = False
                 for part in failed_parts:
-                    _return_failed_chord_part(backend, part, original_exc)
+                    if _return_failed_chord_part(backend, part, original_exc):
+                        returned_part = True
+                if wrappers and not returned_part:
+                    _return_failed_chord_part(backend, group_callback, original_exc, wrappers=wrappers)
                 frozen_group.revoke()
 
             return None

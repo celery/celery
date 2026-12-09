@@ -1,5 +1,6 @@
 import asyncio
 import copy
+import json
 import re
 import time
 from contextlib import contextmanager
@@ -1096,6 +1097,168 @@ class test_BaseBackend_dict:
         task.backend.fail_from_current_stack.assert_called_with(
             callback.id, exc=mock_call_errbacks.side_effect,
         )
+
+    @pytest.fixture
+    def chord_error_recorder(self):
+        calls = []
+
+        @self.app.task(shared=False)
+        def record_error(request, exc, traceback, label):
+            calls.append((request.id, label))
+
+        return record_error.s, calls
+
+    def _fail_chord_callback(self, callback):
+        try:
+            raise ChordError('outer header failed')
+        except ChordError as exc:
+            self.app.backend.chord_error_from_stack(callback, exc)
+            return exc
+
+    @pytest.mark.parametrize('links', [
+        ('workflow',), ('inner',), ('leaf',), ('workflow', 'inner', 'leaf'),
+    ], ids=['workflow', 'inner-chord', 'body', 'all'])
+    def test_chord_error_from_stack_nested_chord_body(self, links, chord_error_recorder):
+        errback, calls = chord_error_recorder
+        header = group(self.add.s(1, 1), self.add.s(2, 2))
+        workflow = header | header.clone() | self.add.s(3)
+        callback = workflow.body
+        for label in links:
+            target = {'workflow': workflow, 'inner': callback, 'leaf': callback.body}[label]
+            target.on_error(errback(label=label))
+        result = workflow.freeze()
+
+        try:
+            raise ChordError('outer header failed')
+        except ChordError:
+            self.app.backend.chord_error_from_stack(callback)
+
+        assert result.state == states.FAILURE
+        assert self.app.backend.get_state(callback.id) == states.PENDING
+        assert calls == [(result.id, label) for label in links]
+
+    @pytest.mark.parametrize('serialized', [False, True], ids=['signature', 'serialized'])
+    def test_chord_error_from_stack_three_level_chord(self, serialized, chord_error_recorder):
+        errback, calls = chord_error_recorder
+        header = group(self.add.s(1, 1), self.add.s(2, 2))
+        body = self.add.s(3).on_error(errback(label='shared')).on_error(errback(label='body'))
+        inner = chord(header.clone(), body).set(link_error=errback(label='inner'))
+        callback = chord(header.clone(), inner).set(link_error=[errback(label='shared'), errback(label='middle')])
+        result = chord(header, callback).freeze()
+        if serialized:
+            callback = json.loads(json.dumps(callback))
+
+        self._fail_chord_callback(callback)
+
+        assert result.state == states.FAILURE
+        assert sorted(calls) == [(result.id, label) for label in ('body', 'inner', 'middle', 'shared')]
+
+    @pytest.mark.parametrize('wrapper', [chord, chain], ids=['chord', 'chain'])
+    @pytest.mark.parametrize('routing', ['members', 'wrapper'])
+    def test_chord_error_from_stack_nested_group_body(self, wrapper, routing, chord_error_recorder):
+        errback, calls = chord_error_recorder
+        header = group(self.add.s(1, 1), self.add.s(2, 2))
+        shared = errback(label='shared')
+        first = self.add.s(3).on_error(shared).on_error(errback(label='first'))
+        body = group(first, group(self.add.s(4)))
+        previous = header.clone() if wrapper is chord else self.add.s(5)
+        callback = wrapper(previous, body).set(link_error=shared)
+        workflow = chord(header, callback)
+        workflow.on_error(errback(label='workflow'))
+        enclosing = self.add.s(6)
+        group_id = 'enclosing-header'
+        if routing == 'members':
+            result = workflow.freeze(chord=enclosing, group_id=group_id)
+        else:
+            result = workflow.freeze()
+        callback.set(chord=enclosing, group_id=group_id, group_index=2)
+        after_wrapper = self.add.s(7)
+        after_body = self.add.s(8)
+        after_wrapper_result, after_body_result = after_wrapper.freeze(), after_body.freeze()
+        callback.set(chain=[after_wrapper])
+        body.set(chain=[after_body])
+
+        backend = self.app.backend
+        with patch.object(backend, 'on_chord_part_return') as return_part, patch.object(GroupResult, 'revoke'):
+            self._fail_chord_callback(callback)
+
+        first_result, second_result = result.results
+        assert result.failed() and result.ready()
+        assert backend.get_state(result.id) == states.FAILURE
+        assert all(member.state == states.FAILURE for member in result.results)
+        assert sorted(calls) == sorted([
+            (first_result.id, 'first'), (first_result.id, 'shared'), (first_result.id, 'workflow'),
+            (second_result.id, 'shared'), (second_result.id, 'workflow'),
+        ])
+        assert after_wrapper_result.state == after_body_result.state == states.FAILURE
+        parts = [c.args[0] for c in return_part.call_args_list]
+        expected_parts = [(first_result.id, 0), (second_result.id, 1)] if routing == 'members' else [(result.id, 2)]
+        assert [(part.id, part.group_index) for part in parts] == expected_parts
+        assert all((part.chord, part.group) == (enclosing, group_id) for part in parts)
+        assert all(c.args[1] == states.FAILURE for c in return_part.call_args_list)
+
+    @pytest.mark.parametrize('nested', [False, True], ids=['chain', 'chord-with-chain'])
+    @pytest.mark.parametrize('empty_tail', [False, True], ids=['task-tail', 'empty-group-tail'])
+    def test_chord_error_from_stack_nested_chain_body(self, nested, empty_tail, chord_error_recorder):
+        errback, calls = chord_error_recorder
+        header = group(self.add.s(1, 1), self.add.s(2, 2))
+        shared = errback(label='shared')
+        body = self.add.s(3).on_error(shared).on_error(errback(label='last'))
+        if empty_tail:
+            sequence = chain(self.add.s(4), body, group(app=self.app), app=self.app)
+        else:
+            sequence = chain(self.add.s(4), body)
+        sequence.set(link_error=[shared, errback(label='chain')])
+        callback = chord(header.clone(), sequence) if nested else sequence
+        result = chord(header, callback).freeze()
+        layers = [callback, sequence, body] if nested else [sequence, body]
+        following = []
+        for layer in layers:
+            after = self.add.s(5)
+            following.append(after.freeze())
+            layer.set(chain=[after])
+
+        self._fail_chord_callback(callback)
+
+        assert result.state == states.FAILURE
+        assert sorted(calls) == [(result.id, label) for label in ('chain', 'last', 'shared')]
+        assert all(after.state == states.FAILURE for after in following)
+
+    @pytest.mark.parametrize('routing', ['body', 'replacement'])
+    def test_chord_error_from_stack_nested_chord_returns_failed_body(self, routing):
+        header = group(self.add.s(1, 1), self.add.s(2, 2))
+        enclosing = self.add.s(3)
+        callback = chord(header.clone(), self.add.s(4))
+        workflow = chord(header, callback)
+        group_id = 'enclosing-header'
+        if routing == 'replacement':
+            self.add.push_request(id=uuid(), chord=enclosing, group=group_id, group_index=2)
+            try:
+                with patch.object(self.add, 'on_replace', side_effect=lambda sig: sig):
+                    self.add.replace(callback)
+            finally:
+                self.add.pop_request()
+            assert callback.options['chord'] == enclosing
+            assert 'chord' not in callback.body.options
+            result = workflow.freeze()
+        else:
+            result = workflow.freeze(chord=enclosing, group_id=group_id, group_index=2)
+            assert callback.body.options['chord'] == enclosing
+            assert 'chord' not in callback.options
+
+        backend = self.app.backend
+        states_at_return = []
+        with patch.object(backend, 'on_chord_part_return',
+                          side_effect=lambda *args: states_at_return.append(result.state)) as return_part:
+            exc = self._fail_chord_callback(callback)
+
+        return_part.assert_called_once_with(ANY, states.FAILURE, exc)
+        request = return_part.call_args.args[0]
+        assert (request.id, request.task, request.chord, request.group, request.group_index) == (
+            result.id, callback.body.task, enclosing, group_id, 2,
+        )
+        assert states_at_return == [states.FAILURE]
+        assert backend.get_state(callback.id) == states.PENDING
 
     def test_chord_error_from_stack_fails_the_chain_after_the_body(self):
         header = [signature('h', options={'task_id': 'h-id'})]
