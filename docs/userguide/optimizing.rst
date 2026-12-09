@@ -320,7 +320,7 @@ process imports, so a web process that imports the app is not affected:
 
 .. code-block:: python
 
-    # worker.py -- imported only by the worker process
+    # gc_worker.py -- imported only by the worker process
     import gc
 
     gc.disable()  # before the app and task modules are imported
@@ -344,7 +344,7 @@ process imports, so a web process that imports the app is not affected:
     def enable_gc_in_child(**kwargs):
         gc.enable()
 
-Start the worker with ``celery -A worker worker``. :signal:`worker_init`
+Start the worker with ``celery -A gc_worker worker``. :signal:`worker_init`
 freezes the objects loaded with the app and tasks.
 :signal:`worker_before_create_process` runs in the master immediately before
 each prefork child is created and freezes the objects created since the
@@ -362,15 +362,24 @@ the ``worker_init`` freeze is the available hook, and objects created after it
 are not frozen before the fork.
 
 This pattern is only for the prefork pool with the ``fork`` start method.
-:signal:`worker_process_init` is sent in each prefork child, but not by the
-threads, gevent or eventlet pools. The master keeps collection disabled, so
-cycles created in the master are not collected; that keeps its pages stable
-for replacement children. Do not put ``gc.disable()`` in a module that
-non-worker processes also import.
+:signal:`worker_process_init` is sent in each prefork child -- including the
+replacement children created for :setting:`worker_max_tasks_per_child` and
+:setting:`worker_max_memory_per_child` -- but not by the threads, gevent or
+eventlet pools. Do not put ``gc.disable()`` in a module that non-worker
+processes also import.
 
-Measure the effect with PSS, the ``Pss`` field of
-``/proc/<pid>/smaps_rollup``, not RSS. RSS counts the shared pages in every
-process and overstates what the sharing saves.
+.. warning::
+
+    The master keeps collection disabled, so cyclic garbage created in the
+    master is never collected automatically and the master's memory can grow
+    over time. That is the cost of keeping its pages stable for replacement
+    children.
+
+Measure the effect with PSS (the ``Pss`` field of
+``/proc/<pid>/smaps_rollup`` on Linux), not RSS. RSS counts a shared page in
+full for every process that maps it, so summing RSS across the master and
+its children overstates total memory use and hides the savings from sharing.
+PSS divides each shared page among the processes that share it.
 
 .. note::
 
