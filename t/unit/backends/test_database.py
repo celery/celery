@@ -979,6 +979,20 @@ class test_DatabaseBackend:
         assert meta['status'] == states.SUCCESS
         assert meta['date_done'] == completed_at.replace(tzinfo=None)
 
+    def test_store_result_update_preserves_naive_date_done(self, monkeypatch):
+        self.app.conf.update(timezone='America/New_York', enable_utc=False)
+        tb = DatabaseBackend(self.uri, app=self.app)
+        tid = uuid()
+        naive_done = datetime(2026, 1, 1, 7, 5, 0)
+        monkeypatch.setattr(self.app, 'now', lambda: naive_done)
+
+        tb.mark_as_done(tid, 42)
+
+        meta = tb.get_task_meta(tid, cache=False)
+        assert meta['status'] == states.SUCCESS
+        assert meta['date_done'] == naive_done
+        assert meta['date_done'].tzinfo is None
+
     def start_while_other_run_succeeds(self, tb, tid, on_locked_read):
         # A second run starts just as the first one saves its SUCCESS
         query_task = tb._query_task
