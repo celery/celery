@@ -190,11 +190,18 @@ def add_unlock_chord_task(app):
     return unlock_chord
 
 
+def _map_shadow_name(wrapper, args, kwargs, options):
+    task = args[0] if args else (kwargs or {}).get('task')
+    name = task.get('task') if isinstance(task, dict) else getattr(task, 'name', task)
+    if isinstance(name, str):
+        return f"{name}.{wrapper.name.removeprefix('celery.')}"
+
+
 @connect_on_app_finalize
 def add_map_task(app):
     from celery.canvas import signature
 
-    @app.task(name='celery.map', shared=False, lazy=False)
+    @app.task(name='celery.map', shared=False, lazy=False, shadow_name=_map_shadow_name)
     def xmap(task, it):
         task = signature(task, app=app).type
         return [task(item) for item in it]
@@ -205,7 +212,7 @@ def add_map_task(app):
 def add_starmap_task(app):
     from celery.canvas import signature
 
-    @app.task(name='celery.starmap', shared=False, lazy=False)
+    @app.task(name='celery.starmap', shared=False, lazy=False, shadow_name=_map_shadow_name)
     def xstarmap(task, it):
         task = signature(task, app=app).type
         return [task(*item) for item in it]

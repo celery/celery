@@ -1211,6 +1211,11 @@ Map & Starmap
 :class:`~celery.map` and :class:`~celery.starmap` are built-in tasks
 that call the provided calling task for every element in a sequence.
 
+With the default task protocol (v2), worker logs show the mapped task's
+name followed by ``.map`` or ``.starmap``, for example ``proj.tasks.add.starmap``.
+Each chunk uses the same ``.starmap`` suffix. An explicit ``shadow`` overrides
+this display name. The registered task names and routing are unchanged.
+
 They differ from :class:`~celery.group` in that:
 
 - only one task message is sent.
