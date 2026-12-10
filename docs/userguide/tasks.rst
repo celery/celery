@@ -1163,6 +1163,11 @@ General
     Note: Certain features will not work if task results are disabled.
     For more details check the Canvas documentation.
 
+    .. versionchanged:: 5.7
+        Subtasks dispatched from a task whose result is ignored (and
+        :attr:`~@Task.store_errors_even_if_ignored` is :const:`False`)
+        are no longer appended to ``self.request.children``.
+
 .. attribute:: Task.store_errors_even_if_ignored
 
     If :const:`True`, errors will be stored even if the task is configured
