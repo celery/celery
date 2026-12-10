@@ -154,7 +154,8 @@ def default(task, app, consumer,
             # `extra` kwarg for custom log handlers
             context = {
                 'id': req.id,
-                'name': req.name,
+                'name': (req.name if req.request_dict.get('shadow')
+                         else _app_trace._mapped_task_log_name(req, req.name)),
                 'args': req.argsrepr,
                 'kwargs': req.kwargsrepr,
                 'eta': req.eta,

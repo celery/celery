@@ -505,7 +505,7 @@ class test_xmap_xstarmap(CanvasCase):
             assert repr(s)
 
     @pytest.mark.parametrize('method', ['map', 'starmap'])
-    def test_mapped_task_display_name(self, method):
+    def test_map_keeps_registered_name_and_route(self, method):
         task = self.xsum if method == 'map' else self.add
         self.app.conf.task_routes = {task.name: {'queue': 'mapped'}}
         sig = getattr(task, method)([(1, 2)])
@@ -515,14 +515,7 @@ class test_xmap_xstarmap(CanvasCase):
         headers = send.call_args.args[2].headers
         assert headers['task'] == f'celery.{method}'
         assert send.call_args.kwargs['queue'].name == 'mapped'
-        assert headers['shadow'] == f'{task.name}.{method}'
-
-    def test_starmap_display_name_after_serialization(self):
-        sig = signature(json.loads(json.dumps(self.add.starmap([(1, 2)]))), app=self.app)
-        with patch.object(self.app.amqp, 'send_task_message') as send:
-            sig.apply_async()
-
-        assert send.call_args.args[2].headers['shadow'] == f'{self.add.name}.starmap'
+        assert headers['shadow'] is None
 
     def test_map_preserves_explicit_shadow(self):
         sig = self.xsum.map([[1, 2]]).set(shadow='custom display name')
@@ -530,12 +523,6 @@ class test_xmap_xstarmap(CanvasCase):
             sig.apply_async()
 
         assert send.call_args.args[2].headers['shadow'] == 'custom display name'
-
-    def test_map_display_name_for_positional_task_name(self):
-        with patch.object(self.app.amqp, 'send_task_message') as send:
-            self.app.tasks['celery.map'].delay('other_app.double', [1, 2])
-
-        assert send.call_args.args[2].headers['shadow'] == 'other_app.double.map'
 
     @pytest.mark.parametrize('attr', ['map', 'starmap'])
     def test_apply_async_uses_signature_options(self, attr):
@@ -603,7 +590,7 @@ class test_xmap_xstarmap(CanvasCase):
 
 class test_chunks(CanvasCase):
 
-    def test_group_displays_mapped_task_name(self):
+    def test_group_publishes_starmaps_without_a_shadow(self):
         with patch.object(self.app.amqp, 'send_task_message') as send:
             self.add.chunks([(1, 2), (3, 4)], 1).group().apply_async()
 
@@ -611,7 +598,7 @@ class test_chunks(CanvasCase):
         for published in send.call_args_list:
             headers = published.args[2].headers
             assert headers['task'] == 'celery.starmap'
-            assert headers['shadow'] == f'{self.add.name}.starmap'
+            assert headers['shadow'] is None
 
     def test_chunks_preserves_state(self):
         x = self.add.chunks(range(100), 10)
