@@ -41,10 +41,10 @@ What do I need?
 ===============
 
 .. sidebar:: Version Requirements
-    :subtitle: Celery version 5.5.x runs on:
+    :subtitle: Celery version 5.7.x runs on:
 
-    - Python ❨3.8, 3.9, 3.10, 3.11, 3.12, 3.13❩
-    - PyPy3.9+ ❨v7.3.12+❩
+    - Python ❨3.11, 3.12, 3.13, 3.14, 3.15❩
+    - PyPy3.11+ ❨v8.0+❩
 
     If you're running an older version of Python, you need to be running
     an older version of Celery:
