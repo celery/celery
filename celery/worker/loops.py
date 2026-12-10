@@ -2,6 +2,9 @@
 import errno
 import socket
 
+from kombu.common import ignore_errors
+from kombu.exceptions import OperationalError
+
 from celery import bootsteps
 from celery.exceptions import WorkerLostError
 from celery.utils.log import get_logger
@@ -47,6 +50,41 @@ def _enable_amqheartbeats(timer, connection, rate=2.0):
     return heartbeat_error
 
 
+def _enable_event_heartbeats(timer, dispatcher, rate=2.0):
+    connection = dispatcher.connection
+    if not connection or not connection.supports_heartbeats:
+        return
+    heartbeat = connection.get_heartbeat_interval()
+    if not heartbeat:
+        return
+
+    def tick(rate):
+        # Keep the dispatcher and its buffers: active tasks and the worker
+        # heartbeat service hold references to this instance.
+        with dispatcher.mutex:
+            if dispatcher.producer is None:
+                return
+            try:
+                if not connection.connected:
+                    connection.ensure_connection(max_retries=0)
+                    dispatcher.producer.revive(connection.channel())
+                try:
+                    connection.drain_events(timeout=0.001)
+                except socket.timeout:
+                    pass
+                except OSError as exc:
+                    if exc.errno not in (errno.EAGAIN, errno.EINTR):
+                        raise
+                connection.heartbeat_check(rate)
+            except connection.connection_errors + (OperationalError,) as exc:
+                logger.warning('Event dispatcher connection lost: %r', exc)
+                ignore_errors(connection, connection.collect)
+                return
+        dispatcher.flush()
+
+    timer.call_repeatedly(heartbeat / rate, tick, (rate,))
+
+
 def _timer_entries(timer):
     return {scheduled.entry for scheduled in timer.queue}
 
@@ -79,10 +117,8 @@ def asynloop(obj, connection, consumer, blueprint, hub, qos,
         timer_entries_before = _timer_entries(hub.timer)
 
     heartbeat_error = _enable_amqheartbeats(hub.timer, connection, rate=hbrate)
-    dispatcher_heartbeat_error = [None]
     if obj.event_dispatcher:
-        dispatcher_heartbeat_error = _enable_amqheartbeats(
-            hub.timer, obj.event_dispatcher.connection, rate=hbrate)
+        _enable_event_heartbeats(hub.timer, obj.event_dispatcher, rate=hbrate)
 
     consumer.on_message = on_task_received
     obj.controller.register_with_event_loop(hub)
@@ -117,8 +153,6 @@ def asynloop(obj, connection, consumer, blueprint, hub, qos,
             state.maybe_shutdown()
             if heartbeat_error[0] is not None:
                 raise heartbeat_error[0]
-            if dispatcher_heartbeat_error[0] is not None:
-                raise dispatcher_heartbeat_error[0]
 
             # We only update QoS when there's no more messages to read.
             # This groups together qos calls, and makes sure that remote
@@ -165,13 +199,11 @@ def synloop(obj, connection, consumer, blueprint, hub, qos,
     on_task_received = obj.create_task_handler()
     perform_pending_operations = obj.perform_pending_operations
     heartbeat_error = [None]
-    dispatcher_heartbeat_error = [None]
     is_green = getattr(obj.pool, 'is_green', False)
     if is_green:
         heartbeat_error = _enable_amqheartbeats(obj.timer, connection, rate=hbrate)
         if obj.event_dispatcher:
-            dispatcher_heartbeat_error = _enable_amqheartbeats(
-                obj.timer, obj.event_dispatcher.connection, rate=hbrate)
+            _enable_event_heartbeats(obj.timer, obj.event_dispatcher, rate=hbrate)
     consumer.on_message = on_task_received
     consumer.consume()
 
@@ -183,8 +215,6 @@ def synloop(obj, connection, consumer, blueprint, hub, qos,
         """
         if heartbeat_error[0] is not None:
             raise heartbeat_error[0]
-        if dispatcher_heartbeat_error[0] is not None:
-            raise dispatcher_heartbeat_error[0]
         if qos.prev != qos.value:
             qos.update()
         try:
@@ -195,19 +225,6 @@ def synloop(obj, connection, consumer, blueprint, hub, qos,
         except OSError:
             if blueprint.state == RUN:
                 raise
-        # drain this connection so broker heartbeats are consumed.
-        # Barely wait for a frame: this connection rarely has one, and
-        # waiting would delay every cycle (and so every message). Not 0:
-        # py-amqp busy-loops on a non-blocking socket until the rest of a
-        # partly received frame arrives.
-        if is_green and obj.amqheartbeat and obj.event_dispatcher:
-            connection_ = obj.event_dispatcher.connection
-            if connection_ and connection_.supports_heartbeats:
-                try:
-                    _quick_drain(obj.event_dispatcher.connection, timeout=0.001)
-                except OSError:
-                    if blueprint.state == RUN:
-                        raise
 
     try:
         while blueprint.state == RUN and obj.connection:
