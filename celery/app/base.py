@@ -471,7 +471,7 @@ class Celery:
                  autofinalize=True, namespace=None, strict_typing=True,
                  config_source_silent=False, **kwargs):
 
-        self._local = self._get_local_storage()
+        self._local = threading.local()
         self._backend_cache = None
 
         self.clock = LamportClock()
@@ -1412,23 +1412,6 @@ class Celery:
     def bugreport(self):
         """Return information useful in bug reports."""
         return bugreport(self)
-
-    @staticmethod
-    def _get_local_storage():
-        # eventlet/gevent monkey-patch threading.local (and
-        # threading.get_ident) into greenlet-local storage, so every
-        # greenthread would create its own result backend (see #7960).
-        # Both libraries keep the original _thread._local, which has
-        # plain per-OS-thread semantics; use that when patched.
-        local_type = type(threading.local())
-        package = local_type.__module__.split('.')[0]
-        if package == 'gevent':
-            from gevent import monkey
-            return monkey.get_original('_thread', '_local')()
-        if package == 'eventlet':
-            from eventlet import patcher
-            return patcher.original('_thread')._local()
-        return threading.local()
 
     def _get_backend(self):
         backend, url = backends.by_url(

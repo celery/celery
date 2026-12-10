@@ -534,6 +534,12 @@ class RedisBackend(BaseKeyValueStoreBackend, AsyncBackendMixin):
                  max_connections=None, url=None,
                  connection_pool=None, **kwargs):
         super().__init__(expires_type=int, **kwargs)
+        # redis-py serves every operation from a shared connection
+        # pool, so one backend instance can safely be shared between
+        # threads and greenlets.  Share it by default (see #7960)
+        # unless result_backend_thread_safe was set explicitly.
+        if not self.app.conf.value_set_for('result_backend_thread_safe'):
+            self.thread_safe = True
         _get = self.app.conf.get
         failure_expires = _get('result_failure_expires')
         self.failure_expires = (
