@@ -1,4 +1,5 @@
 import socket
+import threading
 import uuid
 from unittest.mock import Mock, patch
 
@@ -481,6 +482,35 @@ class test_RPCBackend_result_lifecycle:
         assert self.b._pending_messages.total == 0
         with self.slurp([]):
             assert self.b.get_task_meta('tid1')['status'] == states.PENDING
+
+    def test_forget_holds_pending_messages_mutex(self):
+        message = self.make_message('tid1', states.SUCCESS, 42)
+        with self.slurp([message]):
+            self.b.get_task_meta('tid1')
+        held = []
+        original_pop = self.b._pending_messages.pop
+
+        def wrapped_pop(key):
+            def probe():
+                acquired = self.b._pending_messages.mutex.acquire(
+                    blocking=False,
+                )
+                held.append(not acquired)
+                if acquired:
+                    self.b._pending_messages.mutex.release()
+
+            th = threading.Thread(target=probe)
+            th.start()
+            th.join()
+            return original_pop(key)
+
+        self.b._pending_messages.pop = wrapped_pop
+        try:
+            self.b.forget('tid1')
+        finally:
+            self.b._pending_messages.pop = original_pop
+        assert held == [True]
+        assert self.b._pending_messages.total == 0
 
     def test_after_fork_clears_pending_messages_and_cache(self):
         # the forked child must not inherit the parent's buffered
