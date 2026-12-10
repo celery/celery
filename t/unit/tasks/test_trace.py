@@ -363,7 +363,11 @@ class test_trace(TraceCase):
         assert any(msg.startswith(f'Task {self.raises.name}.starmap[id-1] raised')
                    for msg in caplog.messages)
 
-    @pytest.mark.parametrize('args,kwargs', [((), {}), ((), {'task': {}}), ((None,), {})])
+    def test_mapped_task_name_from_task_object(self):
+        request = Context(kwargs={'task': self.add})
+        assert get_task_name(request, 'celery.starmap') == f'{self.add.name}.starmap'
+
+    @pytest.mark.parametrize('args,kwargs', [(None, None), ((), {}), ((), {'task': {}}), ((None,), {})])
     def test_missing_mapped_task_name(self, args, kwargs):
         assert get_task_name(Context(args=args, kwargs=kwargs), 'celery.map') == 'celery.map'
 
