@@ -1425,6 +1425,11 @@ class Celery:
         if package == 'gevent':
             from gevent import monkey
             return monkey.get_original('_thread', '_local')()
+        local_type = type(threading.local())
+        package = local_type.__module__.split('.')[0]
+        if package == 'gevent':
+            from gevent import monkey
+            return monkey.get_original('_thread', '_local')()
         if package == 'eventlet':
             from eventlet import patcher
             return patcher.original('_thread')._local()
