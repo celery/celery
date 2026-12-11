@@ -31,7 +31,7 @@ from celery.utils import abstract
 from celery.utils.collections import ChainMap
 from celery.utils.functional import _regen
 from celery.utils.functional import chunks as _chunks
-from celery.utils.functional import is_list, maybe_list, regen, seq_concat_item, seq_concat_seq
+from celery.utils.functional import fun_accepts_kwarg, is_list, maybe_list, regen, seq_concat_item, seq_concat_seq
 from celery.utils.objects import getitem_property
 from celery.utils.text import remove_repeating_from_task, truncate
 
@@ -2156,7 +2156,18 @@ class group(Signature):
                 chord_size += _chord._descend(sig)
                 if chord_obj is not None and next_task is None:
                     # Per above, sanity check that we only saw one group
-                    app.backend.set_chord_size(group_id, chord_size)
+                    run_id = (
+                        chord_obj.get('chord_run')
+                        if isinstance(chord_obj, dict) else None
+                    )
+                    size_kwargs = (
+                        {'run_id': run_id}
+                        if fun_accepts_kwarg(
+                            'run_id', app.backend.set_chord_size)
+                        else {}
+                    )
+                    app.backend.set_chord_size(
+                        group_id, chord_size, **size_kwargs)
                 sig.apply_async(producer=producer, add_to_parent=False,
                                 chord=chord_obj, args=args, kwargs=kwargs,
                                 **options)
@@ -2717,6 +2728,10 @@ class _chord(Signature):
         # the size of the restored group.
         if not isinstance(header.tasks, _regen):
             body['chord_size'] = self._descend(header)
+        # Reapplying a frozen chord reuses its group id and task ids, so the
+        # backend scopes its bookkeeping by this per-run identifier carried
+        # in the chord body embedded in every header task.
+        body['chord_run'] = uuid()
         # Reattach the callback stripped by _strip_chord_header_links before
         # publishing the header.
         header_result_args = header._freeze_group_tasks(group_id=group_id, chord=body, root_id=root_id)

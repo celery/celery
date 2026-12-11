@@ -15,7 +15,7 @@ from celery.exceptions import ImproperlyConfigured, MaxRetriesExceededError, Rej
 from celery.local import class_property
 from celery.result import EagerResult, denied_join_result
 from celery.utils import abstract, deprecated
-from celery.utils.functional import mattrgetter, maybe_list
+from celery.utils.functional import fun_accepts_kwarg, mattrgetter, maybe_list
 from celery.utils.imports import instantiate
 from celery.utils.nodenames import gethostname
 from celery.utils.serialization import raise_with_context
@@ -1250,7 +1250,15 @@ class Task:
             root_id=self.request.root_id,
         )
         result = sig.freeze()
-        self.backend.add_to_chord(self.request.group, result)
+        chord = self.request.chord
+        run_id = chord.get('chord_run') if isinstance(chord, dict) else None
+        backend_kwargs = (
+            {'run_id': run_id}
+            if fun_accepts_kwarg('run_id', self.backend.add_to_chord)
+            else {}
+        )
+        self.backend.add_to_chord(
+            self.request.group, result, **backend_kwargs)
         return sig.delay() if not lazy else sig
 
     def update_state(self, task_id=None, state=None, meta=None, **kwargs):

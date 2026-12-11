@@ -1123,13 +1123,13 @@ class Backend:
     def on_task_call(self, producer, task_id):
         return {}
 
-    def add_to_chord(self, chord_id, result):
+    def add_to_chord(self, chord_id, result, run_id=None):
         raise NotImplementedError('Backend does not support add_to_chord')
 
     def on_chord_part_return(self, request, state, result, **kwargs):
         pass
 
-    def set_chord_size(self, group_id, chord_size):
+    def set_chord_size(self, group_id, chord_size, run_id=None):
         pass
 
     #: How long (in seconds) a chord_unlock dispatch claim counts as

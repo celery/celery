@@ -5,9 +5,9 @@ import traceback
 import pytest
 from kombu.utils.functional import lazy
 
-from celery.utils.functional import (DummyContext, first, firstmethod, fun_accepts_kwargs, fun_takes_argument,
-                                     head_from_fun, is_numeric_value, lookahead, maybe_list, mlazy, padlist, regen,
-                                     seq_concat_item, seq_concat_seq)
+from celery.utils.functional import (DummyContext, first, firstmethod, fun_accepts_kwarg, fun_accepts_kwargs,
+                                     fun_takes_argument, head_from_fun, is_numeric_value, lookahead, maybe_list,
+                                     mlazy, padlist, regen, seq_concat_item, seq_concat_seq)
 
 
 def test_DummyContext():
@@ -693,6 +693,32 @@ class test_fun_accepts_kwargs:
         exec('def g(sender: Celery) -> None: pass', {}, local)
         g = local['g']
         assert fun_accepts_kwargs(g) is False
+
+
+class test_fun_accepts_kwarg:
+
+    @pytest.mark.parametrize('name,fun', [
+        ('run_id', lambda a, b, run_id=None: 1),
+        ('run_id', lambda a, b, **kwargs: 1),
+        ('run_id', lambda run_id: 1),
+        ('run_id', StarKwargsCallable()),
+        ('run_id', StarArgsStarKwargsCallable()),
+        ('run_id', ArgsStarKwargsCallable()),
+        ('other', lambda other=None: 1),
+    ])
+    def test_accepts(self, name, fun):
+        assert fun_accepts_kwarg(name, fun)
+
+    @pytest.mark.parametrize('name,fun', [
+        ('run_id', lambda a, b: 1),
+        ('run_id', lambda a, run_idx=None: 1),
+        # *args alone cannot receive a keyword argument.
+        ('run_id', lambda *args: 1),
+        ('run_id', StarArgsCallable()),
+        ('run_id', ArgsCallable()),
+    ])
+    def test_rejects(self, name, fun):
+        assert not fun_accepts_kwarg(name, fun)
 
 
 @pytest.mark.parametrize('value,expected', [

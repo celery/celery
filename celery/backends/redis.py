@@ -872,8 +872,16 @@ class RedisBackend(BaseKeyValueStoreBackend, AsyncBackendMixin):
     def expire(self, key, value):
         return self.client.expire(key, value)
 
-    def add_to_chord(self, group_id, result):
-        self.client.incr(self.get_key_for_group(group_id, '.t'), 1)
+    def _chord_key(self, group_id, suffix, run_id=None):
+        # A frozen chord reapplied under the same group id is a new run, so
+        # its bookkeeping keys are scoped by the run id carried in the chord
+        # body.  Messages without one (older versions) share the legacy keys.
+        if run_id:
+            suffix = f'.{run_id}{suffix}'
+        return self.get_key_for_group(group_id, suffix)
+
+    def add_to_chord(self, group_id, result, run_id=None):
+        self.client.incr(self._chord_key(group_id, '.t', run_id), 1)
 
     def _unpack_chord_result(self, tup, decode,
                              EXCEPTION_STATES=states.EXCEPTION_STATES,
@@ -894,13 +902,14 @@ class RedisBackend(BaseKeyValueStoreBackend, AsyncBackendMixin):
         set_key = partial(self.client.set, ex=self.chord_expires or None)
         return self.ensure(set_key, (key, value))
 
-    def set_chord_size(self, group_id, chord_size):
+    def set_chord_size(self, group_id, chord_size, run_id=None):
         # Reapplying a frozen chord reuses its group id, but represents a new run.
         self.ensure(
             self.client.delete,
-            (self.get_key_for_group(group_id, '.c'),),
+            (self._chord_key(group_id, '.c', run_id),),
         )
-        self._set_chord_key(self.get_key_for_group(group_id, '.s'), chord_size)
+        self._set_chord_key(
+            self._chord_key(group_id, '.s', run_id), chord_size)
 
     def apply_chord(self, header_result_args, body, **kwargs):
         # If any of the child results of this chord are complex (ie. group
@@ -976,11 +985,13 @@ class RedisBackend(BaseKeyValueStoreBackend, AsyncBackendMixin):
             group_index = '+inf'
 
         client = self.client
-        jkey = self.get_key_for_group(gid, '.j')
-        tkey = self.get_key_for_group(gid, '.t')
-        skey = self.get_key_for_group(gid, '.s')
-        dkey = self.get_key_for_group(gid, '.d')
-        ckey = self.get_key_for_group(gid, '.c')
+        chord = request.chord
+        run_id = chord.get('chord_run') if isinstance(chord, dict) else None
+        jkey = self._chord_key(gid, '.j', run_id)
+        tkey = self._chord_key(gid, '.t', run_id)
+        skey = self._chord_key(gid, '.s', run_id)
+        dkey = self._chord_key(gid, '.d', run_id)
+        ckey = self._chord_key(gid, '.c', run_id)
         result = self.encode_result(result, state)
         encoded = self.encode([1, tid, state, result])
 

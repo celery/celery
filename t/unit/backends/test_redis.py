@@ -3583,6 +3583,174 @@ class test_RedisBackend_chord_part_script(basetest_RedisBackend):
             assert self.b.client.ttl(gkey) == 86400
 
 
+class test_RedisBackend_chord_reapply(basetest_RedisBackend):
+    """Reapplying a frozen chord is a new run with its own bookkeeping.
+
+    The chord body carries a run id in ``chord_run``; these tests run the
+    Lua script itself, with fakeredis.
+    """
+
+    @pytest.fixture(autouse=True)
+    def fake_redis(self):
+        self.FakeRedis = pytest.importorskip('fakeredis').FakeRedis
+        pytest.importorskip('lupa')
+        self.b.client = self.FakeRedis()
+        with patch('celery.result.GroupResult.restore', return_value=None):
+            yield
+
+    @contextmanager
+    def chord_run(self, size=2):
+        group_id = uuid()
+        with patch('celery.backends.redis.maybe_signature') as ms:
+            callback = ms.return_value = Signature('add')
+            callback.delay = Mock(name='callback.delay')
+            requests = []
+            for i in range(size):
+                request = Mock(name=f'request-{i}')
+                request.id = f'task-{i}'
+                request.group = group_id
+                request.group_index = i
+                requests.append(request)
+            yield group_id, requests, callback
+
+    @staticmethod
+    def _use_run(requests, run_id):
+        # As the chord embed of a header task published by chord.run().
+        for request in requests:
+            request.chord = {'chord_run': run_id}
+
+    def _keys(self, group_id, run_id):
+        return {
+            suffix: self.b._chord_key(group_id, suffix, run_id)
+            for suffix in ('.j', '.t', '.s', '.d', '.c')
+        }
+
+    def test_reapplication_gets_only_the_new_runs_results(self):
+        with self.chord_run(2) as (gid, requests, callback):
+            self._use_run(requests, 'run-1')
+            self.b.set_chord_size(gid, 2, run_id='run-1')
+            self.b.on_chord_part_return(requests[0], states.SUCCESS, 'old1')
+            self.b.on_chord_part_return(requests[1], states.SUCCESS, 'old2')
+            callback.delay.assert_called_once_with(['old1', 'old2'])
+
+            callback.delay.reset_mock()
+            self._use_run(requests, 'run-2')
+            self.b.set_chord_size(gid, 2, run_id='run-2')
+            self.b.on_chord_part_return(requests[0], states.SUCCESS, 'new1')
+            self.b.on_chord_part_return(requests[1], states.SUCCESS, 'new2')
+            callback.delay.assert_called_once_with(['new1', 'new2'])
+
+            # The bookkeeping of each run used its own keys.
+            for suffix in ('.j', '.t', '.s', '.d'):
+                assert self.b.client.exists(
+                    self._keys(gid, 'run-1')[suffix]) == 0
+                assert self.b.client.exists(
+                    self._keys(gid, 'run-2')[suffix]) == 0
+            assert self.b.client.get(self._keys(gid, 'run-1')['.c']) == b'done'
+            assert self.b.client.get(self._keys(gid, 'run-2')['.c']) == b'done'
+            assert self.b.client.exists(
+                self.b.get_key_for_group(gid, '.j')) == 0
+
+    def test_dedup_state_does_not_suppress_the_new_run(self):
+        # The first run recorded a result but never completed (e.g. its
+        # other header task was lost).  Reapplying the frozen chord reuses
+        # the same task ids, and deduplication must not drop the new result.
+        with self.chord_run(2) as (gid, requests, callback):
+            self._use_run(requests, 'run-1')
+            self.b.set_chord_size(gid, 2, run_id='run-1')
+            self.b.on_chord_part_return(requests[0], states.SUCCESS, 'old1')
+            callback.delay.assert_not_called()
+
+            self._use_run(requests, 'run-2')
+            self.b.set_chord_size(gid, 2, run_id='run-2')
+            self.b.on_chord_part_return(requests[0], states.SUCCESS, 'new1')
+            self.b.on_chord_part_return(requests[1], states.SUCCESS, 'new2')
+            callback.delay.assert_called_once_with(['new1', 'new2'])
+
+    def test_failed_run_does_not_fail_the_reapplied_chord(self):
+        with self.chord_run(2) as (gid, requests, callback):
+            self._use_run(requests, 'run-1')
+            self.b.set_chord_size(gid, 2, run_id='run-1')
+            with patch.object(self.b, 'chord_error_from_stack') as chord_error:
+                self.b.on_chord_part_return(
+                    requests[0], states.FAILURE, ValueError('boom'))
+                self.b.on_chord_part_return(requests[1], states.SUCCESS, 'old2')
+                assert chord_error.call_count == 1
+                # The saved results of the failed run stay, scoped to it.
+                assert self.b.client.exists(
+                    self._keys(gid, 'run-1')['.j']) == 1
+                assert self.b.client.exists(
+                    self._keys(gid, 'run-1')['.s']) == 0
+                callback.delay.assert_not_called()
+
+            self._use_run(requests, 'run-2')
+            self.b.set_chord_size(gid, 2, run_id='run-2')
+            self.b.on_chord_part_return(requests[0], states.SUCCESS, 'new1')
+            self.b.on_chord_part_return(requests[1], states.SUCCESS, 'new2')
+            callback.delay.assert_called_once_with(['new1', 'new2'])
+
+    def test_early_header_result_survives_set_chord_size(self):
+        # An earlier header task can finish and be recorded before the last
+        # one triggers set_chord_size(); initialization must not lose it.
+        with self.chord_run(2) as (gid, requests, callback):
+            self._use_run(requests, 'run-1')
+            self.b.on_chord_part_return(requests[0], states.SUCCESS, 'early')
+            callback.delay.assert_not_called()
+            self.b.set_chord_size(gid, 2, run_id='run-1')
+            self.b.on_chord_part_return(requests[1], states.SUCCESS, 'last')
+            callback.delay.assert_called_once_with(['early', 'last'])
+
+    def test_late_result_from_the_previous_run_is_ignored(self):
+        with self.chord_run(2) as (gid, requests, callback):
+            self._use_run(requests, 'run-1')
+            self.b.set_chord_size(gid, 2, run_id='run-1')
+            self.b.on_chord_part_return(requests[0], states.SUCCESS, 'old1')
+            self.b.on_chord_part_return(requests[1], states.SUCCESS, 'old2')
+            callback.delay.assert_called_once_with(['old1', 'old2'])
+            callback.delay.reset_mock()
+
+            self._use_run(requests, 'run-2')
+            self.b.set_chord_size(gid, 2, run_id='run-2')
+            # A copy of the first run's header task is redelivered while the
+            # second run is in flight: it still carries the first run id.
+            self._use_run(requests[:1], 'run-1')
+            self.b.on_chord_part_return(requests[0], states.SUCCESS, 'old1')
+            self._use_run(requests, 'run-2')
+            self.b.on_chord_part_return(requests[0], states.SUCCESS, 'new1')
+            self.b.on_chord_part_return(requests[1], states.SUCCESS, 'new2')
+            callback.delay.assert_called_once_with(['new1', 'new2'])
+            # The late copy did not recreate the first run's bookkeeping.
+            assert self.b.client.exists(
+                self._keys(gid, 'run-1')['.j']) == 0
+
+    def test_stale_total_diff_does_not_block_the_new_run(self):
+        # add_to_chord() counts dynamically added header tasks in .t; a
+        # stale value from a previous run must not inflate the new run's
+        # expected size.
+        with self.chord_run(2) as (gid, requests, callback):
+            self._use_run(requests, 'run-1')
+            self.b.set_chord_size(gid, 2, run_id='run-1')
+            self.b.on_chord_part_return(requests[0], states.SUCCESS, 'a')
+            self.b.add_to_chord(gid, 'added', run_id='run-1')
+            added = Mock(name='added-request')
+            added.id = 'added-task'
+            added.group = gid
+            added.group_index = 0
+            added.chord = {'chord_run': 'run-1'}
+            self.b.on_chord_part_return(requests[1], states.SUCCESS, 'b')
+            self.b.on_chord_part_return(added, states.SUCCESS, 'x')
+            callback.delay.assert_called_once()
+            assert sorted(callback.delay.call_args[0][0]) == ['a', 'b', 'x']
+            callback.delay.reset_mock()
+
+            # The second run adds nothing: it must complete on its own.
+            self._use_run(requests, 'run-2')
+            self.b.set_chord_size(gid, 2, run_id='run-2')
+            self.b.on_chord_part_return(requests[0], states.SUCCESS, 'c')
+            self.b.on_chord_part_return(requests[1], states.SUCCESS, 'd')
+            callback.delay.assert_called_once_with(['c', 'd'])
+
+
 class test_RedisBackend_chords_complex(basetest_RedisBackend):
     @pytest.fixture(scope="function", autouse=True)
     def complex_header_result(self):

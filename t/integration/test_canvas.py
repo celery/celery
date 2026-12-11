@@ -2185,6 +2185,32 @@ class test_chord:
         finally:
             redis_connection.delete(redis_key)
 
+    @flaky
+    def test_reapplied_frozen_chord_gets_fresh_results(self, manager):
+        """A reapplied frozen chord must not reuse the previous run's
+        bookkeeping: each header task returns a run-unique value, so stale
+        results would show up as the first run's values again."""
+        if not manager.app.conf.result_backend.startswith('redis'):
+            pytest.skip('Requires redis result backend.')
+
+        redis_connection = get_redis_connection()
+        redis_key = f'frozen-chord-results-{uuid.uuid4().hex}'
+        redis_connection.delete(redis_key)
+        chord_sig = chord(
+            group(redis_count.si(redis_key), redis_count.si(redis_key)),
+            identity.s(),
+        )
+        chord_sig.freeze()
+
+        try:
+            first = chord_sig.apply_async()
+            assert sorted(first.get(timeout=TIMEOUT)) == [1, 2]
+
+            second = chord_sig.apply_async()
+            assert sorted(second.get(timeout=TIMEOUT)) == [3, 4]
+        finally:
+            redis_connection.delete(redis_key)
+
     def test_group_or_task_countdown_delays_header(self, manager):
         """countdown on group|task must delay header tasks (#7851)."""
         try:
