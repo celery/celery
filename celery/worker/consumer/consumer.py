@@ -423,6 +423,12 @@ class Consumer:
 
     def _limit_post_eta(self, request, bucket, tokens):
         self.qos.decrement_eventually()
+        # The strategy chose the bucket when the message arrived.  Use the
+        # current one, in case the rate limit changed while the ETA ran.
+        bucket = self.task_buckets.get(request.task_name, bucket)
+        if bucket is None:
+            task_reserved(request)
+            return self.on_task_request(request)
         task_reserved(request)
         rate_limit_waiting_requests.add(request)
         bucket.add((request, tokens))
@@ -652,6 +658,7 @@ class Consumer:
             if r not in active_requests:
                 requests.pop(r.id, None)
         reserved_requests.clear()
+        rate_limit_waiting_requests.clear()
         reserved_requests.update(tuple(active_requests))
         # Scheduled (ETA/countdown) requests never became reserved, so they
         # aren't covered by the cleanup above. Cancel their pending timer

@@ -79,8 +79,10 @@ class Tasks(bootsteps.StartStopStep):
                 # Rate-limited waiting tasks are reserved for inspect, but they
                 # are not occupying a pool slot yet so they must not block
                 # prefetch of unlimited work.
-                waiting = state.rate_limit_waiting_requests
-                occupying = sum(1 for r in state.reserved_requests if r not in waiting)
+                # waiting ⊆ reserved while connection is healthy; on_close clears both.
+                occupying = (
+                    len(state.reserved_requests) - len(state.rate_limit_waiting_requests)
+                )
                 if occupying >= limit:
                     return False
                 return original_can_consume()
