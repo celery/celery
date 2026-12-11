@@ -600,11 +600,8 @@ class ResultSet(ResultBase):
         # Workaround for vine 5.1.0, where barrier(results) never fires when a
         # result is already ready as it is added (celery/vine#193). Go back to
         # barrier(results) once Celery requires a vine release with that fix.
-        # barrier(results) counts a result that is ready as soon as it is
-        # added (e.g. resolved from the consumer's buffer) but then marks
-        # itself finalized without firing, so it never fires (Issue #11196).
         # Add the results first and let finalize() fire it if they are all
-        # ready. An empty barrier stays open for results added later.
+        # ready; an empty barrier stays open for results added later (#11196).
         ready_barrier = barrier()
         for result in results or ():
             ready_barrier.add(result)
