@@ -392,7 +392,7 @@ def redis_echo_group_id(self, _, redis_key="redis-group-ids"):
 def redis_count(redis_key="redis-count"):
     """Task that increments a specified or well-known redis key."""
     redis_connection = get_redis_connection()
-    redis_connection.incr(redis_key)
+    return redis_connection.incr(redis_key)
 
 
 @shared_task(bind=True)
