@@ -1141,6 +1141,10 @@ General
     :meth:`~celery.app.task.Task.on_failure`, errbacks, and the
     :signal:`task_failure` signal are also invoked from the parent process
     so that cleanup hooks fire consistently for both limit types.
+    The exception is a message that is requeued, which happens with
+    :setting:`task_acks_late` enabled and :setting:`task_acks_on_timeout`
+    disabled: the task runs again, so none of these are invoked for the
+    run that exceeded its limit.
 
     .. versionchanged:: 5.7
 

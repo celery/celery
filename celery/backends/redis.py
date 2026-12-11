@@ -2,6 +2,7 @@
 import math
 import select
 import selectors
+import socket
 import threading
 import time
 import warnings
@@ -210,6 +211,12 @@ def _socket_readable(sock, timeout):
 class ResultConsumer(BaseResultConsumer):
     _pubsub = None
 
+    #: Most replies :meth:`consume_from` reads before it subscribes.  Each
+    #: task sent adds at most three: the replies to its subscribe and
+    #: unsubscribe, and its result.  Reading more than that per call keeps
+    #: the backlog from growing.
+    max_drain_received = 10
+
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self._get_key_for_task = self.backend.get_key_for_task
@@ -246,17 +253,21 @@ class ResultConsumer(BaseResultConsumer):
             logger.warning(str(e))
         super().on_after_fork()
 
+    def _read_subscribed_metas(self):
+        """Deliver the stored meta of every subscribed task, if any."""
+        if self.subscribed_to:
+            metas = self.backend.client.mget(self.subscribed_to)
+            metas = [meta for meta in metas if meta]
+            for meta in metas:
+                self.on_state_change(self._decode_result(meta), None)
+
     def _reconnect_pubsub(self):
         with self._locked():
             self._pubsub = None
             self.backend.client.connection_pool.reset()
             # task state might have changed when the connection was down so we
             # retrieve meta for all subscribed tasks before going into pubsub mode
-            if self.subscribed_to:
-                metas = self.backend.client.mget(self.subscribed_to)
-                metas = [meta for meta in metas if meta]
-                for meta in metas:
-                    self.on_state_change(self._decode_result(meta), None)
+            self._read_subscribed_metas()
             self._pubsub = self.backend.client.pubsub(
                 ignore_subscribe_messages=True,
             )
@@ -269,6 +280,11 @@ class ResultConsumer(BaseResultConsumer):
             self._pending_unsubscribe.clear()
             if self.subscribed_to:
                 self._pubsub.subscribe(*self.subscribed_to)
+                # A result stored between the read above and this
+                # subscribe is never published to us -- its publish was
+                # missed -- so read the metas once more now that the
+                # subscription is live (#11089).
+                self._read_subscribed_metas()
             else:
                 # redis-py < 5.3.0 requires ``command_name`` as a positional
                 # argument to ``ConnectionPool.get_connection``. The argument was
@@ -400,7 +416,26 @@ class ResultConsumer(BaseResultConsumer):
         with self._locked():
             if self._pubsub is None:
                 return self.start(task_id)
+            if not self._socket_waiter:
+                # Someone in drain_events() is waiting on the socket and
+                # reads it: reading here could take its message.
+                self._drain_received()
             self._consume_from(task_id)
+
+    def _drain_received(self):
+        # Redis replies to every subscribe and unsubscribe, and redis-py
+        # keeps an unsubscribed channel in ``channels`` and
+        # ``pending_unsubscribe_channels`` until it reads that reply.  A
+        # process that sends tasks but doesn't wait for their results never
+        # drains the connection, so both grow with every task sent, and so
+        # does the server's output buffer for the connection (#6963).  Read
+        # what has already arrived, without waiting for more.
+        try:
+            for _ in range(self.max_drain_received):
+                if not self._drain_one(self._pubsub, 0):
+                    break
+        except socket.timeout:
+            pass
 
     def _consume_from(self, task_id):
         key = self._get_key_for_task(task_id)

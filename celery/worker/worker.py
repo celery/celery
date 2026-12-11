@@ -65,6 +65,7 @@ class WorkController:
     """Unmanaged worker instance."""
 
     app = None
+    _worker_shutdown_sent = False
 
     pidlock = None
     blueprint = None
@@ -264,7 +265,11 @@ class WorkController:
         return kwargs
 
     def _send_worker_shutdown(self):
-        signals.worker_shutdown.send(sender=self)
+        # stop() and terminate() can both run, in either order: the signal
+        # is sent by the first one only.
+        if not self._worker_shutdown_sent:
+            self._worker_shutdown_sent = True
+            signals.worker_shutdown.send(sender=self)
 
     def start(self):
         try:
@@ -332,6 +337,7 @@ class WorkController:
             self.signal_consumer_close()
             if not in_sighandler or self.pool.signal_safe:
                 self._shutdown(warm=False)
+            self._send_worker_shutdown()
 
     def _shutdown(self, warm=True):
         # if blueprint does not exist it means that we had an

@@ -1,6 +1,7 @@
 import asyncio
 import copy
 import re
+import time
 from contextlib import contextmanager
 from unittest.mock import ANY, MagicMock, Mock, call, patch, sentinel
 from uuid import UUID
@@ -10,11 +11,11 @@ from kombu.serialization import prepare_accept_content
 from kombu.utils.encoding import bytes_to_str, ensure_bytes
 
 import celery
-from celery import chord, group, signature, states, uuid
+from celery import chain, chord, group, signature, states, uuid
 from celery.app.task import Context, Task
 from celery.backends.base import (COMPRESSED_PAYLOAD_MAGIC, BaseBackend, DisabledBackend, KeyValueStoreBackend,
                                   _create_chord_error_with_cause, _create_fake_task_request, _nulldict,
-                                  compress_payload, decompress_payload)
+                                  _return_failed_chord_part, compress_payload, decompress_payload)
 from celery.exceptions import (BackendGetMetaError, BackendStoreError, ChordError, ImproperlyConfigured,
                                SecurityError, TimeoutError)
 from celery.result import GroupResult, result_from_tuple
@@ -242,6 +243,33 @@ class test_Backend_interface:
                                    state=states.SUCCESS, traceback=None,
                                    request=request, format_date=False)
         assert isinstance(meta['date_done'], datetime.datetime)
+
+
+class FakeClock:
+    """Deterministic clock for timeout tests (#11111).
+
+    ``sleep()`` advances ``monotonic()`` instead of waiting, so slow
+    backend polls and callbacks are simulated without real sleeps or
+    wall-clock assertions. Patch it in with::
+
+        clock = FakeClock()
+        with patch('celery.backends.base.monotonic', clock.monotonic), \
+             patch('celery.backends.base.time.sleep', clock.sleep):
+            ...
+
+    Patching ``celery.backends.base.time.sleep`` also covers the
+    ``time.sleep`` calls inside the test's own slow fakes, since they
+    share the ``time`` module object.
+    """
+
+    def __init__(self):
+        self.now = 0.0
+
+    def monotonic(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.now += seconds
 
 
 class test_BaseBackend_interface:
@@ -1083,6 +1111,29 @@ class test_BaseBackend_dict:
         failed = {call_[0][0]: call_[0][2] for call_ in store_result.call_args_list}
         assert failed == {'body-id': states.FAILURE, 'after-id': states.FAILURE}
 
+    def test_chord_error_from_stack_returns_the_failed_part_to_the_outer_chord(self):
+        outer = signature('outer', options={'task_id': 'outer-id'})
+        callback = signature('body', options={
+            'task_id': 'body-id', 'chord': outer, 'group_id': 'outer-header-id', 'group_index': 2,
+        })
+
+        with patch.object(self.b, 'store_result') as store_result, \
+                patch.object(self.b, 'on_chord_part_return') as return_part:
+            return_part.side_effect = lambda *args: store_result.assert_called_once()
+            try:
+                raise ValueError('inner header failed')
+            except ValueError as exc:
+                self.b.chord_error_from_stack(callback, exc=exc)
+                assert store_result.call_args.args[:3] == ('body-id', exc, states.FAILURE)
+                return_part.assert_called_once_with(ANY, states.FAILURE, exc)
+
+        request = return_part.call_args.args[0]
+        assert request.id == 'body-id'
+        assert request.task == 'body'
+        assert request.chord == outer
+        assert request.group == 'outer-header-id'
+        assert request.group_index == 2
+
     def test_chord_error_from_stack_fails_the_chain_after_a_group_body(self):
         after = signature('after', options={'task_id': 'after-id'})
         callback = group([signature('x1', options={'task_id': 'x1-id'})], options={'chain': [after]})
@@ -1339,7 +1390,79 @@ class test_BaseBackend_dict:
         b._get_task_meta_for.return_value = {'status': states.PENDING}
         with pytest.raises(TimeoutError):
             b.wait_for(task_id='1', timeout=0.1, interval=0.5)
-        assert sum(c.args[0] for c in sleep.call_args_list) == 0.1
+        # The sleep is the remaining budget less the (tiny, real) time the
+        # poll itself took, so it lands just under the timeout.
+        assert sum(c.args[0] for c in sleep.call_args_list) == pytest.approx(
+            0.1, abs=0.01)
+
+    def test_wait_for__slow_backend_counts_towards_timeout(self):
+        """A slow get_task_meta must count against the timeout, not just sleeps.
+
+        Each poll takes 0.5s with timeout=1 and interval=0.2: the second
+        poll pushes the elapsed time past the deadline, so the wait must
+        raise after exactly 2 polls, not after ~4s of polls plus sleeps
+        (#11111). The fake clock makes the poll count exact.
+        """
+        b = BaseBackend(app=self.app)
+
+        def slow_meta(*args, **kwargs):
+            time.sleep(0.5)
+            return {'status': states.PENDING}
+
+        b._get_task_meta_for = Mock(side_effect=slow_meta)
+        clock = FakeClock()
+        with patch('celery.backends.base.monotonic', clock.monotonic), \
+             patch('celery.backends.base.time.sleep', clock.sleep):
+            with pytest.raises(TimeoutError):
+                b.wait_for(task_id='1', timeout=1, interval=0.2)
+        assert b._get_task_meta_for.call_count == 2
+        assert clock.now == pytest.approx(1.2)
+
+    def test_wait_for__slow_on_interval_counts_towards_timeout(self):
+        """A slow on_interval callback must count against the timeout.
+
+        Each iteration's callback takes 0.5s with timeout=1 and
+        interval=0.2: the second callback pushes the elapsed time past
+        the deadline, so the wait must raise after exactly 2 callbacks,
+        not after ~4s of callbacks plus sleeps (#11111).
+        """
+        b = BaseBackend(app=self.app)
+        b._get_task_meta_for = Mock(return_value={'status': states.PENDING})
+
+        def slow_interval():
+            time.sleep(0.5)
+
+        callback = Mock(side_effect=slow_interval)
+        clock = FakeClock()
+        with patch('celery.backends.base.monotonic', clock.monotonic), \
+             patch('celery.backends.base.time.sleep', clock.sleep):
+            with pytest.raises(TimeoutError):
+                b.wait_for(task_id='1', timeout=1, interval=0.2,
+                           on_interval=callback)
+        assert callback.call_count == 2
+        assert clock.now == pytest.approx(1.2)
+
+    def test_wait_for__ready_on_final_poll_beats_deadline(self):
+        """A result that is ready on the poll crossing the deadline wins.
+
+        The single poll takes 0.6s with timeout=0.5, but it returns
+        SUCCESS, so wait_for returns the result instead of raising
+        TimeoutError: completed results take precedence over an expired
+        deadline.
+        """
+        b = BaseBackend(app=self.app)
+
+        def slow_ready_meta(*args, **kwargs):
+            time.sleep(0.6)
+            return {'status': states.SUCCESS, 'result': 42}
+
+        b._get_task_meta_for = Mock(side_effect=slow_ready_meta)
+        clock = FakeClock()
+        with patch('celery.backends.base.monotonic', clock.monotonic), \
+             patch('celery.backends.base.time.sleep', clock.sleep):
+            assert b.wait_for(task_id='1', timeout=0.5,
+                              interval=0.2)['result'] == 42
+        assert clock.now == pytest.approx(0.6)
 
     def test_get_children(self):
         b = BaseBackend(app=self.app)
@@ -1676,6 +1799,95 @@ class test_BaseBackend_dict:
         assert backend.fail_from_current_stack.call_count == 2
         backend.fail_from_current_stack.assert_any_call("task-id-1", exc=exc)
         backend.fail_from_current_stack.assert_any_call("task-id-2", exc=exc)
+
+    def test_handle_group_chord_error_returns_each_failed_part_to_the_outer_chord(self):
+        task_ids = ['first-id', 'second-id']
+        b, backend, group_callback, _, exc = self._setup_group_chord_error_test(task_ids=task_ids)
+        outer = signature('outer', options={'task_id': 'outer-id'})
+        for index, task in enumerate(group_callback.tasks):
+            task.set(chord=outer, group_id='outer-header-id', group_index=index)
+        backend.on_chord_part_return.side_effect = lambda *args: backend.mark_as_failure.assert_called_once()
+
+        b._handle_group_chord_error(group_callback, backend, exc)
+
+        assert backend.on_chord_part_return.call_args_list == [
+            call(ANY, states.FAILURE, exc), call(ANY, states.FAILURE, exc),
+        ]
+        for index, call_ in enumerate(backend.on_chord_part_return.call_args_list):
+            request = call_.args[0]
+            assert request.id == task_ids[index]
+            assert request.chord == outer
+            assert request.group == 'outer-header-id'
+            assert request.group_index == index
+
+    def test_handle_group_chord_error_returns_the_last_task_of_a_chain_to_the_outer_chord(self):
+        # Freezing gives the chord option of a chain to its last task, which
+        # returns the result of the chain.
+        original = ValueError('inner header failed')
+        b, backend, group_callback, _, exc = self._setup_group_chord_error_test(
+            exc=_create_chord_error_with_cause('Dependency raised', original), task_ids=['last-id', 'task-id'])
+        outer = signature('outer', options={'task_id': 'outer-id'})
+        routing = {'chord': outer, 'group_id': 'outer-header-id'}
+        group_callback.tasks = [
+            chain(
+                signature('first', options={'task_id': 'first-id'}),
+                signature('last', options={'task_id': 'last-id', 'group_index': 0, **routing}),
+            ).set(task_id='last-id'),
+            signature('task', options={'task_id': 'task-id', 'group_index': 1, **routing}),
+        ]
+
+        b._handle_group_chord_error(group_callback, backend, exc)
+
+        parts = [c.args[0] for c in backend.on_chord_part_return.call_args_list]
+        assert [(part.id, part.task, part.chord, part.group, part.group_index) for part in parts] == [
+            ('last-id', 'last', outer, 'outer-header-id', 0),
+            ('task-id', 'task', outer, 'outer-header-id', 1),
+        ]
+        # The parts fail with the exception of the header, not the ChordError
+        assert all(c.args[1:] == (states.FAILURE, original) for c in backend.on_chord_part_return.call_args_list)
+        # The failures were stored under these ids already
+        assert [c.args[0] for c in backend.fail_from_current_stack.call_args_list] == ['last-id', 'task-id']
+
+    @pytest.mark.parametrize('make_callback, expected', [
+        (lambda routing: chain(
+            signature('first', options={'task_id': 'first-id'}),
+            group(
+                signature('b', options={'task_id': 'b-id', 'group_index': 0, **routing}),
+                signature('c', options={'task_id': 'c-id', 'group_index': 1, **routing}),
+            ),
+        ).set(task_id='group-id', **routing),
+         ['store b-id', 'return b-id 0', 'store c-id', 'return c-id 1']),
+        (lambda routing: chord(
+            [signature('header', options={'task_id': 'header-task-id'})],
+            signature('body', options={'task_id': 'body-id', 'group_index': 2, **routing}),
+        ).set(task_id='header-id', **routing),
+         ['store body-id', 'return body-id 2']),
+        # A chord replacing a task with Task.replace() has its tasks frozen
+        # without the chord option: the body returns its own part.
+        (lambda routing: chain(
+            signature('first', options={'task_id': 'first-id'}),
+            signature('last', options={'task_id': 'chain-id'}),
+        ).set(task_id='chain-id', group_index=0, **routing),
+         ['return chain-id 0']),
+    ], ids=['chain_ending_in_a_group', 'chord', 'replaced_with_a_chord'])
+    def test_return_failed_chord_part_returns_the_tasks_in_the_callback(self, make_callback, expected):
+        # Each task that returns a part to the outer chord stores its failure
+        # first, as the outer chord joins the results of its parts. The
+        # caller has stored the failure of the callback itself.
+        outer = signature('outer', options={'task_id': 'outer-id'})
+        backend = Mock(app=self.app)
+        calls = []
+        backend.fail_from_current_stack.side_effect = lambda task_id, exc=None: calls.append(f'store {task_id}')
+
+        def return_part(request, state, exc):
+            assert (request.chord, request.group, state) == (outer, 'outer-header-id', states.FAILURE)
+            calls.append(f'return {request.id} {request.group_index}')
+        backend.on_chord_part_return.side_effect = return_part
+
+        callback = make_callback({'chord': outer, 'group_id': 'outer-header-id'})
+        _return_failed_chord_part(backend, callback, ValueError('inner header failed'))
+
+        assert calls == expected
 
     def test_handle_group_chord_error_stores_failures_before_revoke(self):
         # The revoke handler keeps a result that is already ready, so every
@@ -2038,7 +2250,10 @@ class test_KeyValueStoreBackend:
         self.b._cache[tasks[1]] = {'status': 'PENDING'}
         with pytest.raises(self.b.TimeoutError):
             list(self.b.get_many(tasks, timeout=0.1, interval=0.5))
-        assert sum(c.args[0] for c in sleep.call_args_list) == 0.1
+        # The sleep is the remaining budget less the (tiny, real) time the
+        # poll itself took, so it lands just under the timeout.
+        assert sum(c.args[0] for c in sleep.call_args_list) == pytest.approx(
+            0.1, abs=0.01)
 
     def test_get_many__timeout_zero_returns_results_that_are_ready(self):
         """A timeout of 0 still gets to return work that is already done."""
@@ -2104,7 +2319,114 @@ class test_KeyValueStoreBackend:
         got = dict(self.b.get_many(list(ids), timeout=0.5, interval=0.5))
 
         assert {id: state['result'] for id, state in got.items()} == ids
-        assert sleep.call_args_list == [call(0.5)]
+        # One sleep of (almost) the full interval: the poll itself took a
+        # tiny amount of real time, which now counts against the budget.
+        assert len(sleep.call_args_list) == 1
+        assert sleep.call_args_list[0].args[0] == pytest.approx(0.5, abs=0.01)
+
+    def test_get_many__slow_backend_counts_towards_timeout(self):
+        """A slow mget must count against the timeout, not just sleeps.
+
+        Each poll takes 0.5s with timeout=1 and interval=0.2: the second
+        poll pushes the elapsed time past the deadline, so the wait must
+        raise after exactly 2 polls, not after ~4s of polls plus sleeps
+        (#11111). The fake clock makes the poll count exact.
+        """
+        self.b._cache.clear()
+        tasks = [uuid() for _ in range(4)]
+        polls = []
+
+        def slow_mget(keys):
+            polls.append(1)
+            time.sleep(0.5)
+            return [None for _ in keys]
+
+        self.b.mget = slow_mget
+        clock = FakeClock()
+        with patch('celery.backends.base.monotonic', clock.monotonic), \
+             patch('celery.backends.base.time.sleep', clock.sleep):
+            with pytest.raises(self.b.TimeoutError):
+                list(self.b.get_many(tasks, timeout=1, interval=0.2))
+        assert len(polls) == 2
+        assert clock.now == pytest.approx(1.2)
+
+    def test_get_many__slow_on_interval_counts_towards_timeout(self):
+        """A slow on_interval callback must count against the timeout.
+
+        Each iteration's callback takes 0.5s with timeout=1 and
+        interval=0.2: the second callback pushes the elapsed time past
+        the deadline, so the wait must raise after exactly 2 callbacks,
+        not after ~4s of callbacks plus sleeps (#11111).
+        """
+        self.b._cache.clear()
+        tasks = [uuid() for _ in range(4)]
+
+        def slow_mget(keys):
+            return [None for _ in keys]
+
+        def slow_interval():
+            time.sleep(0.5)
+
+        callback = Mock(side_effect=slow_interval)
+        self.b.mget = slow_mget
+        clock = FakeClock()
+        with patch('celery.backends.base.monotonic', clock.monotonic), \
+             patch('celery.backends.base.time.sleep', clock.sleep):
+            with pytest.raises(self.b.TimeoutError):
+                list(self.b.get_many(tasks, timeout=1, interval=0.2,
+                                     on_interval=callback))
+        assert callback.call_count == 2
+        assert clock.now == pytest.approx(1.2)
+
+    def test_get_many__slow_final_poll_returns_results_instead_of_timing_out(self):
+        """A final poll that returns everything wins over the deadline (#11111).
+
+        The single poll takes 0.6s with timeout=0.5 but returns all four
+        results, so get_many must hand them back instead of raising
+        TimeoutError: with no ids left there is nothing left to time out
+        on, and list(get_many(...)) would otherwise lose the completed
+        results to the raise.
+        """
+        self.b._cache.clear()
+        ids = {uuid(): i for i in range(4)}
+        polls = []
+        orig_mget = self.b.mget
+
+        def slow_mget(keys):
+            polls.append(1)
+            time.sleep(0.6)
+            for task_id, i in ids.items():
+                self.b.mark_as_done(task_id, i)
+            return orig_mget(keys)
+
+        self.b.mget = slow_mget
+        clock = FakeClock()
+        with patch('celery.backends.base.monotonic', clock.monotonic), \
+             patch('celery.backends.base.time.sleep', clock.sleep):
+            got = dict(self.b.get_many(list(ids), timeout=0.5, interval=0.2))
+        assert {id: state['result'] for id, state in got.items()} == ids
+        assert len(polls) == 1
+        assert clock.now == pytest.approx(0.6)
+
+    def test_get_many__timeout_none_does_not_raise(self):
+        """A timeout of None must not raise at the deadline checks (#11111).
+
+        With no deadline, both timeout checks must short-circuit instead
+        of raising: the ids stay pending so the loop reaches the checks
+        instead of breaking early on `if not ids`, and max_iterations=1
+        ends the loop without sleeping.
+        """
+        self.b._cache.clear()
+        ids = [uuid() for _ in range(4)]
+
+        # Keep ids pending so the loop doesn't break early on `if not ids`.
+        self.b.mget = Mock(return_value=[None for _ in ids])
+
+        # max_iterations=1 closes the loop without hitting the sleep.
+        got = list(self.b.get_many(ids, timeout=None, interval=0.2,
+                                   max_iterations=1))
+
+        assert got == []
 
     def test_get_many_passes_ready_states(self):
         tasks_length = 10
@@ -2142,11 +2464,13 @@ class test_KeyValueStoreBackend:
     def test_chord_part_return_restore_raises(self, maybe_signature,
                                               GroupResult):
         self.b.implements_incr = True
+        self.b.incr = Mock(return_value=1)
         GroupResult.restore.side_effect = KeyError()
         self.b.chord_error_from_stack = Mock()
         callback = Mock(name='callback')
         request = Mock(name='request')
         request.group = 'gid'
+        request.chord = {}
         maybe_signature.return_value = callback
         self.b.on_chord_part_return(request, states.SUCCESS, 10)
         self.b.chord_error_from_stack.assert_called_with(
@@ -2158,16 +2482,106 @@ class test_KeyValueStoreBackend:
     def test_chord_part_return_restore_empty(self, maybe_signature,
                                              GroupResult):
         self.b.implements_incr = True
+        self.b.incr = Mock(return_value=1)
         GroupResult.restore.return_value = None
         self.b.chord_error_from_stack = Mock()
         callback = Mock(name='callback')
         request = Mock(name='request')
         request.group = 'gid'
+        request.chord = {}
         maybe_signature.return_value = callback
         self.b.on_chord_part_return(request, states.SUCCESS, 10)
         self.b.chord_error_from_stack.assert_called_with(
             callback, ANY,
         )
+
+    @patch('celery.backends.base.GroupResult')
+    def test_chord_part_return_sized_skips_restore_until_last(self, GroupResult):
+        # #11045: with the size in the request, only the part completing
+        # the chord restores the group, not every part.
+        self.b.implements_incr = self.b.implements_add = True
+        self.b._chord_keys_exist = Mock(return_value=[False])
+        self.b._chord_part_returns = Mock(return_value=True)
+        self.b.incr = Mock(side_effect=[1, 2])
+        self.b.expire = Mock()
+        self.b.chord_error_from_stack = Mock()
+        request = Mock(name='request')
+        request.group = 'gid'
+        request.id = 'tid'
+        request.chord = {'chord_size': 3}
+
+        self.b.on_chord_part_return(request, states.SUCCESS, 10)
+        self.b.on_chord_part_return(request, states.SUCCESS, 10)
+
+        GroupResult.restore.assert_not_called()
+        self.b.chord_error_from_stack.assert_not_called()
+        self.b.expire.assert_has_calls([
+            call(self.b.get_key_for_chord('gid'), self.b.chord_expires),
+            call(self.b.get_key_for_group('gid'),
+                 self.b._chord_result_expires),
+            call(self.b.get_key_for_task('tid'),
+                 self.b._chord_result_expires),
+        ] * 2)
+
+    @patch('celery.backends.base.GroupResult')
+    @patch('celery.backends.base.maybe_signature')
+    def test_chord_part_return_sized_last_part_restores(self, maybe_signature,
+                                                        GroupResult):
+        self.b.implements_incr = self.b.implements_add = True
+        self.b._chord_keys_exist = Mock(return_value=[False])
+        self.b._chord_part_returns = Mock(return_value=True)
+        self.b._claim_chord = Mock(return_value=True)
+        self.b.incr = Mock(return_value=3)
+        GroupResult.restore.return_value = None
+        self.b.chord_error_from_stack = Mock()
+        callback = maybe_signature.return_value = Mock(name='callback')
+        request = Mock(name='request')
+        request.group = 'gid'
+        request.chord = {'chord_size': 3}
+
+        self.b.on_chord_part_return(request, states.SUCCESS, 10)
+
+        GroupResult.restore.assert_called_once_with('gid', backend=self.b)
+        self.b.chord_error_from_stack.assert_called_once_with(callback, ANY)
+
+    @patch('celery.backends.base.GroupResult')
+    @patch('celery.backends.base.maybe_signature')
+    def test_chord_part_return_sized_without_add_restores_first(
+            self, maybe_signature, GroupResult):
+        # Without implements_add there's no done key: as before, the group
+        # restored before counting stops a copy after the chord completed.
+        self.b.implements_incr = True
+        self.b.incr = Mock()
+        GroupResult.restore.return_value = None
+        self.b.chord_error_from_stack = Mock()
+        request = Mock(name='request')
+        request.group = 'gid'
+        request.chord = {'chord_size': 3}
+
+        self.b.on_chord_part_return(request, states.SUCCESS, 10)
+
+        GroupResult.restore.assert_called_once_with('gid', backend=self.b)
+        self.b.incr.assert_not_called()
+
+    @patch('celery.backends.base.GroupResult')
+    def test_chord_part_return_sized_copy_after_completion(self, GroupResult):
+        # The counter is gone once the chord completed: its done key stops
+        # a later copy of a header task before it counts.
+        self.b.implements_incr = self.b.implements_add = True
+        self.b._chord_keys_exist = Mock(return_value=[True])
+        self.b._chord_part_returns = Mock()
+        self.b.incr = Mock()
+        request = Mock(name='request')
+        request.group = 'gid'
+        request.chord = {'chord_size': 3}
+
+        self.b.on_chord_part_return(request, states.SUCCESS, 10)
+
+        self.b._chord_keys_exist.assert_called_once_with(
+            [self.b._get_key_for_chord_done('gid')])
+        self.b._chord_part_returns.assert_not_called()
+        self.b.incr.assert_not_called()
+        GroupResult.restore.assert_not_called()
 
     def test_filter_ready(self):
         self.b.decode_result = Mock()
@@ -2221,6 +2635,15 @@ class test_KeyValueStoreBackend:
             self.b.expire.assert_not_called()
             deps.delete.assert_called_with()
             deps.join_native.assert_called_with(propagate=True, timeout=3.0)
+
+    def test_chord_part_return_counted_too_many_times(self):
+        # Backends that can't record parts complete the chord only when the
+        # counter reaches its size.
+        with self._chord_part_context(self.b) as (task, deps, _):
+            self.b.incr.return_value = 11
+            task.request.id = 'task-id'
+            self.b.on_chord_part_return(task.request, 'SUCCESS', 10)
+            deps.join_native.assert_not_called()
 
     def test_chord_part_return_propagate_default(self):
         with self._chord_part_context(self.b) as (task, deps, _):

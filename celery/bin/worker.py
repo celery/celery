@@ -103,7 +103,7 @@ class Autoscale(ParamType):
         value = value.split(',')
 
         if len(value) > 2:
-            self.fail("Expected two comma separated integers or one integer."
+            self.fail("Expected two comma separated integers or one integer. "
                       f"Got {len(value)} instead.")
 
         if len(value) == 1:
@@ -115,8 +115,8 @@ class Autoscale(ParamType):
         try:
             return tuple(reversed(sorted(map(int, value))))
         except ValueError:
-            self.fail("Expected two comma separated integers."
-                      f"Got {value.join(',')} instead.")
+            self.fail("Expected two comma separated integers. "
+                      f"Got {','.join(value)} instead.")
 
 
 CELERY_BEAT = CeleryBeat()
