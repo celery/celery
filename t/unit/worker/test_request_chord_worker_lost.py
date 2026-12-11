@@ -9,6 +9,26 @@ from celery.exceptions import WorkerLostError
 from celery.worker.request import Request
 
 
+class _RedisLikeBackend:
+    """Minimal stand-in that opts into Redis-safe chord recovery."""
+
+    _chord_part_return_script = object()
+    max_retries = 3
+
+
+def _redis_like_backend(result=42):
+    backend = _RedisLikeBackend()
+    meta = {'status': states.SUCCESS, 'result': result}
+    backend._get_task_meta_for = Mock(return_value=meta)
+    # New signature: _ensure_retryable(fn, ..., task_id=...)
+    backend._ensure_retryable = Mock(return_value=meta)
+    backend.on_chord_part_return = Mock(name='on_chord_part_return')
+    backend.mark_as_failure = Mock(name='mark_as_failure')
+    backend.as_uri = Mock(return_value='redis://localhost')
+    return backend
+
+
+
 def _make_worker_lost_einfo():
     try:
         raise WorkerLostError('Worker exited prematurely: signal 9 (SIGKILL)')
@@ -44,14 +64,7 @@ def test_on_failure_worker_lost_after_success_runs_chord_part_return(app):
         body=body,
     )
     req.task.acks_late = True
-    req.task.backend = Mock()
-    req.task.backend.max_retries = 3
-    req.task.backend._ensure_retryable.return_value = {
-        'status': states.SUCCESS,
-        'result': 42,
-    }
-    # Pretend this is a Redis backend with idempotent chord counting.
-    req.task.backend._chord_part_return_script = object()
+    req.task.backend = _redis_like_backend(42)
 
     req.on_failure(_make_worker_lost_einfo())
 
@@ -155,12 +168,7 @@ def test_on_failure_worker_lost_counts_the_header_before_the_ack(app):
         body=((), {}, {'callbacks': None, 'errbacks': None, 'chain': None,
                        'chord': chord_callback}),
     )
-    req.task.backend = Mock()
-    req.task.backend.max_retries = 3
-    req.task.backend._ensure_retryable.return_value = {
-        'status': states.SUCCESS, 'result': 42,
-    }
-    req.task.backend._chord_part_return_script = object()
+    req.task.backend = _redis_like_backend(42)
     req.task.backend.on_chord_part_return = calls.part_return
 
     req.on_failure(_make_worker_lost_einfo())

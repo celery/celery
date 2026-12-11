@@ -821,7 +821,9 @@ class Request:
                 # header results before ack; a raised join leaves a late-ack
                 # message unacked for redelivery.
                 backend = self.task.backend
-                if hasattr(backend, '_chord_part_return_script'):
+                # Check the backend *class*: unittest.Mock makes hasattr()
+                # true for any name on the instance.
+                if getattr(type(backend), '_chord_part_return_script', None) is not None:
                     backend.on_chord_part_return(
                         self._context, states.SUCCESS, result,
                     )
