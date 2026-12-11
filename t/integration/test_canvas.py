@@ -22,10 +22,11 @@ from .tasks import (ExpectedException, StampOnReplace, add, add_chord_to_chord, 
                     add_replaced_with_chain, add_to_all, add_to_all_to_chord, build_chain_inside_task, collect_ids,
                     delayed_sum, delayed_sum_with_soft_guard, errback_new_style, errback_old_style, fail,
                     fail_replaced, identity, ids, mul, print_unicode, raise_error, redis_count, redis_echo,
-                    redis_echo_group_id, replace_with_chain, replace_with_chain_which_contains_a_group,
-                    replace_with_chain_which_raises, replace_with_empty_chain, replace_with_stamped_task, retry_once,
-                    return_exception, return_priority, return_request_eta, second_order_replace1, tsum,
-                    write_errback_to_file, write_to_file_and_return_int, xsum)
+                    redis_echo_group_id, redis_store_result, replace_with_chain,
+                    replace_with_chain_which_contains_a_group, replace_with_chain_which_raises,
+                    replace_with_empty_chain, replace_with_stamped_task, retry_once, return_exception,
+                    return_priority, return_request_eta, second_order_replace1, tsum, write_errback_to_file,
+                    write_to_file_and_return_int, xsum)
 
 TIMEOUT = 60
 
@@ -2189,27 +2190,40 @@ class test_chord:
     def test_reapplied_frozen_chord_gets_fresh_results(self, manager):
         """A reapplied frozen chord must not reuse the previous run's
         bookkeeping: each header task returns a run-unique value, so stale
-        results would show up as the first run's values again."""
+        results would show up as the first run's values again.
+
+        The body task id is frozen too, so its AsyncResult cannot be used
+        to tell the runs apart; the body records its input in redis instead.
+        """
         if not manager.app.conf.result_backend.startswith('redis'):
             pytest.skip('Requires redis result backend.')
 
         redis_connection = get_redis_connection()
-        redis_key = f'frozen-chord-results-{uuid.uuid4().hex}'
-        redis_connection.delete(redis_key)
+        redis_key = f'frozen-chord-count-{uuid.uuid4().hex}'
+        results_key = f'frozen-chord-results-{uuid.uuid4().hex}'
+        redis_connection.delete(redis_key, results_key)
         chord_sig = chord(
             group(redis_count.si(redis_key), redis_count.si(redis_key)),
-            identity.s(),
+            redis_store_result.s(redis_key=results_key),
         )
         chord_sig.freeze()
 
         try:
             first = chord_sig.apply_async()
-            assert sorted(first.get(timeout=TIMEOUT)) == [1, 2]
+            first.get(timeout=TIMEOUT)
+            await_redis_list_message_length(1, redis_key=results_key)
 
             second = chord_sig.apply_async()
-            assert sorted(second.get(timeout=TIMEOUT)) == [3, 4]
+            second.get(timeout=TIMEOUT)
+            await_redis_list_message_length(2, redis_key=results_key)
+
+            stored = [
+                json.loads(value)
+                for value in redis_connection.lrange(results_key, 0, -1)
+            ]
+            assert sorted(stored) == [[1, 2], [3, 4]]
         finally:
-            redis_connection.delete(redis_key)
+            redis_connection.delete(redis_key, results_key)
 
     def test_group_or_task_countdown_delays_header(self, manager):
         """countdown on group|task must delay header tasks (#7851)."""
