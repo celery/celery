@@ -856,6 +856,44 @@ class test_add_to_chord:
             self.adds.request.group, sig.freeze(), run_id='run-1',
         )
 
+    @patch('celery.Celery.backend', new=PropertyMock(name='backend'))
+    def test_add_to_chord_with_backend_lacking_run_id(self):
+        # A third-party backend overriding add_to_chord() without run_id
+        # keeps working: the kwarg is only passed when accepted.
+        calls = []
+        self.app.backend.add_to_chord = (
+            lambda chord_id, result: calls.append((chord_id, result)))
+        sig = self.add.s(2, 2)
+        sig.delay = Mock(name='sig.delay')
+        self.adds.request.group = uuid()
+        self.adds.request.id = uuid()
+        chord_sig = self.add.s()
+        chord_sig['chord_run'] = 'run-1'
+        self.adds.request.chord = chord_sig
+
+        res = self.adds.run(sig, True)
+        assert res == sig
+        assert len(calls) == 1
+        assert calls[0][0] == self.adds.request.group
+
+    @patch('celery.Celery.backend', new=PropertyMock(name='backend'))
+    def test_add_to_chord_kwargs_backend_gets_run_id(self):
+        calls = []
+
+        def add_to_chord(chord_id, result, **kwargs):
+            calls.append((chord_id, result, kwargs))
+        self.app.backend.add_to_chord = add_to_chord
+        sig = self.add.s(2, 2)
+        sig.delay = Mock(name='sig.delay')
+        self.adds.request.group = uuid()
+        self.adds.request.id = uuid()
+        chord_sig = self.add.s()
+        chord_sig['chord_run'] = 'run-1'
+        self.adds.request.chord = chord_sig
+
+        self.adds.run(sig, True)
+        assert calls[0][2] == {'run_id': 'run-1'}
+
 
 class test_Chord_task(ChordCase):
 
@@ -926,6 +964,33 @@ class test_Chord_task(ChordCase):
             canvas.chord(header, body).run(header, body, ())
             second = body['chord_run']
         assert first != second
+
+    @patch('celery.Celery.backend', new=PropertyMock(name='backend'))
+    def test_run__set_chord_size_with_backend_lacking_run_id(self):
+        # A third-party backend overriding set_chord_size() without run_id
+        # keeps working: the kwarg is only passed when accepted.
+        calls = []
+        self.app.backend.set_chord_size = (
+            lambda group_id, chord_size: calls.append((group_id, chord_size)))
+        Chord = self.app.tasks['celery.chord']
+        body = self.add.signature()
+        group1 = group(self.add.signature((i, i)) for i in range(4))
+        result = Chord(group1, body)
+        assert len(calls) == 1
+        assert calls[0] == (result.parent.id, 4)
+
+    @patch('celery.Celery.backend', new=PropertyMock(name='backend'))
+    def test_run__set_chord_size_kwargs_backend_gets_run_id(self):
+        calls = []
+
+        def set_chord_size(group_id, chord_size, **kwargs):
+            calls.append((group_id, chord_size, kwargs))
+        self.app.backend.set_chord_size = set_chord_size
+        Chord = self.app.tasks['celery.chord']
+        body = self.add.signature()
+        group1 = group(self.add.signature((i, i)) for i in range(4))
+        Chord(group1, body)
+        assert calls[0][2] == {'run_id': body['chord_run']}
 
     @patch('celery.Celery.backend', new=PropertyMock(name='backend'))
     def test_run__chord_run_survives_message_serialization(self):

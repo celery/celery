@@ -876,6 +876,8 @@ class RedisBackend(BaseKeyValueStoreBackend, AsyncBackendMixin):
         # A frozen chord reapplied under the same group id is a new run, so
         # its bookkeeping keys are scoped by the run id carried in the chord
         # body.  Messages without one (older versions) share the legacy keys.
+        # Keys abandoned by a failed or superseded run are left behind and
+        # expire on their own via chord_expires.
         if run_id:
             suffix = f'.{run_id}{suffix}'
         return self.get_key_for_group(group_id, suffix)
@@ -903,7 +905,10 @@ class RedisBackend(BaseKeyValueStoreBackend, AsyncBackendMixin):
         return self.ensure(set_key, (key, value))
 
     def set_chord_size(self, group_id, chord_size, run_id=None):
-        # Reapplying a frozen chord reuses its group id, but represents a new run.
+        # Reapplying a frozen chord reuses its group id, but is a new run
+        # with its own bookkeeping keys.  The legacy .c key is still
+        # cleared so an in-flight pre-upgrade chord on the same group id
+        # is not affected by the new run's claim.
         self.ensure(
             self.client.delete,
             (self._chord_key(group_id, '.c', run_id),),

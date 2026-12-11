@@ -3750,6 +3750,26 @@ class test_RedisBackend_chord_reapply(basetest_RedisBackend):
             self.b.on_chord_part_return(requests[1], states.SUCCESS, 'd')
             callback.delay.assert_called_once_with(['c', 'd'])
 
+    def test_legacy_chord_without_run_id_uses_unscoped_keys(self):
+        # A chord published by an older version has no chord_run in its
+        # chord embed: the worker must fall back to the legacy keys that
+        # set_chord_size() wrote without a run id.
+        with self.chord_run(2) as (gid, requests, callback):
+            # requests carry no chord embed at all here.
+            self.b.set_chord_size(gid, 2)
+            self.b.on_chord_part_return(requests[0], states.SUCCESS, 'old1')
+            self.b.on_chord_part_return(requests[1], states.SUCCESS, 'old2')
+            callback.delay.assert_called_once_with(['old1', 'old2'])
+            for suffix in ('.j', '.t', '.s', '.d'):
+                assert self.b.client.exists(
+                    self.b.get_key_for_group(gid, suffix)) == 0
+            assert self.b.client.get(
+                self.b.get_key_for_group(gid, '.c')) == b'done'
+            # Nothing was written under run-scoped keys.
+            for suffix in ('.j', '.t', '.s', '.d', '.c'):
+                assert self.b.client.exists(
+                    self.b._chord_key(gid, suffix, 'run-x')) == 0
+
 
 class test_RedisBackend_chords_complex(basetest_RedisBackend):
     @pytest.fixture(scope="function", autouse=True)

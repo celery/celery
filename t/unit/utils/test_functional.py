@@ -716,6 +716,8 @@ class test_fun_accepts_kwarg:
         ('run_id', lambda *args: 1),
         ('run_id', StarArgsCallable()),
         ('run_id', ArgsCallable()),
+        # Positional-only parameters cannot be passed by keyword.
+        ('run_id', lambda run_id=None, /: 1),
     ])
     def test_rejects(self, name, fun):
         assert not fun_accepts_kwarg(name, fun)
