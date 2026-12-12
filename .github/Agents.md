@@ -128,5 +128,5 @@ The policy also says: "Abuse of AI tools will lead to a temporary ban without pr
 
 - [Anti AI Spam Policy](https://github.com/celery/celery/discussions/10932)
 - [Contributing guide](https://docs.celeryq.dev/en/main/contributing.html), including "Reporting Bugs"
-- [What reviewers check](.github/copilot-instructions.md): docs versioning, scope, backward compatibility, and tests.
-- [Security policy](SECURITY.md): never report a vulnerability in public.
+- [What reviewers check](copilot-instructions.md): docs versioning, scope, backward compatibility, and tests.
+- [Security policy](../SECURITY.md): never report a vulnerability in public.
