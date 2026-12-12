@@ -1,4 +1,5 @@
 import pickle
+from datetime import datetime
 from decimal import Decimal
 from itertools import count
 from random import shuffle
@@ -224,6 +225,19 @@ class test_Worker:
             worker.event(None, time() + (HEARTBEAT_DRIFT_MAX * 2), time())
             warn.assert_called()
             assert 'Substantial drift' in warn.call_args[0][0]
+
+    def test_drift_warning_labels_orig_and_recv(self):
+        # the message reads "[orig: %s recv: %s]": orig is the timestamp the
+        # worker sent, recv is when this process received the event.
+        worker = Worker(hostname='drift-labels@host')
+        sent = 1_000_000.0
+        received = sent + HEARTBEAT_DRIFT_MAX * 2
+        with patch('celery.events.state.warn') as warn:
+            worker.event(None, sent, received)
+        args = warn.call_args[0]
+        assert '[orig: %s recv: %s]' in args[0]
+        assert args[3:] == (datetime.fromtimestamp(sent),
+                            datetime.fromtimestamp(received))
 
     def test_updates_heartbeat(self):
         worker = Worker(hostname='foo')
@@ -611,6 +625,27 @@ class test_State:
         r = ev_snapshot(State())
         r.play()
         assert len(list(r.state.alive_workers())) == 3
+
+    def test_task_event_updates_worker_heartbeat_with_local_received(self):
+        s = State()
+        # A worker whose clock is behind the receiver's still just sent an
+        # event, so the heartbeat recorded for it is the time the event was
+        # received here, and the worker is alive.
+        timestamp, local_received = time() - 600, time()
+        with patch('celery.events.state.warn'):
+            s.event({
+                'type': 'task-received',
+                'uuid': uuid(),
+                'name': 'task1',
+                'hostname': 'utest1',
+                'clock': 1,
+                'timestamp': timestamp,
+                'local_received': local_received,
+            })
+        worker = s.workers['utest1']
+        assert worker.heartbeats == [local_received]
+        assert worker.alive
+        assert list(s.alive_workers()) == [worker]
 
     def test_tasks_by_worker(self):
         r = ev_snapshot(State())
