@@ -1,13 +1,16 @@
 import os
-from unittest.mock import Mock, patch
+import signal
+from unittest.mock import Mock, call, patch
 
 import click
 import pytest
 from click.testing import CliRunner
 
 from celery.app.log import Logging
-from celery.bin.celery import celery
+from celery.app.utils import find_app
+from celery.bin.celery import _exit_on_early_sigterm, _install_early_sigterm_handler, celery
 from celery.bin.worker import AUTOSCALE, _concurrency_value
+from celery.platforms import EX_OK
 from celery.worker.consumer.tasks import Tasks
 
 
@@ -203,3 +206,74 @@ def test_cli_autoscale_non_integer_is_a_usage_error(isolated_cli_runner: CliRunn
     )
     assert res.exit_code == 2, (res, res.stdout)
     assert "Got 1,x instead." in res.output
+
+
+def test_early_sigterm_handler_installed_when_sig_dfl(monkeypatch):
+    if not hasattr(signal, "SIGTERM"):
+        pytest.skip("SIGTERM not available on this platform")
+
+    monkeypatch.setattr(signal, "getsignal", lambda sig: signal.SIG_DFL)
+    with patch('celery.bin.celery.platforms.signals') as signals:
+        _install_early_sigterm_handler()
+
+    signals.__setitem__.assert_called_once_with('TERM', _exit_on_early_sigterm)
+
+
+def test_early_sigterm_handler_preserves_custom_handler(monkeypatch):
+    if not hasattr(signal, "SIGTERM"):
+        pytest.skip("SIGTERM not available on this platform")
+
+    def custom(signum, frame):
+        return None
+
+    monkeypatch.setattr(signal, "getsignal", lambda sig: custom)
+    with patch('celery.bin.celery.platforms.signals') as signals:
+        _install_early_sigterm_handler()
+
+    signals.__setitem__.assert_not_called()
+
+
+def test_exit_on_early_sigterm_is_a_clean_exit():
+    with pytest.raises(SystemExit) as exc_info:
+        _exit_on_early_sigterm(signal.SIGTERM, None)
+    assert exc_info.value.code == EX_OK
+
+
+def test_cli_worker_handles_sigterm_while_loading_app(isolated_cli_runner: CliRunner, monkeypatch):
+    if not hasattr(signal, "SIGTERM"):
+        pytest.skip("SIGTERM not available on this platform")
+
+    Logging._setup = True
+    handlers_at_app_load = []
+    monkeypatch.setattr(signal, "getsignal", lambda sig: signal.SIG_DFL)
+
+    with patch('celery.bin.celery.platforms.signals') as signals:
+        def recording_find_app(name):
+            handlers_at_app_load.extend(signals.__setitem__.call_args_list)
+            return find_app(name)
+
+        with patch('celery.bin.celery.find_app', side_effect=recording_find_app), \
+                patch('celery.bin.worker.worker.callback'):
+            res = isolated_cli_runner.invoke(
+                celery,
+                ["-A", "t.unit.bin.proj.app", "worker", "--pool", "solo"],
+                catch_exceptions=False,
+            )
+    assert res.exit_code == 0, (res, res.stdout)
+    assert handlers_at_app_load == [call('TERM', _exit_on_early_sigterm)]
+
+
+def test_cli_other_commands_keep_default_sigterm(isolated_cli_runner: CliRunner, monkeypatch):
+    if not hasattr(signal, "SIGTERM"):
+        pytest.skip("SIGTERM not available on this platform")
+
+    monkeypatch.setattr(signal, "getsignal", lambda sig: signal.SIG_DFL)
+    with patch('celery.bin.celery.platforms.signals') as signals, \
+            patch('celery.bin.events.events.callback'):
+        res = isolated_cli_runner.invoke(
+            celery,
+            ["-A", "t.unit.bin.proj.app", "events"],
+            catch_exceptions=False,
+        )
+    assert res.exit_code == 0, (res, res.stdout)
+    signals.__setitem__.assert_not_called()
