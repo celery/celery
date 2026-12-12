@@ -199,6 +199,17 @@ class test_default_strategy_proto2:
         else:
             raise ValueError("Expected message not in captured log records")
 
+    @pytest.mark.parametrize('method', ['map', 'starmap'])
+    def test_received_log_shows_mapped_task_without_renaming_request(self, method, caplog):
+        caplog.set_level(logging.INFO, logger="celery.worker.strategy")
+        sig = getattr(self.add, method)([(1, 2)])
+        with self._context(sig) as C:
+            C()
+            req = C.get_request()
+            assert f'Task {self.add.name}.{method}[{req.id}] received' in caplog.messages
+            assert C.event_sent().kwargs['name'] == sig.task
+            assert req.info()['name'] == req.info()['type'] == sig.task
+
     def test_log_eta_task_received(self, caplog):
         caplog.set_level(logging.INFO, logger="celery.worker.strategy")
         with self._context(self.add.s(2, 2).set(countdown=10)) as C:
