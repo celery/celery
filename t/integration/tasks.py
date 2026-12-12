@@ -697,3 +697,9 @@ def task_with_declared_time_limits(self):
         'time_limit': self.request.time_limit,
         'soft_time_limit': self.request.soft_time_limit,
     }
+
+
+@shared_task(rate_limit='20/s')
+def rate_limited_identity(x):
+    """Return the argument, at most 20 times a second for each worker."""
+    return x

@@ -3857,6 +3857,10 @@ acknowledgment when reserving one task at a time, read
 
 .. versionadded:: 5.6
 
+.. versionchanged:: 5.8
+
+    Rate-limited tasks waiting for their turn also count towards this limit.
+
 Default: No limit (None).
 
 The maximum number of ETA/countdown tasks that a worker can hold in memory at once.
@@ -3867,6 +3871,9 @@ This setting helps prevent memory exhaustion when a queue contains a large numbe
 of tasks with ETA/countdown values, as these tasks are held in memory until their
 execution time. Without this limit, workers may fetch thousands of ETA tasks into
 memory, potentially causing out-of-memory issues.
+
+Rate-limited tasks waiting for their turn are held the same way and count
+towards this limit (see :attr:`~@Task.rate_limit`).
 
 .. note::
 
