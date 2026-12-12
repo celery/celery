@@ -2623,10 +2623,13 @@ class test_chord:
         failed_task_result = AsyncResult(failed_task_id)
         original_group_id = failed_task_result._get_task_meta()['group_id']
 
-        # Use group ID to get preserved group result.
+        # Use group ID to get preserved group result.  Chord bookkeeping
+        # keys are scoped by the chord's run id, so locate this run's join
+        # key by pattern instead of building the legacy key directly.
         backend = fail.app.backend
-        j_key = backend.get_key_for_group(original_group_id, '.j')
         redis_connection = get_redis_connection()
+        (j_key,) = redis_connection.keys(
+            backend.get_key_for_group(original_group_id, '.*.j'))
         # The redis key is either a list or a zset (a redis sorted set) depending on configuration
         if manager.app.conf.result_backend_transport_options.get(
             'result_chord_ordered', True
