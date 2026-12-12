@@ -54,13 +54,16 @@ def add_autoretry_behaviour(task, **options):
                             maximum=retry_backoff_max,
                             full_jitter=retry_jitter)
                 # Override max_retries
-                if hasattr(task, 'override_max_retries'):
-                    retry_kwargs_for_attempt['max_retries'] = getattr(
-                        task, 'override_max_retries', task.max_retries)
+                override_max_retries = getattr(
+                    task, 'override_max_retries', None)
+                if override_max_retries is not None:
+                    retry_kwargs_for_attempt['max_retries'] = \
+                        override_max_retries
                 ret = task.retry(exc=exc, **retry_kwargs_for_attempt)
-                # Stop propagation
-                if hasattr(task, 'override_max_retries'):
-                    delattr(task, 'override_max_retries')
                 raise ret
+            finally:
+                # Both manual and automatic retries can set the override,
+                # even when retry() returns instead of raising Retry.
+                task.__dict__.pop('override_max_retries', None)
 
         task._orig_run, task.run = task.run, run
