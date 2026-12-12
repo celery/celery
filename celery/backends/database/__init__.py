@@ -77,6 +77,13 @@ class DatabaseBackend(BaseBackend):
         if not conf.value_set_for('result_backend_max_retries') or self.max_retries is None:
             self.max_retries = 3
 
+        # SQLAlchemy serves operations from an engine connection pool
+        # with a session per operation, so one backend instance can
+        # safely be shared between threads and greenlets.  Share it
+        # by default (see #7960) unless the setting was set explicitly.
+        if not conf.value_set_for('result_backend_thread_safe'):
+            self.thread_safe = True
+
         if self.extended_result:
             self.task_cls = TaskExtended
 
