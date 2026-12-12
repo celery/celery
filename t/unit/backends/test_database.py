@@ -5,6 +5,7 @@ from pickle import dumps, loads
 from unittest.mock import Mock, patch
 
 import pytest
+from freezegun import freeze_time
 from kombu.utils.encoding import ensure_bytes
 
 from celery import states, uuid
@@ -959,6 +960,39 @@ class test_DatabaseBackend:
         assert meta['status'] == states.SUCCESS
         assert meta['result'] == 42
 
+    @pytest.mark.parametrize('enable_utc', [True, False])
+    @pytest.mark.parametrize('result_extended', [False, True])
+    def test_store_result_update_stores_utc_date_done(self, enable_utc, result_extended):
+        self.app.conf.update(timezone='America/New_York', enable_utc=enable_utc, result_extended=result_extended)
+        tb = DatabaseBackend(self.uri, app=self.app)
+        tid = uuid()
+        started_at = datetime(2026, 1, 1, 12, tzinfo=timezone.utc)
+        completed_at = started_at + timedelta(minutes=5)
+
+        with freeze_time(started_at) as clock:
+            tb.mark_as_started(tid)
+            assert tb.get_task_meta(tid, cache=False)['status'] == states.STARTED
+            clock.move_to(completed_at)
+            tb.mark_as_done(tid, 42)
+
+        meta = tb.get_task_meta(tid, cache=False)
+        assert meta['status'] == states.SUCCESS
+        assert meta['date_done'] == completed_at.replace(tzinfo=None)
+
+    def test_store_result_update_preserves_naive_date_done(self, monkeypatch):
+        self.app.conf.update(timezone='America/New_York', enable_utc=False)
+        tb = DatabaseBackend(self.uri, app=self.app)
+        tid = uuid()
+        naive_done = datetime(2026, 1, 1, 7, 5, 0)
+        monkeypatch.setattr(self.app, 'now', lambda: naive_done)
+
+        tb.mark_as_done(tid, 42)
+
+        meta = tb.get_task_meta(tid, cache=False)
+        assert meta['status'] == states.SUCCESS
+        assert meta['date_done'] == naive_done
+        assert meta['date_done'].tzinfo is None
+
     def start_while_other_run_succeeds(self, tb, tid, on_locked_read):
         # A second run starts just as the first one saves its SUCCESS
         query_task = tb._query_task
@@ -1110,6 +1144,73 @@ class test_DatabaseBackend:
         finally:
             self.app.conf.timezone = original_timezone
             self.app.conf.result_expires = original_expires
+
+    @pytest.mark.parametrize('enable_utc', [True, False])
+    def test_cleanup_keeps_fresh_result_in_timezone_west_of_utc(self, enable_utc):
+        self.app.conf.update(timezone='America/New_York', enable_utc=enable_utc, result_expires=3600)
+        tb = DatabaseBackend(self.uri, app=self.app)
+        tid = uuid()
+        completed_at = datetime(2026, 1, 1, 12, tzinfo=timezone.utc)
+
+        # Let the INSERT default and the result update sample different times.
+        with freeze_time(completed_at, ignore=['celery.backends.database.models']) as clock:
+            tb.mark_as_done(tid, 42)
+            clock.tick(timedelta(seconds=1))
+            tb.cleanup()
+
+        assert tb.get_task_meta(tid, cache=False)['status'] == states.SUCCESS
+
+    @pytest.mark.parametrize('enable_utc', [True, False])
+    def test_cleanup_expires_result_on_time_in_timezone_east_of_utc(self, enable_utc):
+        self.app.conf.update(timezone='Asia/Tokyo', enable_utc=enable_utc, result_expires=3600)
+        tb = DatabaseBackend(self.uri, app=self.app)
+        tid = uuid()
+        completed_at = datetime(2026, 1, 1, 12, tzinfo=timezone.utc)
+
+        with freeze_time(completed_at, ignore=['celery.backends.database.models']) as clock:
+            tb.mark_as_done(tid, 42)
+            clock.tick(timedelta(seconds=3599))
+            tb.cleanup()
+            meta = tb.get_task_meta(tid, cache=False)
+            assert meta['status'] == states.SUCCESS
+
+            clock.tick(timedelta(seconds=2))
+            tb.cleanup()
+            assert tb.get_task_meta(tid, cache=False)['status'] == states.PENDING
+
+        assert meta['date_done'] == completed_at.replace(tzinfo=None)
+
+    @pytest.mark.parametrize('tz', ['America/New_York', 'Asia/Tokyo'])
+    def test_only_naive_datetimes_reach_the_database(self, tz):
+        # A database converts an aware value to its own time zone before it
+        # compares it with, or stores it in, the naive date_done column. On
+        # PostgreSQL with a server time zone other than UTC that shifts the
+        # cleanup cutoff and the group's date_done by the server's offset.
+        from sqlalchemy import event
+        from sqlalchemy.engine import Engine
+
+        self.app.conf.update(timezone=tz, result_expires=3600)
+        tb = DatabaseBackend(self.uri, app=self.app)
+        gid = uuid()
+        seen = []
+
+        def record(conn, cursor, statement, parameters, context, executemany):
+            # compiled_parameters holds the values before the dialect turns
+            # them into what its driver wants (strings, on SQLite).
+            for row in context.compiled_parameters:
+                seen.extend(v for v in row.values() if isinstance(v, datetime))
+
+        event.listen(Engine, 'after_cursor_execute', record)
+        try:
+            tb.mark_as_done(uuid(), 42)
+            tb.save_group(gid, self.app.GroupResult(gid, []))
+            tb.cleanup()
+        finally:
+            event.remove(Engine, 'after_cursor_execute', record)
+
+        # Task insert and update, group insert, and one cutoff per table.
+        assert len(seen) == 5
+        assert [value for value in seen if value.tzinfo is not None] == []
 
     def test_Task__repr__(self):
         assert 'foo' in repr(Task('foo'))
