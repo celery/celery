@@ -8,12 +8,13 @@ import errno
 import logging
 import os
 import warnings
-from collections import defaultdict
+from collections import defaultdict, deque
 from time import sleep
 
 from billiard.common import restart_state
 from billiard.exceptions import RestartFreqExceeded
 from kombu.asynchronous.semaphore import DummyLock
+from kombu.common import ignore_errors
 from kombu.exceptions import ContentDisallowed, DecodeError
 from kombu.utils.compat import _detect_environment
 from kombu.utils.encoding import safe_repr
@@ -29,10 +30,11 @@ from celery.utils.log import get_logger
 from celery.utils.nodenames import gethostname
 from celery.utils.objects import Bunch
 from celery.utils.text import truncate
+from celery.utils.threads import bound_open_broker_sockets
 from celery.utils.time import humanize_seconds, rate
 from celery.worker import loops
-from celery.worker.state import (active_requests, maybe_shutdown, requests, reserved_requests, successful_requests,
-                                 task_reserved)
+from celery.worker.state import (active_requests, maybe_shutdown, requests, reserved_requests, scheduled_requests,
+                                 successful_requests, task_reserved)
 
 __all__ = ('Consumer', 'Evloop', 'dump_body')
 
@@ -60,6 +62,11 @@ consumer: Cannot connect to %s: %s.
 CONNECTION_FAILOVER = """\
 Will retry using next failover.\
 """
+
+#: Timeout (seconds) passed to ``connection.collect()`` when cleaning up
+#: a broken broker connection.  Prevents the cleanup path from blocking
+#: indefinitely on a dead socket (see :issue:`9705`).
+COLLECT_SOCKET_TIMEOUT = 5.0
 
 UNKNOWN_FORMAT = """\
 Received and deleted unknown message.  Wrong destination?!?
@@ -152,6 +159,14 @@ class Consumer:
     #: as sending heartbeats.
     timer = None
 
+    #: Entries on the event loop timer before the consumer last started
+    #: connecting to the broker.
+    timer_entries_before_start = None
+
+    #: Entries the event loop registered on its timer for the current
+    #: connection, or :const:`None` if it has not registered them yet.
+    timer_entries_registered = None
+
     restart_count = -1  # first start is the same as a restart
 
     #: This flag will be turned off after the first failed
@@ -203,6 +218,9 @@ class Consumer:
 
         self._does_info = logger.isEnabledFor(logging.INFO)
         self._limit_order = 0
+        #: ``(token, timer entry)`` of the pending timer of each rate limit
+        #: bucket that waits for tokens.
+        self._limit_timers = {}
         self.on_task_request = on_task_request
         self.on_task_message = set()
         self.amqheartbeat_rate = self.app.conf.broker_heartbeat_checkrate
@@ -210,6 +228,12 @@ class Consumer:
         self.initial_prefetch_count = initial_prefetch_count
         self.prefetch_multiplier = prefetch_multiplier
         self._maximum_prefetch_restored = True
+        # Effective QoS mode, recorded by the Tasks bootstep once the
+        # connection is established. ``None`` means "unknown" and preserves
+        # legacy behavior; ``False`` indicates per-consumer QoS (e.g. quorum
+        # queues) where ``basic.qos`` updates do not propagate to already
+        # running consumers. See ``on_connection_error_after_connected``.
+        self.qos_global = None
 
         # this contains a tokenbucket for each task type by name, used for
         # rate limits, or None if rate limits are disabled for that task.
@@ -224,6 +248,10 @@ class Consumer:
         else:
             self.amqheartbeat = 0
 
+        # Reused for every buffered event, so that the hub's ready set
+        # holds at most one pending flush.
+        self._flush_events_promise = promise(self._flush_events)
+
         if not hasattr(self, 'loop'):
             self.loop = loops.asynloop if hub else loops.synloop
 
@@ -233,7 +261,7 @@ class Consumer:
             # connect again.
             self.app.conf.broker_connection_timeout = None
 
-        self._pending_operations = []
+        self._pending_operations = deque()
 
         self.steps = []
         self.blueprint = self.Blueprint(
@@ -243,17 +271,45 @@ class Consumer:
         self.blueprint.apply(self, **dict(worker_options or {}, **kwargs))
 
     def call_soon(self, p, *args, **kwargs):
+        """Schedule a callback.
+
+        Callback ordering is not guaranteed across pool implementations.
+        """
         p = ppartial(p, *args, **kwargs)
         if self.hub:
             return self.hub.call_soon(p)
         self._pending_operations.append(p)
         return p
 
+    def call_soon_ack(self, p, *args, **kwargs):
+        """Execute ack/reject callback immediately, bypassing _pending_operations.
+
+        In synloop (gevent/eventlet) workers, the standard call_soon defers
+        callbacks to _pending_operations, which are only drained at the top
+        of the next synloop iteration — after drain_events() returns.  With
+        acks_late and prefetch_multiplier=1 this means the broker cannot
+        deliver the next message until an unrelated AMQP frame arrives,
+        adding 50-400 ms of latency between every pair of tasks.
+
+        This method is intentionally scoped to ack/reject callbacks, which
+        only write an AMQP basic.ack/basic.reject frame to the broker socket.
+        Other call_soon users (e.g. remote-control commands from gPidbox)
+        continue to use deferred execution to preserve greenlet-safety.
+        """
+        p = ppartial(p, *args, **kwargs)
+        if self.hub:
+            return self.hub.call_soon(p)
+        try:
+            p()
+        except Exception as exc:  # pylint: disable=broad-except
+            logger.exception('call_soon_ack immediate exec failed: %r', exc)
+        return p
+
     def perform_pending_operations(self):
         if not self.hub:
             while self._pending_operations:
                 try:
-                    self._pending_operations.pop()()
+                    self._pending_operations.popleft()()
                 except Exception as exc:  # pylint: disable=broad-except
                     logger.exception('Pending callback raised: %r', exc)
 
@@ -309,14 +365,34 @@ class Consumer:
                 # requeue to head, keep the order.
                 bucket.contents.appendleft((request, tokens))
 
-                pri = self._limit_order = (self._limit_order + 1) % 10
-                hold = bucket.expected_time(tokens)
-                self.timer.call_after(
-                    hold, self._schedule_bucket_request, (bucket,),
-                    priority=pri,
-                )
+                # One timer for each bucket is enough: when it fires, it
+                # moves the requests that have tokens and arms the next
+                # timer.  A timer for each request that arrives while the
+                # bucket waits would start a chain of timers that lives
+                # until the bucket is empty, so on a busy queue the number
+                # of timers would grow with the number of requests.
+                if bucket not in self._limit_timers:
+                    pri = self._limit_order = (self._limit_order + 1) % 10
+                    hold = bucket.expected_time(tokens)
+                    token = object()
+                    entry = self.timer.call_after(
+                        hold, self._on_bucket_wakeup, (bucket, token),
+                        priority=pri,
+                    )
+                    self._limit_timers[bucket] = (token, entry)
                 # no tokens, break
                 break
+
+    def _on_bucket_wakeup(self, bucket, token):
+        armed = self._limit_timers.get(bucket)
+        if armed is None or armed[0] is not token:
+            # This timer is no longer the timer of the bucket: on_close()
+            # cancelled it, or a timer thread and the consumer both armed a
+            # timer at the same time.  The current timer moves the requests,
+            # so stop here, or two chains of timers would serve the bucket.
+            return
+        self._limit_timers.pop(bucket, None)
+        self._schedule_bucket_request(bucket)
 
     def _limit_task(self, request, bucket, tokens):
         bucket.add((request, tokens))
@@ -342,6 +418,13 @@ class Consumer:
                 recoverable_errors = (self.connection_errors + self.channel_errors)
             else:
                 recoverable_errors = self.connection_errors
+            if self.hub is not None:
+                # Entries added to the timer from here on, by connecting
+                # and starting the event loop, belong to this connection
+                # (see :func:`celery.worker.loops.asynloop`).
+                self.timer_entries_before_start = loops._timer_entries(
+                    self.hub.timer)
+                self.timer_entries_registered = None
             try:
                 blueprint.start(self)
             except recoverable_errors as exc:
@@ -368,7 +451,30 @@ class Consumer:
                     else:
                         self.on_connection_error_before_connected(exc)
                     self.on_close()
+                    self._cancel_connection_timer_entries()
                     blueprint.restart(self)
+
+    def _cancel_connection_timer_entries(self):
+        """Cancel the timer entries registered for the failed connection.
+
+        :func:`~celery.worker.loops.asynloop` records the entries it
+        registered for the connection.  If the connection failed before
+        that, e.g. in a bootstep that runs after the transport connected,
+        every entry added since the consumer started connecting belongs to
+        it: the event loop was not running, so nothing else added entries
+        in the meantime.  Without this, those entries would be part of the
+        next attempt's snapshot and never be cancelled.
+
+        Cancelling an entry twice is harmless, so this also runs after
+        :func:`~celery.worker.loops.asynloop` cancelled its own entries.
+        """
+        if self.hub is None or self.timer_entries_before_start is None:
+            return
+        entries = self.timer_entries_registered
+        if entries is None:
+            entries = (loops._timer_entries(self.hub.timer) -
+                       self.timer_entries_before_start)
+        loops._cancel_timer_entries(self.hub.timer, entries)
 
     def _get_connection_retry_type(self, is_connection_loss_on_startup):
         return ('broker_connection_retry_on_startup'
@@ -381,35 +487,80 @@ class Consumer:
               'Trying to reconnect...')
 
     def on_connection_error_after_connected(self, exc):
-        warn(CONNECTION_RETRY, exc_info=True)
+        # Keep the exception in the warning so default-level logs still say
+        # what went wrong, but leave the traceback for debug logging where
+        # application log handlers will not capture it.
+        warn('%s (%r)', CONNECTION_RETRY, exc)
+        debug('Connection error: %r', exc, exc_info=exc)
+        # Bound the sockets that are already open before cleanup reads from
+        # them; collect()'s socket_timeout only applies to new sockets.
+        bound_open_broker_sockets(self.connection, COLLECT_SOCKET_TIMEOUT)
         try:
-            self.connection.collect()
+            self.connection.collect(socket_timeout=COLLECT_SOCKET_TIMEOUT)
         except Exception:  # pylint: disable=broad-except
             pass
+
+        # Close the broken connection so the old socket is released
+        # before blueprint.restart() begins the reconnect cycle.
+        # We close here rather than in Connection.stop() because stop()
+        # also runs during graceful shutdown where the connection must
+        # stay open for in-flight task acks.
+        connection, self.connection = self.connection, None
+        if connection:
+            ignore_errors(connection, connection.close)
 
         if self.app.conf.worker_cancel_long_running_tasks_on_connection_loss:
             for request in tuple(active_requests):
                 if request.task.acks_late and not request.acknowledged:
                     warn(TERMINATING_TASK_ON_RESTART_AFTER_A_CONNECTION_LOSS,
                          request)
-                    request.cancel(self.pool)
+                    try:
+                        request.cancel(self.pool)
+                    except Exception:  # pylint: disable=broad-except
+                        warn("Failed to cancel active request %r after connection loss", request, exc_info=True)
         else:
-            warnings.warn(CANCEL_TASKS_BY_DEFAULT, CPendingDeprecationWarning)
+            warnings.warn(CANCEL_TASKS_BY_DEFAULT, CPendingDeprecationWarning, stacklevel=2)
 
         if self.app.conf.worker_enable_prefetch_count_reduction:
-            self.initial_prefetch_count = max(
-                self.prefetch_multiplier,
-                self.max_prefetch_count - len(tuple(active_requests)) * self.prefetch_multiplier
-            )
-
-            self._maximum_prefetch_restored = self.initial_prefetch_count == self.max_prefetch_count
-            if not self._maximum_prefetch_restored:
+            # Per-consumer QoS mode (quorum queues, apply_global=False) does
+            # not propagate ``basic.qos`` updates to already-running consumers
+            # so the gradual restoration step in
+            # ``_restore_prefetch_count_after_connection_restart`` is a no-op
+            # and the worker would stay stuck at the reduced count after one
+            # reconnect. Skip the reduction entirely in that mode. See #9512.
+            if self.qos_global is False:
+                # Also clear any reduced state left over from an earlier
+                # reconnect that took the legacy path (e.g. before
+                # ``Tasks.start()`` had a chance to record ``qos_global``).
+                # Without this reset the new consumer would be created with
+                # the stale reduced prefetch count.
+                self.initial_prefetch_count = self.max_prefetch_count
+                self._maximum_prefetch_restored = True
                 logger.info(
-                    f"Temporarily reducing the prefetch count to {self.initial_prefetch_count} to avoid "
-                    f"over-fetching since {len(tuple(active_requests))} tasks are currently being processed.\n"
-                    f"The prefetch count will be gradually restored to {self.max_prefetch_count} as the tasks "
-                    "complete processing."
+                    "Skipping prefetch count reduction after connection "
+                    "restart because per-consumer QoS (apply_global=False) "
+                    "is in effect and broker-side prefetch updates would "
+                    "not reach the running consumer."
                 )
+            else:
+                # Snapshot the active request count once so the reduction
+                # math and the log message agree, and to avoid the O(n)
+                # ``tuple(active_requests)`` allocation that was being
+                # used purely to call ``len()`` on a WeakSet.
+                active_count = len(active_requests)
+                self.initial_prefetch_count = max(
+                    self.prefetch_multiplier,
+                    self.max_prefetch_count - active_count * self.prefetch_multiplier
+                )
+
+                self._maximum_prefetch_restored = self.initial_prefetch_count == self.max_prefetch_count
+                if not self._maximum_prefetch_restored:
+                    logger.info(
+                        f"Temporarily reducing the prefetch count to {self.initial_prefetch_count} to avoid "
+                        f"over-fetching since {active_count} tasks are currently being processed.\n"
+                        f"The prefetch count will be gradually restored to {self.max_prefetch_count} as the tasks "
+                        "complete processing."
+                    )
 
     def register_with_event_loop(self, hub):
         self.blueprint.send_all(
@@ -459,10 +610,50 @@ class Consumer:
         for bucket in self.task_buckets.values():
             if bucket:
                 bucket.clear_pending()
-        for request_id in reserved_requests:
-            if request_id in requests:
-                del requests[request_id]
+        # The buckets are empty now, so their timers have nothing to do.
+        # Cancel them (asynloop only cancels the entries it registered for
+        # the connection, not these) and forget them, so that a bucket gets
+        # a timer again when a request waits for tokens on the next
+        # connection.
+        for _, entry in self._limit_timers.values():
+            if self.timer is not None:
+                try:
+                    self.timer.cancel(entry)
+                except Exception as exc:  # pylint: disable=broad-except
+                    logger.exception(
+                        'Error cancelling rate limit timer entry: %r', exc)
+        self._limit_timers.clear()
+        for r in tuple(reserved_requests):
+            if r not in active_requests:
+                requests.pop(r.id, None)
         reserved_requests.clear()
+        reserved_requests.update(tuple(active_requests))
+        # Scheduled (ETA/countdown) requests never became reserved, so they
+        # aren't covered by the cleanup above. Cancel their pending timer
+        # entries (through self.timer.cancel(), not entry.cancel()
+        # directly, since e.g. the Eventlet timer relies on that to catch
+        # GreenletExit) so the callback can't fire after we've torn down
+        # this connection (neither event loop cancels them: synloop's error
+        # path cancels nothing, and asynloop's only cancels the entries it
+        # registered for the connection, which doesn't include these), then
+        # drop our copies since the broker may redeliver these tasks to
+        # another worker on reconnect.
+        for r in tuple(scheduled_requests):
+            ref = r._eta_timer_entry
+            entry = ref() if ref is not None else None
+            if entry is not None and self.timer is not None:
+                try:
+                    self.timer.cancel(entry)
+                except Exception as exc:  # pylint: disable=broad-except
+                    logger.exception(
+                        'Error cancelling ETA timer entry: %r', exc)
+            # A request can be in both sets: with a threaded timer an ETA
+            # already in the past fires immediately, so task_reserved() may
+            # have run before the strategy registered the request as
+            # scheduled.  Never drop one that's reserved/running.
+            if r not in active_requests and r not in reserved_requests:
+                requests.pop(r.id, None)
+        scheduled_requests.clear()
         if self.pool and self.pool.flush:
             self.pool.flush()
 
@@ -518,7 +709,8 @@ class Consumer:
                         "The broker_connection_retry configuration setting will no longer determine\n"
                         "whether broker connection retries are made during startup in Celery 6.0 and above.\n"
                         "If you wish to refrain from retrying connections on startup,\n"
-                        "you should set broker_connection_retry_on_startup to False instead.")
+                        "you should set broker_connection_retry_on_startup to False instead."),
+                    stacklevel=2,
                 )
         else:
             if self.first_connection_attempt:
@@ -546,7 +738,7 @@ class Consumer:
 
     def on_send_event_buffered(self):
         if self.hub:
-            self.hub._ready.add(self._flush_events)
+            self.hub.call_soon(self._flush_events_promise)
 
     def add_task_queue(self, queue, exchange=None, exchange_type=None,
                        routing_key=None, **options):
@@ -556,7 +748,7 @@ class Consumer:
         # create queues when :setting:`task_create_missing_queues` is enabled.
         # (Issue #1079)
         if queue in queues:
-            q = queues[queue]
+            q = queues.select_add(queues[queue])
         else:
             exchange = queue if exchange is None else exchange
             exchange_type = ('direct' if exchange_type is None
@@ -572,8 +764,9 @@ class Consumer:
 
     def cancel_task_queue(self, queue):
         info('Canceling queue %s', queue)
-        self.app.amqp.queues.deselect(queue)
-        self.task_consumer.cancel_by_queue(queue)
+        queues = self.app.amqp.queues
+        queues.deselect(queue)
+        self.task_consumer.cancel_by_queue(queues.aliases.get(queue, queue))
 
     def apply_eta_task(self, task):
         """Method called by the timer to apply a task with an ETA/countdown."""
@@ -600,23 +793,98 @@ class Consumer:
               message.headers,
               message.delivery_info,
               exc_info=True)
-        try:
-            id_, name = message.headers['id'], message.headers['task']
-            root_id = message.headers.get('root_id')
-        except KeyError:  # proto1
-            payload = message.payload
-            id_, name = payload['id'], payload['task']
-            root_id = None
+        headers = getattr(message, 'headers', None) or {}
+        payload = body
+
+        # Decode payload only when the caller did not already provide it,
+        # and never access the lazy message.payload property after a decode failure.
+        if payload is None and hasattr(message, 'decode'):
+            try:
+                payload = message.decode()
+            except Exception:
+                payload = None
+
+        # Protocol v2 stores task metadata in headers. A task header without
+        # an id is malformed and must be rejected rather than killing the worker.
+        if isinstance(headers, dict) and 'task' in headers:
+            id_ = headers.get('id')
+            name = headers.get('task')
+            root_id = headers.get('root_id')
+            parent_id = headers.get('parent_id')
+            group = headers.get('group')
+            group_index = headers.get('group_index')
+        else:
+            if isinstance(payload, dict):
+                id_ = payload.get('id')
+                name = payload.get('task')
+                root_id = payload.get('root_id')
+                parent_id = payload.get('parent_id')
+                group = payload.get('group') or payload.get('taskset')
+                group_index = payload.get('group_index')
+            else:
+                id_ = name = root_id = parent_id = group = group_index = None
+
+        if id_ is None:
+            return self.on_unknown_message(body, message)
+
+        chord = None
+        errbacks = None
+        chain = None
+        callbacks = None
+
+        if isinstance(payload, (list, tuple)) and len(payload) >= 3 and isinstance(payload[2], dict):
+            embed = payload[2]
+            chord = embed.get('chord')
+            errbacks = embed.get('errbacks')
+            chain = embed.get('chain')
+            callbacks = embed.get('callbacks')
+        elif isinstance(payload, dict):
+            chord = payload.get('chord')
+            errbacks = payload.get('errbacks')
+            chain = payload.get('chain')
+            callbacks = payload.get('callbacks')
+            if group is None:
+                group = payload.get('group') or payload.get('taskset')
+            if group_index is None:
+                group_index = payload.get('group_index')
+
+        chord = chord if chord is not None else headers.get('chord')
+        errbacks = errbacks if errbacks is not None else headers.get('errbacks')
+        chain = chain if chain is not None else headers.get('chain')
+        callbacks = callbacks if callbacks is not None else headers.get('callbacks')
+        group = group if group is not None else headers.get('group')
+        group_index = group_index if group_index is not None else headers.get('group_index')
+
+        properties = getattr(message, 'properties', None) or {}
+        delivery_info = getattr(message, 'delivery_info', None) or {}
         request = Bunch(
-            name=name, chord=None, root_id=root_id,
-            correlation_id=message.properties.get('correlation_id'),
-            reply_to=message.properties.get('reply_to'),
-            errbacks=None,
+            id=id_,
+            task_id=id_,
+            name=name,
+            chord=chord,
+            chain=chain,
+            errbacks=errbacks,
+            callbacks=callbacks,
+            root_id=root_id,
+            parent_id=parent_id,
+            group=group,
+            group_index=group_index,
+            correlation_id=properties.get('correlation_id'),
+            reply_to=properties.get('reply_to'),
+            delivery_info=delivery_info,
         )
         message.reject_log_error(logger, self.connection_errors)
-        self.app.backend.mark_as_failure(
-            id_, NotRegistered(name), request=request,
-        )
+        try:
+            self.app.backend.mark_as_failure(
+                id_, NotRegistered(name), request=request,
+            )
+        except Exception:  # pylint: disable=broad-except
+            # The message is already rejected. Malformed canvas metadata must
+            # not let a backend exception terminate the consumer process.
+            logger.exception(
+                'Could not store the failure of unknown task %r (%s)',
+                name, id_,
+            )
         if self.event_dispatcher:
             self.event_dispatcher.send(
                 'task-failed', uuid=id_,
@@ -645,7 +913,7 @@ class Consumer:
         on_unknown_task = self.on_unknown_task
         on_invalid_task = self.on_invalid_task
         callbacks = self.on_task_message
-        call_soon = self.call_soon
+        call_soon_ack = self.call_soon_ack
 
         def on_task_received(message):
             # payload will only be set for v1 protocol, since v2
@@ -667,16 +935,16 @@ class Consumer:
             try:
                 strategy = strategies[type_]
             except KeyError as exc:
-                return on_unknown_task(None, message, exc)
+                return on_unknown_task(payload, message, exc)
             else:
                 try:
                     ack_log_error_promise = promise(
-                        call_soon,
+                        call_soon_ack,
                         (message.ack_log_error,),
                         on_error=self._restore_prefetch_count_after_connection_restart,
                     )
                     reject_log_error_promise = promise(
-                        call_soon,
+                        call_soon_ack,
                         (message.reject_log_error,),
                         on_error=self._restore_prefetch_count_after_connection_restart,
                     )
@@ -766,9 +1034,18 @@ class Consumer:
         requests_to_cancel = tuple(filter(should_cancel, active_requests))
 
         if requests_to_cancel:
+            from celery.concurrency.thread import TaskPool as ThreadPool
+
+            if isinstance(self.pool, ThreadPool):
+                logger.warning('The threads pool cannot terminate running tasks. Waiting for them to finish.')
+                return
             for request in requests_to_cancel:
                 # For acks_late tasks, don't emit RETRY signal since broker will handle redelivery
-                # For non-acks_late tasks, emit RETRY signal as usual
+                # For non-acks_late tasks, ask for the cancellation to be
+                # announced as usual; Request._announce_cancelled() stores
+                # FAILURE instead of RETRY for them, because an early-ack
+                # message has already been acknowledged and will not be
+                # redelivered or run again (#11079).
                 emit_retry = not request.task.acks_late
                 request.cancel(self.pool, emit_retry=emit_retry)
 

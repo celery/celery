@@ -10,6 +10,7 @@ import pytest
 import t.skip
 from celery import states, uuid
 from celery.backends import filesystem
+from celery.backends.base import COMPRESSED_PAYLOAD_MAGIC
 from celery.backends.filesystem import FilesystemBackend
 from celery.exceptions import ImproperlyConfigured
 
@@ -74,6 +75,70 @@ class test_FilesystemBackend:
         tb.mark_as_done(tid, data)
         assert tb.get_result(tid) == data
 
+    def test_compressed_result_is_written_compressed(self):
+        data = {'foo': 'bar' * 100}
+
+        self.app.conf.result_compression = 'gzip'
+        tb = FilesystemBackend(app=self.app, url=self.url)
+        assert tb.compression == 'gzip'
+        tid = uuid()
+        tb.mark_as_done(tid, data)
+
+        stored = tb.get(tb.get_key_for_task(tid))
+        assert stored.startswith(COMPRESSED_PAYLOAD_MAGIC)
+        assert tb.get_result(tid) == data
+
+    def test_result_written_before_compression_is_still_readable(self):
+        data = {'foo': 'bar'}
+        tid = uuid()
+        FilesystemBackend(app=self.app, url=self.url).mark_as_done(tid, data)
+
+        self.app.conf.result_compression = 'gzip'
+        tb = FilesystemBackend(app=self.app, url=self.url)
+        assert tb.get_result(tid) == data
+
+    def test_compressed_binary_serializer_result_round_trips(self):
+        # pickle's payload is bytes before compression as well as after it,
+        # and the value here has no valid text encoding, so nothing on the
+        # way to disk and back can treat the payload as a string.
+        data = {'value': b'\x00\x01\x02\xff', 'text': 'a value ' * 40}
+        self.app.conf.result_serializer = 'pickle'
+        self.app.conf.accept_content = ['pickle']
+        self.app.conf.result_compression = 'gzip'
+
+        tb = FilesystemBackend(app=self.app, url=self.url)
+        tid = uuid()
+        tb.mark_as_done(tid, data)
+
+        with open(os.path.join(self.directory,
+                               tb.get_key_for_task(tid).decode()), 'rb') as f:
+            on_disk = f.read()
+        assert on_disk.startswith(COMPRESSED_PAYLOAD_MAGIC)
+        assert tb.get_result(tid) == data
+
+    def test_binary_serializer_result_is_not_read_as_compressed(self):
+        # A pickle payload written with compression off must not be mistaken
+        # for a compressed one by a reader that has compression on.
+        data = {'value': b'\x00\x01\x02\xff'}
+        self.app.conf.result_serializer = 'pickle'
+        self.app.conf.accept_content = ['pickle']
+        tid = uuid()
+        FilesystemBackend(app=self.app, url=self.url).mark_as_done(tid, data)
+
+        self.app.conf.result_compression = 'gzip'
+        tb = FilesystemBackend(app=self.app, url=self.url)
+        assert tb.get_result(tid) == data
+
+    def test_compressed_result_is_readable_with_compression_off(self):
+        data = {'foo': 'bar'}
+        tid = uuid()
+        self.app.conf.result_compression = 'gzip'
+        FilesystemBackend(app=self.app, url=self.url).mark_as_done(tid, data)
+
+        self.app.conf.result_compression = None
+        tb = FilesystemBackend(app=self.app, url=self.url)
+        assert tb.get_result(tid) == data
+
     def test_get_many(self):
         data = {uuid(): 'foo', uuid(): 'bar', uuid(): 'baz'}
 
@@ -128,3 +193,22 @@ class test_FilesystemBackend:
             tb.get_key_for_task(tid) in filenames
             for tid in today_task_ids
         )
+
+    @pytest.mark.parametrize('timezone', ['UTC', 'Asia/Tokyo', 'America/New_York'])
+    def test_cleanup_uses_unix_time_whatever_the_timezone(self, timezone):
+        # st_mtime is a Unix timestamp. Measuring "now" from midnight in the
+        # app's timezone instead shifted the cutoff by that zone's offset:
+        # east of UTC fresh results were deleted, west of it old ones kept.
+        self.app.conf.timezone = timezone
+        tb = FilesystemBackend(app=self.app, url=self.url)
+        fresh, old = uuid(), uuid()
+        tb.mark_as_done(fresh, 42)
+        tb.mark_as_done(old, 42)
+        path = os.path.join(tb.path, tb.get_key_for_task(old))
+        two_hours_ago = time.time() - 2 * 3600
+        os.utime(path, (two_hours_ago, two_hours_ago))
+        with patch.object(tb, 'expires', 3600):
+            tb.cleanup()
+        filenames = set(os.listdir(tb.path))
+        assert tb.get_key_for_task(fresh) in filenames
+        assert tb.get_key_for_task(old) not in filenames

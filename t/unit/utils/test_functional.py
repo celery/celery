@@ -1,5 +1,6 @@
 import collections
 import sys
+import traceback
 
 import pytest
 from kombu.utils.functional import lazy
@@ -48,6 +49,15 @@ class test_firstmethod:
             A(), A(), A(), A('four'), A('five')])
         assert 'four' == firstmethod('m')([
             A(), A(), A(), lazy(lambda: A('four')), A('five')])
+
+    def test_propagates_method_attribute_error(self):
+        class A:
+
+            def m(self):
+                return self.missing_attribute
+
+        with pytest.raises(AttributeError, match='missing_attribute'):
+            firstmethod('m')([A()])
 
 
 def test_first():
@@ -138,6 +148,41 @@ class test_regen:
 
         assert list(iter(g)) == list(range(10))
 
+    def test_gen__index_type(self, g):
+        class Index:
+            def __index__(self):
+                return 2
+
+        # anything list accepts, _regen accepts
+        assert g[Index()] == 2
+        assert g[True] == 1
+
+        for bad_index in ('x', None, 1.0):
+            with pytest.raises(TypeError):
+                g[bad_index]
+
+        assert list(iter(g)) == list(range(10))
+
+    def test_gen__slice(self, g):
+        assert g[:3] == [0, 1, 2]
+        assert g[2:5] == [2, 3, 4]
+        assert g[7:] == [7, 8, 9]
+        assert g[::2] == [0, 2, 4, 6, 8]
+        assert g[-3:] == [7, 8, 9]
+        assert g[::-1] == list(reversed(range(10)))
+        assert g[:] == list(range(10))
+        assert g[5:2] == []
+
+        assert list(iter(g)) == list(range(10))
+
+    def test_gen__slice_matches_list(self):
+        source = list(range(10))
+        for index in (slice(3), slice(2, 5), slice(7, None), slice(None, None, 2),
+                      slice(-3, None), slice(None, None, -1), slice(5, 2)):
+            assert regen(iter(source))[index] == source[index]
+            # regen returns lists untouched, so both paths have to agree
+            assert regen(source)[index] == source[index]
+
     def test_nonzero__does_not_consume_more_than_first_item(self):
         def build_generator():
             yield 1
@@ -192,18 +237,77 @@ class test_regen:
             assert e == next(iter_g)
         with pytest.raises(AssertionError, match="Iterator errored"):
             next(iter_g)
-        # The following checks are for the known "misbehaviour"
         assert getattr(g, "_regen__done") is False
-        # If the `regen()` instance doesn't think it's done then it'll dupe the
-        # elements from the underlying iterator if it can be reused
+        # Re-iterating replays the cached elements and re-raises the same
+        # error: a repeatable base must not be pulled from again (#6794),
+        # which used to duplicate every element it had already yielded.
         iter_g = iter(g)
-        for e in original_list * 2:
+        for e in original_list:
             assert next(iter_g) == e
-        with pytest.raises(StopIteration):
+        with pytest.raises(AssertionError, match="Iterator errored"):
             next(iter_g)
+        assert getattr(g, "_regen__done") is False
+
+    def test_replayed_error_traceback_does_not_grow(self):
+        def gen():
+            yield 1
+            raise ValueError('boom')
+
+        g = regen(gen())
+        lengths = []
+        for _ in range(3):
+            with pytest.raises(ValueError, match='boom') as exc_info:
+                list(g)
+            lengths.append(len(traceback.extract_tb(exc_info.value.__traceback__)))
+
+        assert lengths[1] == lengths[2]
+
+    def test_getitem_after_mid_iteration_error(self):
+        class ExplodingList:
+            def __init__(self, items):
+                self.items = items
+
+            def __iter__(self):
+                yield from self.items
+                raise AssertionError("Iterator errored")
+
+        g = regen(ExplodingList([1, 2, 3]))
+        with pytest.raises(AssertionError, match="Iterator errored"):
+            g[5]
+        assert getattr(g, "_regen__consumed") == [1, 2, 3]
+        # Indexing again must re-raise the recorded error instead of pulling
+        # from the repeatable base once more, which would duplicate the
+        # cached elements in __lookahead_consume() (#6794).
+        with pytest.raises(AssertionError, match="Iterator errored"):
+            g[5]
+        assert getattr(g, "_regen__consumed") == [1, 2, 3]
+
+    def test_data_after_mid_iteration_error(self):
+        class ExplodingList:
+            def __init__(self, items):
+                self.items = items
+
+            def __iter__(self):
+                yield from self.items
+                raise AssertionError("Iterator errored")
+
+        g = regen(ExplodingList([1, 2, 3]))
+        with pytest.raises(AssertionError, match="Iterator errored"):
+            g.data
+        assert getattr(g, "_regen__consumed") == [1, 2, 3]
+        # Accessing .data again must re-raise the recorded error instead of
+        # extending the cache a second time, which used to duplicate every
+        # element (#6794).
+        with pytest.raises(AssertionError, match="Iterator errored"):
+            g.data
+        assert getattr(g, "_regen__consumed") == [1, 2, 3]
+
+    def test_data_concretises_without_error(self):
+        g = regen(x for x in [1, 2, 3])
+        assert g.data == [1, 2, 3]
         assert getattr(g, "_regen__done") is True
-        # Finally we xfail this test to keep track of it
-        raise pytest.xfail(reason="#6794")
+        # The cache is already complete, so a second access is a no-op.
+        assert g.data == [1, 2, 3]
 
     def test_length_hint_passthrough(self, g):
         assert g.__length_hint__() == 10
@@ -229,6 +333,65 @@ class test_regen:
             assert getattr(g, "_regen__done") is (i == len_g - 1)
         # Just for sanity, check against a specific `bool` here
         assert getattr(g, "_regen__done") is True
+
+    def test_iter_does_not_look_ahead_over_concretised_items(self):
+        pulled = []
+
+        def build_generator():
+            for i in range(5):
+                pulled.append(i)
+                yield i
+
+        g = regen(build_generator())
+        assert g[0] == 0
+        assert pulled == [0, 1]
+        it = iter(g)
+        assert next(it) == 0
+        assert next(it) == 1
+        # Yielding what's already concretised must not pull any further from
+        # the generator, chord headers rely on this being lazy (#3021).
+        assert pulled == [0, 1]
+        assert next(it) == 2
+        assert pulled == [0, 1, 2, 3]
+
+    def test_iter_survives_len_during_iteration(self, g):
+        # `len()` concretises the rest of the generator midway through the
+        # loop, which must not cut the in-progress iteration short.
+        assert [(x, len(g)) for x in g] == [(i, 10) for i in range(10)]
+
+    def test_iter_survives_getitem_during_iteration(self, g):
+        assert [(x, g[-1]) for x in g] == [(i, 9) for i in range(10)]
+
+    def test_map_during_cached_iteration(self):
+        g = regen(i for i in range(4))
+        if g:  # Primes the cache.
+            for value in g:
+                if value == 0:
+                    g.map(lambda x: x + 10)
+        assert list(g) == [10, 11, 12, 13]
+
+    def test_iter_survives_source_iter_consuming_cache(self):
+        class Iterator:
+            def __init__(self):
+                self.values = iter([1, 2])
+                self.started = False
+
+            def __iter__(self):
+                if not self.started:
+                    self.started = True
+                    len(g)
+                return self
+
+            def __next__(self):
+                return next(self.values)
+
+        g = regen(Iterator())
+        assert list(iter(g)) == [1, 2]
+
+    def test_nested_iter(self, g):
+        assert [(a, b) for a in g for b in g] == [
+            (a, b) for a in range(10) for b in range(10)
+        ]
 
     def test_lookahead_consume(self, subtests):
         """
@@ -383,6 +546,31 @@ class test_head_from_fun:
             g()
         g(1)
         g(1, 2)
+
+    def test_wraps_variadic_wrapper(self):
+        # Regression test: head_from_fun should introspect the callable it was
+        # handed, not the original function referenced via __wrapped__. This
+        # matters for tasks defined via functools.wraps over a variadic wrapper
+        # (a common pattern for DI decorators that inject extra kwargs at call
+        # time). inspect.getfullargspec ignores __wrapped__; inspect.signature
+        # follows it by default, so the Python 3.14 _getfullargspec shim must
+        # pass follow_wrapped=False to preserve the documented behaviour.
+        from functools import wraps
+
+        def inner(x, y, app, sa_session, kwarg=1):
+            pass
+
+        @wraps(inner)
+        def wrapper(*args, **kwds):
+            pass
+
+        g = head_from_fun(wrapper)
+        # The wrapper accepts anything; head_from_fun should see its signature,
+        # not inner's (which would require app/sa_session as positional args).
+        g()
+        g(1)
+        g(1, 2, 3)
+        g(anything=1, at=2, all=3)
 
 
 class test_fun_takes_argument:

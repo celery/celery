@@ -41,10 +41,10 @@ What do I need?
 ===============
 
 .. sidebar:: Version Requirements
-    :subtitle: Celery version 5.5.x runs on:
+    :subtitle: Celery version 5.7.x runs on:
 
-    - Python ❨3.8, 3.9, 3.10, 3.11, 3.12, 3.13❩
-    - PyPy3.9+ ❨v7.3.12+❩
+    - Python ❨3.11, 3.12, 3.13, 3.14, 3.15❩
+    - PyPy3.11+ ❨v8.0+❩
 
     If you're running an older version of Python, you need to be running
     an older version of Celery:
@@ -81,7 +81,7 @@ then you should read our getting started tutorials:
 Celery is…
 ==========
 
-.. _`mailing-list`: https://groups.google.com/group/celery-users
+.. _`GitHub Discussions`: https://github.com/celery/celery/discussions
 
 .. topic:: \
 
@@ -90,7 +90,7 @@ Celery is…
         Celery is easy to use and maintain, and it *doesn't need configuration files*.
 
         It has an active, friendly community you can talk to for support,
-        including a `mailing-list`_ and an :ref:`IRC channel <irc-channel>`.
+        including `GitHub Discussions`_.
 
         Here's one of the simplest applications you can make:
 

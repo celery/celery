@@ -81,7 +81,7 @@ from the Django settings; but you can also separate them if wanted.
 
     app.config_from_object('django.conf:settings', namespace='CELERY')
 
-The uppercase name-space means that all
+The uppercase namespace means that all
 :ref:`Celery configuration options <configuration>`
 must be specified in uppercase instead of lowercase, and start with
 ``CELERY_``, so for example the :setting:`task_always_eager` setting
@@ -89,6 +89,10 @@ becomes ``CELERY_TASK_ALWAYS_EAGER``, and the :setting:`broker_url`
 setting becomes ``CELERY_BROKER_URL``. This also applies to the
 workers settings, for instance, the :setting:`worker_concurrency`
 setting becomes ``CELERY_WORKER_CONCURRENCY``.
+
+The general mapping between lowercase configuration names and Django's
+``CELERY_``-prefixed settings is documented in
+:ref:`Django settings with a namespace <conf-django-namespace>`.
 
 For example, a Django project's configuration file might include:
 
@@ -211,9 +215,9 @@ will NOT return the task ID back to the caller. The task is not sent to the brok
 when you call the method, only when the Django transaction finishes. If you need the
 task ID, best to stick to :meth:`~celery.app.task.Task.delay`.
 
-This task class should be used automatically if you've follow the setup steps above.
+This task class should be used automatically if you've followed the setup steps above.
 However, if your app :ref:`uses a custom task base class <task-custom-classes>`,
-you'll need inherit from :class:`~celery.contrib.django.task.DjangoTask` instead of
+you'll need to inherit from :class:`~celery.contrib.django.task.DjangoTask` instead of
 :class:`~celery.app.task.Task` to get this behaviour.
 
 Django Connection pool
@@ -225,6 +229,18 @@ database backend method as
 `sharing connections across processes is not possible. <https://github.com/psycopg/psycopg/issues/544#issuecomment-1500886864>`_
 
 You can find more about Connection pool at `Django docs. <https://docs.djangoproject.com/en/dev/ref/databases/#connection-pool>`_
+
+.. note::
+
+    When using Django's native PostgreSQL connection pooling
+    (``OPTIONS["pool"]``) with the :ref:`prefork pool <concurrency>`,
+    Celery closes the connection pool after each task, and again when a
+    worker process starts, so the pool is not reused between tasks.
+    Pooling remains safe to use with prefork workers, but you will not
+    benefit from connection reuse. The ``CELERY_DB_REUSE_MAX`` setting
+    reduces how often Celery closes connections. See
+    `issue 10554 <https://github.com/celery/celery/issues/10554>`_
+    for discussion.
 
 Extensions
 ==========

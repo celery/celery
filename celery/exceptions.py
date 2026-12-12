@@ -42,6 +42,7 @@ Error Hierarchy
     - :class:`~celery.exceptions.CeleryWarning`
         - :class:`~celery.exceptions.AlwaysEagerIgnored`
         - :class:`~celery.exceptions.DuplicateNodenameWarning`
+        - :class:`~celery.exceptions.DuplicateTaskNameWarning`
         - :class:`~celery.exceptions.FixupWarning`
         - :class:`~celery.exceptions.NotConfigured`
         - :class:`~celery.exceptions.SecurityWarning`
@@ -62,7 +63,8 @@ __all__ = (
     # Warnings
     'CeleryWarning',
     'AlwaysEagerIgnored', 'DuplicateNodenameWarning',
-    'FixupWarning', 'NotConfigured', 'SecurityWarning',
+    'DuplicateTaskNameWarning', 'FixupWarning', 'NotConfigured',
+    'SecurityWarning',
 
     # Core errors
     'CeleryError',
@@ -72,7 +74,7 @@ __all__ = (
     'OperationalError',
 
     # Task semi-predicates
-    'TaskPredicate', 'Ignore', 'Reject', 'Retry',
+    'TaskPredicate', 'Ignore', 'Replaced', 'Reject', 'Retry',
 
     # Task related errors.
     'TaskError', 'QueueNotFound', 'IncompleteStream',
@@ -120,6 +122,10 @@ class AlwaysEagerIgnored(CeleryWarning):
 
 class DuplicateNodenameWarning(CeleryWarning):
     """Multiple workers are using the same nodename."""
+
+
+class DuplicateTaskNameWarning(CeleryWarning):
+    """Multiple callables are registered under the same task name."""
 
 
 class FixupWarning(CeleryWarning):
@@ -189,6 +195,10 @@ RetryTaskError = Retry  # XXX compat
 
 class Ignore(TaskPredicate):
     """A task can raise this to ignore doing state updates."""
+
+
+class Replaced(Ignore):
+    """The task was replaced by another one that keeps its id."""
 
 
 class Reject(TaskPredicate):

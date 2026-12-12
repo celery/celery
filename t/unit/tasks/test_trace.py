@@ -1,22 +1,25 @@
+import pickle
 from unittest.mock import ANY, Mock, PropertyMock, patch
 from uuid import uuid4
 
 import pytest
 from billiard.einfo import ExceptionInfo
-from kombu.exceptions import EncodeError
+from kombu.exceptions import EncodeError, OperationalError
 
 from celery import group, signals, states, uuid
+from celery.app.amqp import _callback_publish_retry
 from celery.app.task import Context
 from celery.app.trace import (TraceInfo, build_tracer, fast_trace_task, get_log_policy, get_task_name,
                               log_policy_expected, log_policy_ignore, log_policy_internal, log_policy_reject,
-                              log_policy_unexpected, reset_worker_optimizations, setup_worker_optimizations,
-                              trace_task, trace_task_ret, traceback_clear)
+                              log_policy_unexpected, report_internal_error, reset_worker_optimizations,
+                              setup_worker_optimizations, trace_task, trace_task_ret, traceback_clear)
 from celery.backends.base import BaseDictBackend
 from celery.backends.cache import CacheBackend
 from celery.exceptions import BackendGetMetaError, Ignore, Reject, Retry
 from celery.result import AsyncResult
 from celery.states import PENDING
 from celery.worker.state import successful_requests
+from t.unit.utils.test_dispatcher import garbage_collect
 
 
 def trace(
@@ -25,7 +28,7 @@ def trace(
 ):
     t = build_tracer(task.name, task, eager=eager, propagate=propagate, app=app, **opts)
     ret = t(task_id, args, kwargs, request)
-    return ret.retval, ret.info
+    return ret.retval, ret.info, ret.runtime
 
 
 class TraceCase:
@@ -53,8 +56,140 @@ class TraceCase:
 
 
 class test_trace(TraceCase):
+    @pytest.mark.parametrize('group_as_link', [False, True])
+    def test_grouped_callbacks_publish_in_retry_context(self, group_as_link):
+        @self.app.task(shared=False)
+        def link(value, extra):
+            return value + extra
+
+        callbacks = [link.s(1), link.s(2)]
+        if group_as_link:
+            callbacks = [group(callbacks, app=self.app), link.s(3)]
+        contexts = []
+
+        def publish(*args, **kwargs):
+            contexts.append(_callback_publish_retry.get())
+
+        producer, acquire = self._producer_for_publish(publish)
+        with acquire:
+            result, info, _ = self.trace(
+                self.add, (2, 2), {}, request={'callbacks': callbacks}, eager=False,
+            )
+        assert result == 4
+        assert info is None
+        assert producer.publish.call_count == len(contexts)
+        assert contexts == [True] * (3 if group_as_link else 2)
+        assert _callback_publish_retry.get() is False
+
+    def _producer_for_publish(self, side_effect):
+        from contextlib import contextmanager
+
+        @contextmanager
+        def reraise_as_library_errors():
+            yield
+
+        producer = Mock(name='producer')
+        producer.connection.recoverable_connection_errors = ()
+        producer.publish.side_effect = side_effect
+        producer.connection._reraise_as_library_errors = reraise_as_library_errors
+        acquire = Mock(name='producer_or_acquire')
+        acquire.return_value.__enter__ = Mock(return_value=producer)
+        acquire.return_value.__exit__ = Mock(return_value=False)
+        return producer, patch.object(self.app, 'producer_or_acquire', acquire)
+
+    @pytest.mark.parametrize('acks_late', [False, True])
+    @pytest.mark.parametrize('dispatch', ['callbacks', 'chain'])
+    @patch('celery.canvas.maybe_signature')
+    def test_refused_publish_retries_without_rerunning_body(
+        self, maybe_signature, dispatch, acks_late,
+    ):
+        self.app.conf.task_publish_retry_policy = {
+            'max_retries': 2, 'interval_start': 0, 'interval_step': 0, 'interval_max': 0,
+        }
+        self.add.acks_late = acks_late
+
+        @self.app.task(shared=False)
+        def link(x, y):
+            return x + y
+
+        sig = link.s(2)
+        maybe_signature.return_value = sig
+        request = {dispatch: [sig], 'root_id': 'root'}
+        producer, acquire = self._producer_for_publish(
+            [OperationalError('refused'), None],
+        )
+        with acquire, patch.object(self.add, 'run', wraps=self.add.run) as run:
+            result, info, _ = self.trace(
+                self.add, (2, 2), {}, request=request, eager=False,
+            )
+        assert result == 4
+        assert info is None
+        assert producer.publish.call_count == 2
+        run.assert_called_once_with(2, 2)
+        assert self.add.backend.get_state('id-1') == states.SUCCESS
+
+    @pytest.mark.parametrize('acks_late', [False, True])
+    @pytest.mark.parametrize('dispatch', ['callbacks', 'chain'])
+    def test_refused_publish_exhaustion_is_a_task_failure(self, dispatch, acks_late):
+        self.app.conf.task_publish_retry_policy = {
+            'max_retries': 2, 'interval_start': 0, 'interval_step': 0, 'interval_max': 0,
+        }
+        self.add.acks_late = acks_late
+        task_id = uuid()
+
+        @self.app.task(shared=False)
+        def link(x, y):
+            return x + y
+
+        sig = link.s(2).set(task_id=uuid())
+        producer, acquire = self._producer_for_publish(OperationalError('refused'))
+        with acquire, patch.object(self.add, 'run', wraps=self.add.run) as run, \
+                patch('celery.app.trace.signals.task_internal_error.send') as internal_error:
+            _, info, _ = self.trace(
+                self.add, (2, 2), {}, request={'id': task_id, dispatch: [sig]},
+                task_id=task_id, eager=False,
+            )
+        assert info.state == states.FAILURE
+        assert producer.publish.call_count == 3
+        run.assert_called_once_with(2, 2)
+        internal_error.assert_not_called()
+        assert self.add.backend.get_state(task_id) == states.FAILURE
+        if dispatch == 'chain':
+            assert self.add.backend.get_state(sig.id) == states.FAILURE
+
+    @pytest.mark.parametrize('dispatch', ['callbacks', 'chain'])
+    @pytest.mark.parametrize('error', [EncodeError, OperationalError])
+    def test_result_write_error_after_callbacks_preserves_error_handling(self, dispatch, error):
+        @self.app.task(shared=False, after_return=Mock())
+        def add(x, y):
+            return x + y
+
+        @self.app.task(shared=False)
+        def link(value):
+            return value
+
+        task_id, sig = uuid(), link.s()
+        with patch.object(sig, 'apply_async') as apply_async, \
+                patch.object(add.backend, 'mark_as_done', side_effect=error('store failed')), \
+                patch.object(add, 'run', wraps=add.run) as run, \
+                patch('celery.app.trace.signals.task_internal_error.send') as internal_error:
+            _, info, _ = self.trace(
+                add, (2, 2), {}, request={'id': task_id, dispatch: [sig]},
+                task_id=task_id, eager=False,
+            )
+        apply_async.assert_called_once()
+        run.assert_called_once_with(2, 2)
+        assert info.state == states.FAILURE
+        assert add.backend.get_state(task_id) == states.FAILURE
+        if error is OperationalError:
+            internal_error.assert_called_once()
+            add.after_return.assert_not_called()
+        else:
+            internal_error.assert_not_called()
+            add.after_return.assert_called_once_with(states.FAILURE, ANY, task_id, (2, 2), {}, None)
+
     def test_trace_successful(self):
-        retval, info = self.trace(self.add, (2, 2), {})
+        retval, info, _ = self.trace(self.add, (2, 2), {})
         assert info is None
         assert retval == 4
 
@@ -73,6 +208,111 @@ class test_trace(TraceCase):
 
         self.trace(add_with_success, (2, 2), {})
         add_with_success.on_success.assert_called()
+
+    def test_trace_on_success_raises_after_success_was_stored(self):
+        @self.app.task(shared=False,
+                       on_success=Mock(side_effect=RuntimeError('hook failed')),
+                       after_return=Mock())
+        def add_with_failing_success(x, y):
+            return x + y
+
+        on_task_success = Mock()
+        on_task_failure = Mock()
+        on_task_internal_error = Mock()
+        signals.task_success.connect(on_task_success)
+        signals.task_failure.connect(on_task_failure)
+        signals.task_internal_error.connect(on_task_internal_error)
+        try:
+            with patch('celery.app.trace.TraceInfo.handle_failure') as handle_failure, \
+                    patch('celery.app.trace.logger') as mock_logger:
+                retval, info, _ = self.trace(
+                    add_with_failing_success, (2, 2), {}, eager=False,
+                )
+        finally:
+            signals.task_success.receivers[:] = []
+            signals.task_failure.receivers[:] = []
+            signals.task_internal_error.receivers[:] = []
+
+        assert info is None
+        assert retval == 4
+        # The cache backend keeps a stored SUCCESS even on main, so the state
+        # check alone doesn't pin the fix: handle_failure, the task_success
+        # receiver and after_return do.
+        assert add_with_failing_success.backend.get_state('id-1') == states.SUCCESS
+        handle_failure.assert_not_called()
+        on_task_success.assert_called()
+        on_task_failure.assert_not_called()
+        on_task_internal_error.assert_not_called()
+        add_with_failing_success.after_return.assert_called_with(
+            states.SUCCESS, 4, 'id-1', (2, 2), {}, None,
+        )
+        mock_logger.exception.assert_called_once()
+        assert 'on_success handler raised' in mock_logger.exception.call_args[0][0]
+
+    def test_trace_on_success_raises_eager_propagates(self):
+        @self.app.task(shared=False,
+                       on_success=Mock(side_effect=RuntimeError('hook failed')))
+        def add_with_failing_success(x, y):
+            return x + y
+
+        with pytest.raises(RuntimeError, match='hook failed'):
+            self.trace(add_with_failing_success, (2, 2), {}, eager=True)
+
+    def test_trace_on_success_raises_reject_is_not_swallowed(self):
+        @self.app.task(shared=False,
+                       on_success=Mock(side_effect=Reject('no', requeue=False)))
+        def add_with_rejecting_success(x, y):
+            return x + y
+
+        with pytest.raises(Reject):
+            self.trace(add_with_rejecting_success, (2, 2), {}, eager=False)
+
+    def test_trace_after_return_raises_reject_is_not_swallowed(self):
+        @self.app.task(shared=False,
+                       after_return=Mock(side_effect=Reject('no', requeue=False)))
+        def add_with_rejecting_after_return(x, y):
+            return x + y
+
+        with pytest.raises(Reject):
+            self.trace(add_with_rejecting_after_return, (2, 2), {}, eager=False)
+
+    def test_trace_on_success_raises_memory_error_propagates(self):
+        @self.app.task(shared=False,
+                       on_success=Mock(side_effect=MemoryError('oom')))
+        def add_with_oom_success(x, y):
+            return x + y
+
+        with pytest.raises(MemoryError):
+            self.trace(add_with_oom_success, (2, 2), {}, eager=False)
+
+    @pytest.mark.parametrize('fails', [False, True])
+    def test_trace_after_return_raises(self, fails):
+        @self.app.task(shared=False,
+                       after_return=Mock(side_effect=RuntimeError('hook failed')))
+        def task_with_failing_after_return(x, y):
+            if fails:
+                raise KeyError('task failed')
+            return x + y
+
+        with patch('celery.app.trace.TraceInfo.handle_failure',
+                   return_value=ExceptionInfo) as handle_failure, \
+                patch('celery.app.trace.logger') as mock_logger:
+            self.trace(task_with_failing_after_return, (2, 2), {}, eager=False)
+
+        # A failed task is recorded once, by its own exception; a successful
+        # one is not recorded as failed at all.
+        assert handle_failure.call_count == (1 if fails else 0)
+        mock_logger.exception.assert_called_once()
+        assert 'after_return handler raised' in mock_logger.exception.call_args[0][0]
+
+    def test_trace_after_return_raises_eager_propagates(self):
+        @self.app.task(shared=False,
+                       after_return=Mock(side_effect=RuntimeError('hook failed')))
+        def add_with_failing_after_return(x, y):
+            return x + y
+
+        with pytest.raises(RuntimeError, match='hook failed'):
+            self.trace(add_with_failing_after_return, (2, 2), {}, eager=True)
 
     def test_get_log_policy(self):
         einfo = Mock(name='einfo')
@@ -124,10 +364,43 @@ class test_trace(TraceCase):
         on_success = Mock()
         signals.task_success.connect(on_success)
         try:
-            self.trace(self.add, (2, 2), {})
+            _, _, expected_runtime = self.trace(self.add, (2, 2), {})
             on_success.assert_called()
+            runtime = on_success.call_args[1]['runtime']
+            assert isinstance(runtime, float)
+            assert runtime == expected_runtime
         finally:
             signals.task_success.receivers[:] = []
+
+    @pytest.mark.parametrize('signal', [
+        signals.task_prerun,
+        signals.task_postrun,
+        signals.task_success,
+    ], ids=lambda signal: signal.name)
+    def test_trace_works_after_receivers_disconnect_and_connect(self, signal):
+        received_senders = []
+
+        def temporary_receiver(**kwargs):
+            pass
+
+        def receiver(sender, **kwargs):
+            received_senders.append(sender)
+
+        signal.connect(temporary_receiver)
+        try:
+            tracer = build_tracer(self.add.name, self.add, app=self.app)
+            signal.disconnect(temporary_receiver)
+            del temporary_receiver
+            garbage_collect()
+
+            signal.connect(receiver)
+            result = tracer('id-1', (2, 2), {})
+        finally:
+            signal.disconnect(receiver)
+
+        assert result.info is None
+        assert result.retval == 4
+        assert received_senders == [self.add]
 
     def test_when_chord_part(self):
         @self.app.task(shared=False)
@@ -289,7 +562,7 @@ class test_trace(TraceCase):
         def ignored():
             raise Ignore()
 
-        retval, info = self.trace(ignored, (), {})
+        retval, info, _ = self.trace(ignored, (), {})
         assert info.state == states.IGNORED
         mock_traceback_clear.assert_called()
 
@@ -299,7 +572,7 @@ class test_trace(TraceCase):
         def rejecting():
             raise Reject()
 
-        retval, info = self.trace(rejecting, (), {})
+        retval, info, _ = self.trace(rejecting, (), {})
         assert info.state == states.REJECTED
         mock_traceback_clear.assert_called()
 
@@ -313,7 +586,7 @@ class test_trace(TraceCase):
         sig = Mock(name='sig')
         request = {'callbacks': [sig], 'root_id': 'root'}
         maybe_signature.return_value = sig
-        retval, _ = self.trace(self.add, (2, 2), {}, request=request)
+        retval, _, _ = self.trace(self.add, (2, 2), {}, request=request)
         sig.apply_async.assert_called_with(
             (4,), parent_id='id-1', root_id='root', priority=None
         )
@@ -324,7 +597,7 @@ class test_trace(TraceCase):
         sig2 = Mock(name='sig2')
         request = {'chain': [sig2, sig], 'root_id': 'root'}
         maybe_signature.return_value = sig
-        retval, _ = self.trace(self.add, (2, 2), {}, request=request)
+        retval, _, _ = self.trace(self.add, (2, 2), {}, request=request)
         sig.apply_async.assert_called_with(
             (4,), parent_id='id-1', root_id='root', chain=[sig2], priority=None
         )
@@ -340,7 +613,7 @@ class test_trace(TraceCase):
             'delivery_info': {'priority': 42},
         }
         maybe_signature.return_value = sig
-        retval, _ = self.trace(self.add, (2, 2), {}, request=request)
+        retval, _, _ = self.trace(self.add, (2, 2), {}, request=request)
         sig.apply_async.assert_called_with(
             (4,), parent_id='id-1', root_id='root', chain=[sig2], priority=42
         )
@@ -351,7 +624,7 @@ class test_trace(TraceCase):
         request = {'callbacks': [sig], 'root_id': 'root'}
         maybe_signature.return_value = sig
         sig.apply_async.side_effect = EncodeError()
-        retval, einfo = self.trace(self.add, (2, 2), {}, request=request)
+        retval, einfo, _ = self.trace(self.add, (2, 2), {}, request=request)
         assert einfo.state == states.FAILURE
 
     @patch('celery.canvas.maybe_signature')
@@ -367,7 +640,7 @@ class test_trace(TraceCase):
             return s
 
         maybe_signature.side_effect = pass_value
-        retval, _ = self.trace(self.add, (2, 2), {}, request=request)
+        retval, _, _ = self.trace(self.add, (2, 2), {}, request=request)
         group_.assert_called_with((4,), parent_id='id-1', root_id='root', priority=None)
         sig3.apply_async.assert_called_with(
             (4,), parent_id='id-1', root_id='root', priority=None
@@ -386,7 +659,7 @@ class test_trace(TraceCase):
             return s
 
         maybe_signature.side_effect = pass_value
-        retval, _ = self.trace(self.add, (2, 2), {}, request=request)
+        retval, _, _ = self.trace(self.add, (2, 2), {}, request=request)
         sig1.apply_async.assert_called_with(
             (4,), parent_id='id-1', root_id='root', priority=None
         )
@@ -401,7 +674,7 @@ class test_trace(TraceCase):
     @patch('celery.app.trace.traceback_clear')
     def test_trace_Retry(self, mock_traceback_clear):
         exc = Retry('foo', 'bar')
-        _, info = self.trace(self.raises, (exc,), {})
+        _, info, _ = self.trace(self.raises, (exc,), {})
         assert info.state == states.RETRY
         assert info.retval is exc
         mock_traceback_clear.assert_called()
@@ -409,7 +682,7 @@ class test_trace(TraceCase):
     @patch('celery.app.trace.traceback_clear')
     def test_trace_exception(self, mock_traceback_clear):
         exc = KeyError('foo')
-        _, info = self.trace(self.raises, (exc,), {})
+        _, info, _ = self.trace(self.raises, (exc,), {})
         assert info.state == states.FAILURE
         assert info.retval is exc
         mock_traceback_clear.assert_called()
@@ -418,6 +691,19 @@ class test_trace(TraceCase):
         trace_task_ret(
             self.add.name, 'id1', {}, ((2, 2), {}, {}), None, None, app=self.app,
         )
+
+    @patch('celery.app.trace._localized', [])
+    def test_fast_trace_task__empty_registry_raises_helpful_error(self):
+        with pytest.raises(RuntimeError, match='worker task registry is empty'):
+            fast_trace_task(
+                self.add.name,
+                'id1',
+                {},
+                ((2, 2), {}, {}),
+                None,
+                None,
+                app=self.app,
+            )
 
     def test_fast_trace_task__no_content_type(self):
         self.app.tasks[self.add.name].__trace__ = build_tracer(
@@ -437,6 +723,38 @@ class test_trace(TraceCase):
     def test_trace_exception_propagate(self):
         with pytest.raises(KeyError):
             self.trace(self.raises, (KeyError('foo'),), {}, propagate=True)
+
+    def test_report_internal_error_with_unpickleable_exception_type(self):
+        class LocalError(ValueError):
+            pass
+
+        try:
+            raise LocalError('internal error')
+        except LocalError as exc:
+            with pytest.warns(RuntimeWarning):
+                einfo = report_internal_error(self.add, exc)
+
+        restored = pickle.loads(pickle.dumps(einfo))
+
+        assert isinstance(restored, ExceptionInfo)
+        assert restored.internal is True
+        assert restored.type is Exception
+        assert isinstance(restored.exception, ValueError)
+        assert restored.exception.args == ('internal error',)
+        assert restored.traceback == einfo.traceback
+
+    def test_report_internal_error_with_pickleable_exception_type(self):
+        try:
+            raise ValueError('internal error')
+        except ValueError as exc:
+            with pytest.warns(RuntimeWarning):
+                einfo = report_internal_error(self.add, exc)
+
+        restored = pickle.loads(pickle.dumps(einfo))
+
+        assert restored.type is ValueError
+        assert isinstance(restored.exception, ValueError)
+        assert restored.exception.args == ('internal error',)
 
     @patch('celery.app.trace.signals.task_internal_error.send')
     @patch('celery.app.trace.build_tracer')
@@ -491,8 +809,8 @@ class test_trace(TraceCase):
         task_id = str(uuid4())
         request = {'id': task_id, 'delivery_info': {'redelivered': True}}
 
-        assert trace(self.app, add, (1, 1), task_id=task_id, request=request) == (2, None)
-        assert trace(self.app, add, (1, 1), task_id=task_id, request=request) == (None, None)
+        assert trace(self.app, add, (1, 1), task_id=task_id, request=request)[:2] == (2, None)
+        assert trace(self.app, add, (1, 1), task_id=task_id, request=request)[:2] == (None, None)
 
         self.app.conf.worker_deduplicate_successful_tasks = False
 
@@ -513,8 +831,8 @@ class test_trace(TraceCase):
 
         with patch('celery.app.trace.AsyncResult') as async_result_mock:
             async_result_mock().state.return_value = PENDING
-            assert trace(self.app, add, (1, 1), task_id=task_id, request=request) == (2, None)
-            assert trace(self.app, add, (1, 1), task_id=task_id, request=request) == (2, None)
+            assert trace(self.app, add, (1, 1), task_id=task_id, request=request)[:2] == (2, None)
+            assert trace(self.app, add, (1, 1), task_id=task_id, request=request)[:2] == (2, None)
 
         self.app.conf.worker_deduplicate_successful_tasks = False
 
@@ -534,10 +852,10 @@ class test_trace(TraceCase):
         request = {'id': task_id, 'delivery_info': {'redelivered': True}}
 
         with patch('celery.app.trace.AsyncResult') as async_result_mock:
-            assert trace(self.app, add, (1, 1), task_id=task_id, request=request) == (2, None)
+            assert trace(self.app, add, (1, 1), task_id=task_id, request=request)[:2] == (2, None)
             state_property = PropertyMock(side_effect=BackendGetMetaError)
             type(async_result_mock()).state = state_property
-            assert trace(self.app, add, (1, 1), task_id=task_id, request=request) == (2, None)
+            assert trace(self.app, add, (1, 1), task_id=task_id, request=request)[:2] == (2, None)
 
         self.app.conf.worker_deduplicate_successful_tasks = False
 
@@ -560,7 +878,7 @@ class test_trace(TraceCase):
         successful_requests.add(task_id)
 
         assert trace(self.app, add, (1, 1), task_id=task_id,
-                     request=request) == (None, None)
+                     request=request)[:2] == (None, None)
 
         successful_requests.clear()
         self.app.conf.worker_deduplicate_successful_tasks = False
@@ -1080,6 +1398,48 @@ class test_trace(TraceCase):
 
         successful_requests.discard(task_id)
         self.app.conf.worker_deduplicate_successful_tasks = False
+
+    def _track_started_task(self, acks_late, safe_to_retry):
+        ran = Mock(name='body')
+
+        @self.app.task(shared=False, track_started=True, acks_late=acks_late)
+        def add(x, y):
+            ran()
+            return x + y
+
+        add.backend = Mock(name='backend')
+        add.backend.store_result.side_effect = ConnectionError('backend gone')
+        add.backend._store_error_safe_to_retry.return_value = safe_to_retry
+        return add, ran
+
+    def test_track_started_backend_unavailable__acks_late_requeues(self):
+        add, ran = self._track_started_task(acks_late=True, safe_to_retry=True)
+
+        with pytest.raises(Reject) as excinfo:
+            self.trace(add, (2, 2), {}, eager=False)
+
+        assert excinfo.value.requeue is True
+        assert isinstance(excinfo.value.reason, ConnectionError)
+        ran.assert_not_called()
+        add.backend.mark_as_failure.assert_not_called()
+
+    def test_track_started_backend_unavailable__without_acks_late(self):
+        add, ran = self._track_started_task(acks_late=False, safe_to_retry=True)
+
+        with patch('celery.app.trace.report_internal_error'):
+            self.trace(add, (2, 2), {}, eager=False)
+
+        ran.assert_not_called()
+        add.backend.mark_as_failure.assert_called()
+
+    def test_track_started_store_error_not_safe_to_retry(self):
+        add, ran = self._track_started_task(acks_late=True, safe_to_retry=False)
+
+        with patch('celery.app.trace.report_internal_error'):
+            self.trace(add, (2, 2), {}, eager=False)
+
+        ran.assert_not_called()
+        add.backend.mark_as_failure.assert_called()
 
     def test_ignore_result_priority__request_overrides_task_true(self):
         @self.app.task(shared=False)

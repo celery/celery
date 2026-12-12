@@ -2,6 +2,8 @@
 import sys
 from time import monotonic
 
+from billiard.einfo import ExceptionInfo
+from billiard.exceptions import Terminated
 from greenlet import GreenletExit
 from kombu.asynchronous import timer as _timer
 
@@ -23,7 +25,7 @@ for mod in (mod for mod in sys.modules if mod.startswith(RACE_MODS)):
     for side in ('thread', 'threading', 'socket'):  # pragma: no cover
         if getattr(mod, side, None):
             import warnings
-            warnings.warn(RuntimeWarning(W_RACE % side))
+            warnings.warn(RuntimeWarning(W_RACE % side), stacklevel=2)
 
 
 def apply_target(target, args=(), kwargs=None, callback=None,
@@ -136,13 +138,18 @@ class TaskPool(base.BasePool):
 
     def grow(self, n=1):
         limit = self.limit + n
-        self._pool.resize(limit)
         self.limit = limit
+        self._pool.size = limit
+        # GreenPool.resize adjusts the semaphore counter directly without
+        # notifying greenthreads already blocked in GreenPool.spawn.
+        for _ in range(n):
+            self._pool.sem.release()
 
     def shrink(self, n=1):
         limit = self.limit - n
-        self._pool.resize(limit)
+        self._pool.sem.counter -= n
         self.limit = limit
+        self._pool.size = limit
 
     def terminate_job(self, pid, signal=None):
         if pid in self._pool_map.keys():
@@ -165,7 +172,19 @@ class TaskPool(base.BasePool):
             try:
                 return target(*args, **kwargs)
             except GreenletExit:
-                return (False, None, None)
+                # The greenlet was killed, e.g. a cold shutdown cancels
+                # the request and terminate_job() kills its greenlet.
+                # Report the job as terminated -- the failure prefork
+                # reports for a terminated job, which leaves a cancelled
+                # late-ack request unacknowledged so its message is
+                # redelivered -- instead of as a success: the old
+                # (False, None, None) return made Request.on_success()
+                # acknowledge a task that never finished, losing it.
+                # Same fix as the gevent pool (#11086).
+                try:
+                    raise Terminated('greenlet killed')
+                except Terminated:
+                    return (True, ExceptionInfo(), None)
         return killable_target
 
     def _add_to_pool_map(self, pid, greenlet):

@@ -45,16 +45,23 @@ class Timer(_timer.Timer):
         from gevent import Greenlet, GreenletExit
 
         class _Greenlet(Greenlet):
-            cancel = Greenlet.kill
+            def cancel(self, *args, **kwargs):
+                self.entry.cancel()
+                return self.kill(*args, **kwargs)
 
         self._Greenlet = _Greenlet
         self._GreenletExit = GreenletExit
         super().__init__(*args, **kwargs)
         self._queue = set()
 
+    @staticmethod
+    def _apply_entry(entry):
+        if not entry.canceled:
+            entry()
+
     def _enter(self, eta, priority, entry, **kwargs):
         secs = max(eta - monotonic(), 0)
-        g = self._Greenlet.spawn_later(secs, entry)
+        g = self._Greenlet.spawn_later(secs, self._apply_entry, entry)
         self._queue.add(g)
         g.link(self._entry_exit)
         g.entry = entry
@@ -71,6 +78,8 @@ class Timer(_timer.Timer):
 
     def clear(self):
         queue = self._queue
+        for g in list(queue):
+            g.entry.cancel()
         while queue:
             try:
                 queue.pop().kill()
@@ -126,12 +135,18 @@ class TaskPool(base.BasePool):
         return greenlet
 
     def grow(self, n=1):
-        self._pool._semaphore.counter += n
-        self._pool.size += n
+        self.limit += n
+        self._pool.size = self.limit
+        # Pool.spawn blocks on the semaphore when the pool is full.
+        # Release slots so autoscale wakes any task submissions waiting
+        # for capacity instead of waiting for a running greenlet to finish.
+        for _ in range(n):
+            self._pool._semaphore.release()
 
     def shrink(self, n=1):
         self._pool._semaphore.counter -= n
-        self._pool.size -= n
+        self.limit -= n
+        self._pool.size = self.limit
 
     def terminate_job(self, pid, signal=None):
         import gevent
@@ -142,16 +157,29 @@ class TaskPool(base.BasePool):
 
     @property
     def num_processes(self):
-        return len(self._pool)
+        return self.limit
 
     @staticmethod
     def _make_killable_target(target):
         def killable_target(*args, **kwargs):
+            from billiard.einfo import ExceptionInfo
+            from billiard.exceptions import Terminated
             from greenlet import GreenletExit
             try:
                 return target(*args, **kwargs)
             except GreenletExit:
-                return (False, None, None)
+                # The greenlet was killed, e.g. a cold shutdown cancels
+                # the request and terminate_job() kills its greenlet.
+                # Report the job as terminated -- the failure prefork
+                # reports for a terminated job, which leaves a cancelled
+                # late-ack request unacknowledged so its message is
+                # redelivered -- instead of as a success: the old
+                # (False, None, None) return made Request.on_success()
+                # acknowledge a task that never finished, losing it.
+                try:
+                    raise Terminated('greenlet killed')
+                except Terminated:
+                    return (True, ExceptionInfo(), None)
 
         return killable_target
 

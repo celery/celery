@@ -1,6 +1,6 @@
 """Google Cloud Storage result store backend for Celery."""
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from os import getpid
 from threading import RLock
 
@@ -67,7 +67,7 @@ class GCSBackendBase(KeyValueStoreBackend):
         self.project = conf.get('gcs_project')
         if not self.project:
             raise ImproperlyConfigured(
-                'Missing project:specify gcs_project to use gcs backend'
+                'Missing project: specify gcs_project to use gcs backend'
             )
         self.base_path = conf.get('gcs_base_path', '').strip('/')
         self._threadpool_maxsize = int(conf.get('gcs_threadpool_maxsize', 10))
@@ -95,7 +95,7 @@ class GCSBackendBase(KeyValueStoreBackend):
         key = bytes_to_str(key)
         blob = self._get_blob(key)
         if self.ttl:
-            blob.custom_time = datetime.utcnow() + timedelta(seconds=self.ttl)
+            blob.custom_time = datetime.now(timezone.utc) + timedelta(seconds=self.ttl)
         blob.upload_from_string(value, retry=self._retry_policy)
 
     def delete(self, key):
@@ -165,7 +165,11 @@ class GCSBackend(GCSBackendBase):
     """
 
     implements_incr = True
+    implements_add = True
     supports_native_join = True
+
+    # Blobs are uploaded from and downloaded to bytes.
+    supports_result_compression = True
 
     # Firestore parameters
     _collection_name = 'celery'
@@ -181,6 +185,7 @@ class GCSBackend(GCSBackendBase):
 
         self._firestore_lock = RLock()
         self._firestore_client = None
+        self._firestore_pid = getpid()
 
         self.firestore_project = self.app.conf.get(
             'firestore_project', self.project
@@ -198,13 +203,13 @@ class GCSBackend(GCSBackendBase):
 
         # make sure it's thread-safe, as creating a new client is expensive
         with self._firestore_lock:
-            if self._firestore_client and self._pid == getpid():
+            if self._firestore_client and self._firestore_pid == getpid():
                 return self._firestore_client
             # make sure each process gets its own connection after a fork
             self._firestore_client = firestore.Client(
                 project=self.firestore_project
             )
-            self._pid = getpid()
+            self._firestore_pid = getpid()
         return self._firestore_client
 
     def _is_firestore_ttl_policy_enabled(self):
@@ -258,6 +263,9 @@ class GCSBackend(GCSBackendBase):
         gid = request.group
         if not gid:
             return
+        # As in KeyValueStoreBackend.on_chord_part_return.
+        if not self._chord_part_returns(request):
+            return
         key = self.get_key_for_chord(gid)
         val = self.incr(key)
         size = request.chord.get("chord_size")
@@ -265,15 +273,11 @@ class GCSBackend(GCSBackendBase):
             deps = self._restore_deps(gid, request)
             if deps is None:
                 return
-            size = len(deps)
-        if val > size:  # pragma: no cover
-            logger.warning(
-                'Chord counter incremented too many times for %r', gid
-            )
-        elif val == size:
+            size = self._chord_header_size(deps)
+        if val >= size:
             # Read the deps once, to reduce the number of reads from GCS ($$)
             deps = self._restore_deps(gid, request)
-            if deps is None:
+            if deps is None or not self._complete_chord_once(request, deps):
                 return
             callback = maybe_signature(request.chord, app=app)
             j = deps.join_native
@@ -298,7 +302,7 @@ class GCSBackend(GCSBackendBase):
                 self.chord_error_from_stack(callback, chord_error)
             else:
                 try:
-                    callback.delay(ret)
+                    app.amqp._retry_publish(callback.delay, ret)
                 except Exception as exc:  # pylint: disable=broad-except
                     logger.exception('Chord %r raised: %r', gid, exc)
                     self.chord_error_from_stack(
@@ -309,6 +313,26 @@ class GCSBackend(GCSBackendBase):
                 deps.delete()
                 # Firestore doesn't have an exact ttl policy, so delete the key.
                 self._delete_chord_key(key)
+                self._delete_chord_part_keys(gid, deps)
+
+    def _add_chord_key(self, key, token):
+        doc = self._firestore_document(key)
+        data = {'token': token}
+        expires = self._chord_key_expires(self.ttl)
+        if expires:
+            data[self._field_expires] = datetime.now(timezone.utc) + timedelta(
+                seconds=expires)
+        try:
+            doc.create(data)
+        except Conflict:
+            return (doc.get().to_dict() or {}).get('token') == token
+        return True
+
+    def _chord_keys_exist(self, keys):
+        documents = [self._firestore_document(key) for key in keys]
+        found = {snapshot.id for snapshot in
+                 self.firestore_client.get_all(documents) if snapshot.exists}
+        return [bytes_to_str(key) in found for key in keys]
 
     def _restore_deps(self, gid, request):
         app = self.app
@@ -323,6 +347,9 @@ class GCSBackend(GCSBackendBase):
             )
             return
         if deps is None:
+            # As in KeyValueStoreBackend.on_chord_part_return.
+            if not self._claim_chord(gid):
+                return
             try:
                 raise ValueError(gid)
             except ValueError as exc:
@@ -334,6 +361,14 @@ class GCSBackend(GCSBackendBase):
                 )
         return deps
 
+    def _delete_keys(self, keys):
+        # A Firestore batch takes up to 500 writes.
+        for start in range(0, len(keys), 500):
+            batch = self.firestore_client.batch()
+            for key in keys[start:start + 500]:
+                batch.delete(self._firestore_document(key))
+            batch.commit()
+
     def _delete_chord_key(self, key):
         doc = self._firestore_document(key)
         doc.delete()
@@ -344,7 +379,7 @@ class GCSBackend(GCSBackendBase):
         Firestore ttl data is typically deleted within 24 hours after its
         expiration date.
         """
-        val_expires = datetime.utcnow() + timedelta(seconds=expires)
+        val_expires = datetime.now(timezone.utc) + timedelta(seconds=expires)
         doc = self._firestore_document(key)
         doc.set({self._field_expires: val_expires}, merge=True)
 

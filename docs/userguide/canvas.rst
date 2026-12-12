@@ -82,14 +82,6 @@ or even serialized and sent across the wire.
         >>> add.s(2, 2)()
         4
 
-    ``delay`` is our beloved shortcut to ``apply_async`` taking star-arguments:
-
-    .. code-block:: pycon
-
-        >>> result = add.delay(2, 2)
-        >>> result.get()
-        4
-
     ``apply_async`` takes the same arguments as the
     :meth:`Task.apply_async <@Task.apply_async>` method:
 
@@ -100,6 +92,26 @@ or even serialized and sent across the wire.
 
         >>> add.apply_async((2, 2), countdown=1)
         >>> add.signature((2, 2), countdown=1).apply_async()
+
+    ``delay`` is our beloved shortcut to ``apply_async`` taking star-arguments.
+    It works seamlessly with signatures:
+
+    .. code-block:: pycon
+
+        >>> add.delay(*args, **kwargs)
+        >>> add.signature(args, kwargs, **options).delay()
+
+        >>> add.delay(2, 2)
+        >>> add.signature((2, 2)).delay()
+
+    You can't pass ``options`` directly to a ``delay`` call. If you need options, you can
+    specify them during signature creation or use ``set`` on an already created signature
+    and then call ``delay``:
+
+    .. code-block:: pycon
+
+        >>> add.signature((2, 2), countdown=1).delay()
+        >>> add.signature((2, 2)).set(countdown=1).delay()
 
 - You can't define options with :meth:`~@Task.s`, but a chaining
   ``set`` call takes care of that:
@@ -152,6 +164,7 @@ creates partials:
 
             partial = subtract.s(10)    # incomplete: second arg only
             partial.delay(30)           # -> subtract(30, 10) = 20
+
         Here ``delay(30)`` prepends ``30`` as the first argument, resulting
         in ``subtract(30, 10)`` — not ``subtract(10, 30)``.
 
@@ -217,7 +230,7 @@ so it's not possible to call the signature with partial args/kwargs.
         >>> ~sig
 
         >>> # is the same as
-        >>> sig.delay().get()
+        >>> sig.apply_async().get()
 
 
 .. _canvas-callbacks:
@@ -599,8 +612,8 @@ you chain tasks together:
     proj.tasks.add(4, 4) | proj.tasks.mul(8) | proj.tasks.mul(10)
 
 
-Calling the chain will call the tasks in the current process
-and return the result of the last task in the chain:
+Calling the chain submits the first task to the broker for asynchronous execution
+and returns an ``AsyncResult`` for the last task in the chain:
 
 .. code-block:: pycon
 
@@ -892,6 +905,34 @@ Chords
 A chord is a task that only executes after all of the tasks in a group have
 finished executing.
 
+``countdown`` and ``eta`` passed to :meth:`~celery.chord.apply_async` (or set
+on the chord / on a ``group | task`` signature) delay the **header** tasks.
+They do not delay the body callback, and they do not change the
+``chord_unlock`` retry interval (that remains the ``countdown`` argument of
+:meth:`~celery.chord.run`).
+
+On backends without native chord support the body is dispatched by the
+``celery.chord_unlock`` task. If a worker is lost after dispatching the
+body but before acknowledging the task (with :setting:`task_acks_late`),
+the broker redelivers ``chord_unlock``. To stop the redelivered copy from
+dispatching the body a second time, the backend first records a dispatch
+claim under the synthetic result id ``chord-unlock-claim-<group_id>``, and
+only the copy holding the claim finishes the chord.
+
+A claim is leased: if the worker holding it has not finished within
+``chord_unlock_claim_lease`` seconds (a result backend attribute,
+60 seconds by default), the claim counts as abandoned and a redelivered
+``chord_unlock`` may take it over and finish the chord. The trade-off is
+deliberate: a worker killed while it holds the claim delays the body by
+up to the lease, where the body used to be dispatched again almost
+immediately. Each chord also leaves one extra stored result (the claim)
+until results expire.
+
+The database backend decides claims and lease takeovers atomically.
+Backends without such a primitive, such as the filesystem backend, use
+the base read-after-write claim instead: each copy stores its claim and
+reads it back, and a copy whose token is no longer the stored one treats
+the chord as already claimed by another copy.
 
 Let's calculate the sum of the expression
 :math:`1 + 1 + 2 + 2 + 3 + 3 ... n + n` up to a hundred digits.
@@ -1003,14 +1044,91 @@ an errback to the chord callback:
     >>> c = (group(add.s(i, i) for i in range(10)) |
     ...      tsum.s().on_error(on_chord_error.s())).delay()
 
+Celery supports two errback calling styles for chord errors. An unbound
+errback that accepts ``(request, exc, traceback)`` receives those three
+arguments as shown above. An errback that accepts a single argument, and
+a bound errback declared with ``@app.task(bind=True)``, is dispatched as
+a task and receives the id of the failed chord callback instead.
+
 Chords may have callback and errback signatures linked to them, which addresses
 some of the issues with linking signatures to groups.
 Doing so will link the provided signature to the chord's body which can be
 expected to gracefully invoke callbacks just once upon completion of the body,
 or errbacks just once if any task in the chord header or body fails.
 
-This behavior can be manipulated to allow error handling of the chord header using the :ref:`task_allow_error_cb_on_chord_header <task_allow_error_cb_on_chord_header>` flag.
+This behavior can be manipulated to allow error handling of the chord header
+using the :setting:`task_allow_error_cb_on_chord_header` flag.
 Enabling this flag will cause the chord header to invoke the errback for the body (default behavior) *and* any task in the chord's header that fails.
+
+.. versionchanged:: 5.7
+
+    You can also pass ``link`` and ``link_error`` to ``chord.apply_async()``.
+    ``link`` is linked to the body the same way ``chord.link()`` links it.
+    ``link_error`` is added to the body's options or, when the body is a
+    group, to each of its tasks, the same way ``chord.link_error()`` links
+    it, so the tasks keep their own errbacks. If the group has its own
+    ``link_error``, which replaces those of its tasks when it runs, it's
+    added there instead, and runs wherever the group's own errbacks run.
+    The :setting:`task_allow_error_cb_on_chord_header` setting doesn't
+    apply to ``link_error``, so an errback passed this way isn't added to
+    the header tasks. Previously, passing them raised :exc:`TypeError`.
+
+    When a header task fails and the body is a group, each task of the
+    group now calls its own errbacks as well as those of the group, each
+    errback once, so an errback linked with ``chord.link_error()`` or
+    passed as ``link_error`` runs once for each task of the group. A chord
+    in the group calls those of its body, and a chain those linked to the
+    chain itself.
+
+.. _canvas-replacing-tasks:
+
+Replacing a task with a workflow
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+A bound task can use :meth:`~@Task.replace` to replace itself with another
+signature at runtime.  This is useful when the input determines the shape of
+the workflow, such as splitting a variable-length collection into parallel
+tasks and reducing their results afterwards.
+
+For example, this task replaces itself with a group followed by a callback:
+
+.. code-block:: python
+
+    from celery import group
+
+
+    @app.task
+    def add_one(value):
+        return value + 1
+
+
+    @app.task
+    def total(values):
+        return sum(values)
+
+
+    @app.task(bind=True)
+    def add_and_total(self, values):
+        workflow = group(add_one.s(value) for value in values) | total.s()
+        return self.replace(workflow)
+
+The replacement inherits the task ID and Celery links the callbacks,
+errbacks, and any remaining tasks in the original chain to the replacement.
+As a result, callers can continue to track the original result while workers
+execute the dynamically created workflow.
+
+The replacement above is a chord, so it requires a result backend that
+supports chords (see :ref:`chord-important-notes`).  Replacing a task with a
+bare group also creates a chord, and the original result becomes the list of
+results returned by that group.
+
+Pass an unevaluated signature to ``replace``; do not call ``delay`` or
+``apply_async`` on it first.  Always return ``self.replace(...)``.  In a
+worker, ``replace`` raises :exc:`~celery.exceptions.Ignore` to end the task,
+so nothing after it runs.  When the task runs eagerly, ``replace`` returns the
+replacement's result instead, and returning it makes that the task's result.
+As with other canvas workflows, avoid waiting for the replacement result
+inside the task.
 
 .. _chord-important-notes:
 
@@ -1039,6 +1157,10 @@ Example decorated task:
     @app.task(ignore_result=False)
     def another_task(project):
         do_something()
+
+A chord whose header tasks take longer than :setting:`result_expires` can
+lose its bookkeeping, and its body then never runs. Set
+:setting:`result_chord_expires` for chords that run that long.
 
 By default the synchronization step is implemented by having a recurring task
 poll the completion of the group every second, calling the signature when

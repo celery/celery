@@ -1,3 +1,4 @@
+import gc
 import logging
 import platform
 import time
@@ -9,16 +10,22 @@ import pytest
 
 import celery
 from celery import chain, chord, group
+from celery.app.routes import Router
+from celery.backends.base import SyncBackendMixin
 from celery.canvas import StampingVisitor
-from celery.signals import task_received
+from celery.signals import before_task_publish, task_received
 from celery.utils.serialization import UnpickleableExceptionWrapper
 from celery.worker import state as worker_state
 
 from .conftest import TEST_BACKEND, get_active_redis_channels, get_redis_connection
-from .tasks import (ClassBasedAutoRetryTask, ExpectedException, add, add_ignore_result, add_not_typed, add_pydantic,
-                    add_pydantic_string_annotations, fail, fail_unpickleable, print_unicode, retry, retry_once,
-                    retry_once_headers, retry_once_priority, retry_unpickleable, return_properties,
-                    second_order_replace1, sleeping, soft_time_limit_must_exceed_time_limit)
+from .tasks import (AddParameterModel, ClassBasedAutoRetryTask, ExpectedException, add, add_ignore_result,
+                    add_not_typed, add_pydantic, add_pydantic_string_annotations, add_with_result, fail,
+                    fail_unpickleable, print_unicode, record_replaced_task_nesting, reject_then_succeed,
+                    reject_without_requeue, retry, retry_once, retry_once_headers, retry_once_ignore_result,
+                    retry_once_priority, retry_once_with_result, retry_unpickleable, retry_with_args_after_kwargs,
+                    retry_with_kwargs_after_args, return_properties, return_request_time_limits,
+                    second_order_replace1, sleeping, soft_time_limit_must_exceed_time_limit,
+                    task_with_declared_time_limits)
 
 TIMEOUT = 10
 
@@ -97,6 +104,33 @@ class test_tasks:
             assert result.ready() is True
             assert result.successful() is True
 
+    def test_task_sent_event_respects_publish_retry_limit(self, manager, monkeypatch):
+        app = manager.app
+        app.conf.update(
+            task_send_sent_event=True,
+            task_publish_retry_policy={'max_retries': 0},
+        )
+
+        with app.connection_for_write() as connection:
+            producer = app.amqp.Producer(connection)
+            basic_publish = producer.channel.basic_publish
+
+            def publish(*args, **kwargs):
+                # Fail the first task-sent event publish. With max_retries=0,
+                # this should not be retried.
+                if kwargs['routing_key'] == 'task.sent':
+                    raise OSError('Broker connection lost')
+                return basic_publish(*args, **kwargs)
+            monkeypatch.setattr(producer.channel, 'basic_publish', publish)
+
+            result = app.send_task(add.name, args=(1, 2), producer=producer)
+            assert result.get(timeout=TIMEOUT) == 3
+
+        buffered_events = app.amqp._event_dispatcher._outbound_buffer
+        assert len(buffered_events) == 1
+        event, _ = buffered_events[0]
+        assert event['uuid'] == result.id
+
     @flaky
     @pytest.mark.skip(reason="Broken test")
     def test_multiprocess_producer(self, manager):
@@ -129,6 +163,51 @@ class test_tasks:
         time.sleep(1)
         assert result.result is None
 
+    def test_send_task_without_ignore_result_uses_task_ignore_result(self, app, manager):
+        result = app.send_task(add_ignore_result.name, args=(1, 2))
+
+        def assert_completed():
+            assert result.id in worker_state.successful_requests
+
+        manager.wait_for(assert_completed, catch=(AssertionError,))
+        meta = app.backend.get_task_meta(result.id)
+
+        assert add_ignore_result.ignore_result is True
+        assert meta['status'] == celery.states.PENDING
+        assert meta['result'] is None
+
+    def test_send_task_without_ignore_result_stores_result(self, app, manager):
+        result = app.send_task(add_with_result.name, args=(1, 2))
+
+        def assert_completed():
+            assert result.id in worker_state.successful_requests
+
+        manager.wait_for(assert_completed, catch=(AssertionError,))
+        meta = app.backend.get_task_meta(result.id)
+
+        assert add_with_result.ignore_result is False
+        assert meta['status'] == celery.states.SUCCESS
+        assert meta['result'] == 3
+
+    @flaky
+    def test_reject_without_requeue_stores_failure(self, manager):
+        result = reject_without_requeue.delay()
+        with pytest.raises(celery.exceptions.Reject):
+            result.get(timeout=TIMEOUT)
+        assert result.status == 'FAILURE'
+        assert result.ready() is True
+        assert result.failed() is True
+        assert result.successful() is False
+
+    @flaky
+    def test_reject_with_requeue_redelivers_and_succeeds(self, manager):
+        result = reject_then_succeed.delay()
+        assert result.get(timeout=TIMEOUT) == 'second-pass'
+        assert result.status == 'SUCCESS'
+        assert result.ready() is True
+        assert result.failed() is False
+        assert result.successful() is True
+
     @flaky
     def test_pydantic_annotations(self, manager):
         """Tests task call with Pydantic model serialization."""
@@ -158,11 +237,65 @@ class test_tasks:
             assert result.successful() is True
 
     @flaky
+    def test_pydantic_model_arguments(self, manager):
+        """Tests task call with Pydantic models passed by the caller."""
+        results = []
+        for i in range(10):
+            results.append([i + i, add_pydantic.delay(AddParameterModel(x=i, y=i))])
+        results.append([4, add_pydantic.apply_async(kwargs={'data': AddParameterModel(x=2, y=2)})])
+        results.append([6, add_pydantic.s(AddParameterModel(x=3, y=3)).delay()])
+        results.append([8, add_pydantic_string_annotations.delay(AddParameterModel(x=4, y=4))])
+        for expected, result in results:
+            value = result.get(timeout=10)
+            assert value == {'result': expected}
+            assert result.status == 'SUCCESS'
+            assert result.ready() is True
+            assert result.successful() is True
+
+    @flaky
     def test_timeout(self, manager):
         """Testing timeout of getting results from tasks."""
         result = sleeping.delay(10)
         with pytest.raises(celery.exceptions.TimeoutError):
             result.get(timeout=5)
+
+    def test_wait_for_timeout_with_slow_backend(self, manager, monkeypatch):
+        """A slow backend poll must count against the wait_for timeout (#11111).
+
+        The fake clock advances 0.5s inside counting_get_task_meta, so
+        each poll costs 0.5s against a 1s timeout: the wait must raise
+        after exactly 2 polls. Without the fix the poll time is ignored
+        and the wait only times out after 6 polls (one per 0.2s sleep).
+        Advancing the clock in the mocked backend call, rather than on
+        every monotonic() call, keeps the test independent of how the
+        implementation reads the clock. The poll-interval sleep is
+        patched out too, so the test never really sleeps. Everything
+        else (real backend, real round-trip) is live. wait_for is called
+        directly: AsyncResult.get() takes the async consumer path on
+        backends that have one, which never polls. Skipped on backends
+        without a polling wait_for (e.g. redis, rpc).
+        """
+        backend = manager.app.backend
+        if not isinstance(backend, SyncBackendMixin):
+            raise pytest.skip('Backend has no polling wait_for')
+        polls = []
+        orig_get_task_meta = backend.get_task_meta
+        clock = [0.0]
+
+        def counting_get_task_meta(*args, **kwargs):
+            polls.append(1)
+            clock[0] += 0.5
+            return orig_get_task_meta(*args, **kwargs)
+
+        def fake_monotonic():
+            return clock[0]
+
+        monkeypatch.setattr(backend, 'get_task_meta', counting_get_task_meta)
+        monkeypatch.setattr('celery.backends.base.monotonic', fake_monotonic)
+        monkeypatch.setattr('time.sleep', lambda s: None)
+        with pytest.raises(celery.exceptions.TimeoutError):
+            backend.wait_for(str(uuid4()), timeout=1, interval=0.2)
+        assert len(polls) == 2
 
     @pytest.mark.timeout(60)
     @flaky
@@ -247,6 +380,22 @@ class test_tasks:
         assert result.ready() is True
         assert result.failed() is False
         assert result.successful() is False
+
+    @pytest.mark.parametrize('task_state', [celery.states.STARTED, 'PROGRESS'])
+    def test_revoke_keeps_state_of_task_started_elsewhere(self, manager, task_state):
+        if TEST_BACKEND.startswith('rpc'):
+            raise pytest.skip('Requires a backend that stores task states.')
+        backend = manager.app.backend
+        started, not_started = str(uuid4()), str(uuid4())
+        # Play another worker that has started a task. The session worker
+        # gets the revoke but doesn't run the task, so without terminate it
+        # must leave the state to the other worker.
+        backend.store_result(started, {'hostname': 'other@host'}, task_state)
+
+        # The worker replies once it has handled the revoke
+        assert manager.app.control.revoke([started, not_started], reply=True, timeout=10)
+        assert backend.get_state(started) == task_state
+        assert backend.get_state(not_started) == celery.states.REVOKED
 
     def test_revoked_by_headers_simple_canvas(self, manager):
         """Testing revoking of task using a stamped header"""
@@ -410,6 +559,21 @@ class test_tasks:
         assert result.get() == 'bar'
         assert result.status == 'SUCCESS'
 
+    def test_retry_switches_from_kwargs_to_args(self, manager):
+        result = retry_with_args_after_kwargs.apply_async(
+            kwargs={'foo': 1, 'bar': 2, 'label': 'kept'},
+        )
+        assert result.get(timeout=TIMEOUT) == {
+            'foo': 2, 'bar': 3, 'label': 'kept',
+            'retries': 1, 'is_eager': False,
+        }
+
+    def test_retry_switches_from_args_to_kwargs(self, manager):
+        result = retry_with_kwargs_after_args.apply_async(args=(1, 2))
+        assert result.get(timeout=TIMEOUT) == {
+            'foo': 2, 'bar': 2, 'retries': 1, 'is_eager': False,
+        }
+
     def test_retry_with_unpickleable_exception(self, manager):
         """Test a task that retries with an unpickleable exception.
 
@@ -516,14 +680,61 @@ class test_tasks:
         res = return_properties.apply_async(app_id="1234")
         assert res.get(timeout=TIMEOUT)["app_id"] == "1234"
 
-    @flaky
+    def test_router_fun__returned_dict_is_not_modified(self, manager):
+        # A router may return the same dict for every call, e.g. a value
+        # looked up in a settings mapping.
+        route = {'queue': 'celery'}
+        router = Router([lambda *args, **kwargs: route],
+                        manager.app.amqp.queues, app=manager.app)
+        first = return_properties.apply_async(router=router,
+                                              priority=7, expires=60)
+        second = return_properties.apply_async(router=router)
+        assert first.get(timeout=TIMEOUT)['priority'] == 7
+        properties = second.get(timeout=TIMEOUT)
+        assert not properties.get('priority')
+        assert 'expiration' not in properties
+        assert route == {'queue': 'celery'}
+
     def test_soft_time_limit_exceeding_time_limit(self):
 
         with pytest.raises(ValueError, match='soft_time_limit must be less than or equal to time_limit'):
-            result = soft_time_limit_must_exceed_time_limit.apply_async()
-            result.get(timeout=5)
+            soft_time_limit_must_exceed_time_limit.apply_async()
 
-            assert result.status == 'FAILURE'
+    @flaky
+    def test_request_time_limits_set_via_apply_async(self, manager):
+        """time_limit and soft_time_limit passed to apply_async must be accessible
+        via task.request.time_limit and task.request.soft_time_limit inside the task."""
+        result = return_request_time_limits.apply_async(time_limit=30, soft_time_limit=20)
+        data = result.get(timeout=TIMEOUT)
+        assert data['time_limit'] == 30
+        assert data['soft_time_limit'] == 20
+
+    @flaky
+    def test_request_time_limits_none_when_not_configured(self, manager):
+        """When no time limits are set, task.request.time_limit and
+        task.request.soft_time_limit must both be None."""
+        result = return_request_time_limits.apply_async()
+        data = result.get(timeout=TIMEOUT)
+        assert data['time_limit'] is None
+        assert data['soft_time_limit'] is None
+
+    @flaky
+    def test_request_time_limits_from_task_declaration(self, manager):
+        """A task with time_limit and soft_time_limit declared at class level must
+        expose those values via task.request.time_limit and task.request.soft_time_limit."""
+        result = task_with_declared_time_limits.apply_async()
+        data = result.get(timeout=TIMEOUT)
+        assert data['time_limit'] == 60
+        assert data['soft_time_limit'] == 45
+
+    @flaky
+    def test_apply_async_time_limits_override_task_declaration(self, manager):
+        """time_limit and soft_time_limit passed to apply_async must override
+        values declared at the task class level."""
+        result = task_with_declared_time_limits.apply_async(time_limit=10, soft_time_limit=5)
+        data = result.get(timeout=TIMEOUT)
+        assert data['time_limit'] == 10
+        assert data['soft_time_limit'] == 5
 
 
 class test_apply_tasks:
@@ -674,6 +885,38 @@ class test_task_redis_result_backend:
         new_channels = [channel for channel in get_active_redis_channels() if channel not in channels_before_test]
         assert new_channels == []
 
+    def test_retry_preserves_ignore_result_false(self, manager):
+        # Explicitly request that the task result is not ignored.
+        result = retry_once_ignore_result.apply_async(ignore_result=False)
+
+        def assert_completed():
+            assert result.id in worker_state.successful_requests
+
+        try:
+            manager.wait_for(assert_completed, catch=(AssertionError,))
+            meta = result.backend.get_task_meta(result.id)
+
+            assert meta['status'] == celery.states.SUCCESS
+            assert meta['result'] == 1
+        finally:
+            result.forget()
+
+    def test_retry_preserves_ignore_result_true(self, manager):
+        # Explicitly request that the task result is ignored.
+        result = retry_once_with_result.apply_async(ignore_result=True)
+
+        def assert_completed():
+            assert result.id in worker_state.successful_requests
+
+        try:
+            manager.wait_for(assert_completed, catch=(AssertionError,))
+            meta = result.backend.get_task_meta(result.id)
+
+            assert meta['status'] == celery.states.PENDING
+            assert meta['result'] is None
+        finally:
+            result.forget()
+
     @flaky
     def test_asyncresult_forget_cancels_subscription(self, manager):
         channels_before_test = get_active_redis_channels()
@@ -702,6 +945,11 @@ class test_task_redis_result_backend:
 
 
 class test_task_replacement:
+    @pytest.mark.parametrize('replacements', (0, 1, 3))
+    def test_replaced_task_nesting_increments(self, manager, replacements):
+        result = record_replaced_task_nesting.delay(replacements)
+        assert result.get(timeout=TIMEOUT) == list(range(replacements + 1))
+
     def test_replaced_task_nesting_level_0(self, manager):
         @task_received.connect
         def task_received_handler(request, **kwargs):
@@ -768,3 +1016,124 @@ class test_task_replacement:
         redis_messages = list(redis_connection.lrange("redis-echo", 0, -1))
         expected_messages = [b"In A", b"In B", b"In/Out C", b"Out B", b"Out A"]
         assert redis_messages == expected_messages
+
+
+class _SignalRecorder:
+    """Records the task ids seen by bound-method signal receivers."""
+
+    def __init__(self):
+        self.published = []
+        self.received = []
+
+    def on_before_task_publish(self, headers=None, **kwargs):
+        self.published.append(headers['id'])
+
+    def on_task_received(self, request=None, **kwargs):
+        self.received.append(request.id)
+
+    def connect(self):
+        before_task_publish.connect(self.on_before_task_publish)
+        task_received.connect(self.on_task_received)
+
+    def disconnect(self):
+        before_task_publish.disconnect(self.on_before_task_publish)
+        task_received.disconnect(self.on_task_received)
+
+
+class test_signal_bound_method_receivers:
+    """Bound methods of different instances are separate signal receivers.
+
+    Covers both the publishing side (``before_task_publish``) and the worker
+    side (``task_received``) with a real broker and worker.
+    """
+
+    def _run_task(self):
+        res = add.delay(1, 2)
+        assert res.get(timeout=TIMEOUT) == 3
+        return res.id
+
+    def test_each_instance_receives(self, manager):
+        a, b = _SignalRecorder(), _SignalRecorder()
+        a.connect()
+        b.connect()
+        try:
+            task_id = self._run_task()
+        finally:
+            a.disconnect()
+            b.disconnect()
+        for recorder in (a, b):
+            assert task_id in recorder.published
+            assert task_id in recorder.received
+
+    def test_disconnect_leaves_other_instance_connected(self, manager):
+        a, b = _SignalRecorder(), _SignalRecorder()
+        a.connect()
+        b.connect()
+        b.disconnect()
+        try:
+            task_id = self._run_task()
+        finally:
+            a.disconnect()
+        assert task_id in a.published
+        assert task_id in a.received
+        assert b.published == b.received == []
+
+    def test_other_instance_receives_after_garbage_collection(self, manager):
+        a, b = _SignalRecorder(), _SignalRecorder()
+        a.connect()
+        b.connect()
+        del a
+        gc.collect()
+        try:
+            task_id = self._run_task()
+        finally:
+            b.disconnect()
+        assert task_id in b.published
+        assert task_id in b.received
+
+
+class test_pool_acquire_timeout:
+    """Integration tests for broker_pool_acquire_timeout setting (#9929)."""
+
+    @flaky
+    def test_task_succeeds_with_pool_timeout_configured(self, manager):
+        """Normal task dispatch works with timeout configured."""
+        app = manager.app
+        orig = app.conf.broker_pool_acquire_timeout
+        app.conf.broker_pool_acquire_timeout = 30
+        try:
+            result = add.delay(1, 2)
+            assert result.get(timeout=TIMEOUT) == 3
+        finally:
+            app.conf.broker_pool_acquire_timeout = orig
+
+    @flaky
+    def test_pool_timeout_none_blocks_successfully(self, manager):
+        """Default None timeout (block forever) still works."""
+        app = manager.app
+        assert app.conf.broker_pool_acquire_timeout is None
+        result = add.delay(4, 5)
+        assert result.get(timeout=TIMEOUT) == 9
+
+    @flaky
+    def test_concurrent_apply_async_with_timeout(self, manager):
+        """Concurrent task dispatch with pool timeout doesn't block."""
+        from concurrent.futures import ThreadPoolExecutor, as_completed
+
+        app = manager.app
+        orig_timeout = app.conf.broker_pool_acquire_timeout
+        app.conf.broker_pool_acquire_timeout = 10
+        try:
+            results = []
+            with ThreadPoolExecutor(max_workers=20) as executor:
+                futures = [
+                    executor.submit(add.delay, i, i)
+                    for i in range(50)
+                ]
+                for future in as_completed(futures):
+                    results.append(future.result())
+            # All tasks should complete successfully
+            for r in results:
+                assert r.get(timeout=TIMEOUT) is not None
+        finally:
+            app.conf.broker_pool_acquire_timeout = orig_timeout

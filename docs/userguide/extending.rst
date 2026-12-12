@@ -662,13 +662,13 @@ logs:
 
 The ``print`` statements will be redirected to the logging subsystem after
 the worker has been initialized, so the "is starting" lines are time-stamped.
-You may notice that this does no longer happen at shutdown, this is because
+You may notice that this no longer happens at shutdown; this is because
 the ``stop`` and ``shutdown`` methods are called inside a *signal handler*,
 and it's not safe to use logging inside such a handler.
 Logging with the Python logging module isn't :term:`reentrant`:
 meaning you cannot interrupt the function then
 call it again later. It's important that the ``stop`` and ``shutdown`` methods
-you write is also :term:`reentrant`.
+you write are also :term:`reentrant`.
 
 Starting the worker with :option:`--loglevel=debug <celery worker --loglevel>`
 will show us more information about the boot process:
@@ -782,6 +782,16 @@ Preload options
 The :program:`celery` umbrella command supports the concept of 'preload
 options'.  These are special options passed to all sub-commands.
 
+.. versionchanged:: 5.7
+
+    Preload options now work with commands installed through the
+    ``celery.commands`` entry point (e.g. Flower). A callback that cannot
+    accept an option receives it only through ``user_preload_options``.
+    The signal is now sent for every sub-command. Built-in commands that
+    never used ``handle_preload_options``, such as :program:`report`, send
+    ``user_preload_options`` too, because ``consume_preload_options`` wraps
+    every command. That is the intended behavior.
+
 You can add new preload options, for example to specify a configuration
 template:
 
@@ -858,6 +868,16 @@ as the following:
     @click.option('--debug', is_flag=True)
     def flower(port, debug):
         print('Running our command')
+
+.. note::
+
+    Discovering entry-points requires scanning the metadata of every
+    installed package, which can be slow in environments with many
+    dependencies. Celery caches the result of this scan for the lifetime
+    of the process, so installing or removing a package that provides
+    entry-points (for the ``celery.commands``, ``celery.result_backends``,
+    or ``celery.beat_schedulers`` namespaces) only takes effect after the
+    process restarts.
 
 
 Worker API

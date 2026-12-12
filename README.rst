@@ -2,7 +2,7 @@
 
 |build-status| |coverage| |license| |wheel| |semgrep| |pyversion| |pyimp| |ocbackerbadge| |ocsponsorbadge|
 
-:Version: 5.6.2 (recovery)
+:Version: 5.7.0 (Collider)
 :Web: https://docs.celeryq.dev/en/stable/index.html
 :Download: https://pypi.org/project/celery/
 :Source: https://github.com/celery/celery/
@@ -65,7 +65,7 @@ Upstash
    :width: 200px
    :target: https://upstash.com/?code=celery
 
-`Upstash <http://upstash.com/?code=celery>`_ offers a serverless Redis database service,
+`Upstash <https://upstash.com/?code=celery>`_ offers a serverless Redis database service,
 providing a seamless solution for Celery users looking to leverage
 serverless architectures. Upstash's serverless Redis service is designed
 with an eventual consistency model and durable storage, facilitated
@@ -120,18 +120,20 @@ in such a way that the client enqueues an URL to be requested by a worker.
 What do I need?
 ===============
 
-Celery version 5.6.x runs on:
+Celery version 5.7.x runs on:
 
-- Python (3.9, 3.10, 3.11, 3.12, 3.13)
-- PyPy3.9+ (v7.3.12+)
+- Python (3.11+)
+- PyPy3.11+ (v8+)
 
-This is the last version of Celery which will support Python 3.9.
-Celery v5.7.x will work on Python 3.10 or newer versions.
+This is the last version of Celery which will support Python 3.11.
+Celery v5.8.x or 6.x will work on Python 3.12 or newer versions.
 
 If you're running an older version of Python, you need to be running
 an older version of Celery:
 
 
+- Python 3.10: Celery 5.6 or earlier.
+- Python 3.9: Celery 5.6 or earlier.
 - Python 3.8: Celery 5.5 or earlier.
 - Python 3.7: Celery 5.2 or earlier.
 - Python 3.6: Celery 5.1 or earlier.
@@ -240,12 +242,12 @@ It supports...
         - *zlib*, *bzip2* compression.
         - Cryptographic message signing.
 
-.. _`Eventlet`: http://eventlet.net/
-.. _`gevent`: http://gevent.org/
+.. _`Eventlet`: https://eventlet.net/
+.. _`gevent`: https://gevent.org/
 
 .. _RabbitMQ: https://rabbitmq.com
 .. _Redis: https://redis.io
-.. _SQLAlchemy: http://sqlalchemy.org
+.. _SQLAlchemy: https://sqlalchemy.org
 
 Framework Integration
 =====================
@@ -274,9 +276,9 @@ development easier, and sometimes they add important hooks like closing
 database connections at ``fork``.
 
 .. _`Django`: https://djangoproject.com/
-.. _`Pylons`: http://pylonsproject.org/
+.. _`Pylons`: https://pylonsproject.org/
 .. _`Flask`: https://flask.palletsprojects.com/
-.. _`web2py`: http://web2py.com/
+.. _`web2py`: https://web2py.com/
 .. _`Bottle`: https://bottlepy.org/
 .. _`Pyramid`: https://docs.pylonsproject.org/projects/pyramid/en/latest/
 .. _`pyramid_celery`: https://pypi.org/project/pyramid_celery/
@@ -365,14 +367,14 @@ Transports and Backends
 :``celery[sqs]``:
     for using Amazon SQS as a message transport.
 
-:``celery[tblib``]:
+:``celery[tblib]``:
     for using the ``task_remote_tracebacks`` feature.
 
 :``celery[memcache]``:
-    for using Memcached as a result backend (using ``pylibmc``)
+    for using Memcached as a result backend (using ``pymemcache``).
 
 :``celery[pymemcache]``:
-    for using Memcached as a result backend (pure-Python implementation).
+    alias of ``celery[memcache]``, kept for backward compatibility.
 
 :``celery[cassandra]``:
     for using Apache Cassandra/Astra DB as a result backend with the DataStax driver.
@@ -470,7 +472,7 @@ pip commands:
     $ pip install https://github.com/celery/billiard/zipball/main#egg=billiard
     $ pip install https://github.com/celery/py-amqp/zipball/main#egg=amqp
     $ pip install https://github.com/celery/kombu/zipball/main#egg=kombu
-    $ pip install https://github.com/celery/vine/zipball/main#egg=vine
+    $ pip install https://github.com/celery/vine/zipball/master#egg=vine
 
 With git
 ~~~~~~~~
@@ -600,6 +602,6 @@ file in the top distribution directory for the full license text.
     :target: https://pepy.tech/project/celery
 
 .. |deepwiki| image:: https://devin.ai/assets/deepwiki-badge.png
-    :alt: Ask http://DeepWiki.com
+    :alt: Ask https://DeepWiki.com
     :target: https://deepwiki.com/celery/celery
     :width: 125px

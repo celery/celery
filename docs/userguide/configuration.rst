@@ -52,9 +52,46 @@ have been moved into a new  ``task_`` prefix.
     Celery will still be able to read old configuration files until Celery 6.0.
     Afterwards, support for the old configuration files will be removed.
     We provide the ``celery upgrade`` command that should handle
-    plenty of cases (including :ref:`Django <latentcall-django-admonition>`).
+    plenty of cases (including :ref:`Django settings with a namespace <conf-django-namespace>`).
 
     Please migrate to the new configuration scheme as soon as possible.
+
+
+.. _conf-django-namespace:
+
+Django settings with a namespace
+--------------------------------
+
+The configuration names documented here use the new lowercase style, such as
+``broker_url`` and ``task_always_eager``.
+
+If you're configuring Celery from Django settings with a namespace:
+
+.. code-block:: python
+
+    app.config_from_object('django.conf:settings', namespace='CELERY')
+
+then those same settings must be written in uppercase and prefixed with
+``CELERY_`` in ``settings.py``:
+
+.. code-block:: python
+
+    CELERY_BROKER_URL = 'redis://localhost:6379/0'
+    CELERY_TASK_ALWAYS_EAGER = True
+    CELERY_WORKER_CONCURRENCY = 4
+
+Using the ``CELERY_`` namespace is recommended in Django projects because it
+keeps Celery settings separate from Django settings and settings used by other
+apps.
+
+If you're migrating an older Django project to the new setting names, the
+``celery upgrade`` command can update the names for you:
+
+.. code-block:: console
+
+    $ celery upgrade settings proj/settings.py --django
+
+For a complete Django example, see :ref:`django-first-steps`.
 
 
 ========================================== ==============================================
@@ -80,6 +117,7 @@ have been moved into a new  ``task_`` prefix.
 ``BROKER_HEARTBEAT``                       :setting:`broker_heartbeat`
 ``BROKER_LOGIN_METHOD``                    :setting:`broker_login_method`
 ``BROKER_NATIVE_DELAYED_DELIVERY_QUEUE_TYPE`` :setting:`broker_native_delayed_delivery_queue_type`
+``BROKER_POOL_ACQUIRE_TIMEOUT``            :setting:`broker_pool_acquire_timeout`
 ``BROKER_POOL_LIMIT``                      :setting:`broker_pool_limit`
 ``BROKER_USE_SSL``                         :setting:`broker_use_ssl`
 ``CELERY_CACHE_BACKEND``                   :setting:`cache_backend`
@@ -117,7 +155,7 @@ have been moved into a new  ``task_`` prefix.
 ``CELERY_REDIS_BACKEND_CREDENTIAL_PROVIDER`` :setting:`redis_backend_credential_provider`
 ``CELERY_RESULT_BACKEND``                  :setting:`result_backend`
 ``CELERY_MAX_CACHED_RESULTS``              :setting:`result_cache_max`
-``CELERY_MESSAGE_COMPRESSION``             :setting:`result_compression`
+``CELERY_RESULT_COMPRESSION``              :setting:`result_compression`
 ``CELERY_RESULT_EXCHANGE``                 :setting:`result_exchange`
 ``CELERY_RESULT_EXCHANGE_TYPE``            :setting:`result_exchange_type`
 ``CELERY_RESULT_EXPIRES``                  :setting:`result_expires`
@@ -135,7 +173,7 @@ have been moved into a new  ``task_`` prefix.
 ``CELERY_ACKS_ON_FAILURE_OR_TIMEOUT``      :setting:`task_acks_on_failure_or_timeout`
 ``CELERY_TASK_ALWAYS_EAGER``               :setting:`task_always_eager`
 ``CELERY_ANNOTATIONS``                     :setting:`task_annotations`
-``CELERY_COMPRESSION``                     :setting:`task_compression`
+``CELERY_MESSAGE_COMPRESSION``             :setting:`task_compression`
 ``CELERY_CREATE_MISSING_QUEUES``           :setting:`task_create_missing_queues`
 ``CELERY_CREATE_MISSING_QUEUE_TYPE``       :setting:`task_create_missing_queue_type`
 ``CELERY_CREATE_MISSING_QUEUE_EXCHANGE_TYPE`` :setting:`task_create_missing_queue_exchange_type`
@@ -381,6 +419,19 @@ methods that have been registered with :mod:`kombu.serialization.registry`.
 
     :ref:`calling-serializers`.
 
+.. setting:: task_repr_maxlevels
+
+``task_repr_maxlevels``
+~~~~~~~~~~~~~~~~~~~~~~~~~
+
+.. versionadded:: 5.7
+
+Default: 3.
+
+Maximum nesting depth used when generating ``argsrepr`` and ``kwargsrepr``.
+Deeper containers are shown as ``{...}`` / ``[...]``. Set to ``0`` or
+:const:`None` for no limit.
+
 .. setting:: task_publish_retry
 
 ``task_publish_retry``
@@ -611,6 +662,13 @@ has been executed, not *right before* (the default behavior).
 
     FAQ: :ref:`faq-acks_late-vs-retry`.
 
+.. note::
+
+    On RabbitMQ 4.0 and later, quorum queues drop a message (or dead-letter
+    it) after 20 redeliveries by default. A task that keeps crashing its
+    worker can disappear this way, and the worker won't log the drop.
+    See :ref:`quorum-queues-delivery-limit` for details.
+
 .. setting:: task_acks_on_failure_or_timeout
 
 ``task_acks_on_failure_or_timeout``
@@ -660,6 +718,25 @@ Configuring this setting only applies to tasks that are
 acknowledged **after** they have been executed and only if
 :setting:`task_acks_late` is enabled.
 
+.. versionchanged:: 5.7.1
+
+    A task whose message is requeued after a hard time limit is no longer
+    stored as ``FAILURE`` for that run. Its errbacks,
+    :meth:`~celery.app.task.Task.on_failure` and
+    :meth:`~celery.app.task.Task.after_return` are not called, and the
+    :signal:`task_failure` signal and the ``task-failed`` event are not
+    sent. The task runs again, and that run stores the result. To get a
+    ``FAILURE`` for each run that exceeds its limit, leave this setting
+    enabled.
+
+.. note::
+
+    A task that exceeds its hard time limit on every run is requeued each
+    time. On RabbitMQ 4.0 and later, quorum queues drop a message (or
+    dead-letter it) after 20 redeliveries by default, and nothing is then
+    stored for the task. See :ref:`quorum-queues-delivery-limit` for
+    details.
+
 .. setting:: task_reject_on_worker_lost
 
 ``task_reject_on_worker_lost``
@@ -678,7 +755,50 @@ worker.
 .. warning::
 
     Enabling this can cause message loops; make sure you know
-    what you're doing.
+    what you're doing. See :setting:`task_retry_on_worker_lost` for a way
+    to limit how many times a task is sent again.
+
+.. note::
+
+    On RabbitMQ 4.0 and later, quorum queues drop a message (or dead-letter
+    it) after 20 redeliveries by default. A task that keeps crashing its
+    worker can disappear this way, and the worker won't log the drop.
+    See :ref:`quorum-queues-delivery-limit` for details.
+
+.. setting:: task_retry_on_worker_lost
+
+``task_retry_on_worker_lost``
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+.. versionadded:: 5.7
+
+Default: Disabled.
+
+When the worker process executing a task exits abruptly (e.g. it's killed
+by the OOM killer), send the task again the same way
+:meth:`Task.retry() <celery.app.task.Task.retry>` would, instead of
+re-queuing the original message. This means
+:attr:`~celery.app.task.Task.max_retries` and
+:attr:`~celery.app.task.Task.default_retry_delay` apply, and once the
+retries run out the task is marked as failed.
+
+This takes precedence over :setting:`task_reject_on_worker_lost`. If
+sending the retry fails, the task falls back to the normal
+:setting:`task_reject_on_worker_lost` behaviour.
+
+A few things to keep in mind:
+
+- The task is sent again after
+  :attr:`~celery.app.task.Task.default_retry_delay` (180 seconds by
+  default), not right away.
+- These retries count towards the same
+  :attr:`~celery.app.task.Task.max_retries` as calls to
+  :meth:`Task.retry() <celery.app.task.Task.retry>` made by the task itself.
+- It also applies when :setting:`task_acks_late` is disabled.
+- It only covers a pool child process dying while the main worker process
+  keeps running. If the whole worker is killed (for example the container
+  is OOM-killed), nothing is left to retry the task, so this setting has
+  no effect.
 
 .. setting:: task_default_rate_limit
 
@@ -815,7 +935,7 @@ Default: :const:`False`
     setting to :const:`True` by default to preserve backward compatibility
     with the automatic retry behavior that was previously provided by an
     internal ``@retry`` decorator. Other backends continue to default to
-    :const:`False`.
+    :const:`False`. Setting it to :const:`None` also gives :const:`True`.
 
 If enabled, the backend will try to retry on the event of recoverable
 exceptions instead of propagating the exception.
@@ -855,6 +975,7 @@ Default: Inf
     setting to ``3`` by default to preserve backward compatibility with the
     behavior previously provided by an internal ``@retry`` decorator.
     Other backends continue to default to :const:`Inf` (unlimited retries).
+    Setting it to :const:`None` also gives ``3``.
 
 This is the maximum number of retries in case of recoverable exceptions.
 
@@ -903,6 +1024,12 @@ Result serialization format.
 See :ref:`calling-serializers` for information about supported
 serialization formats.
 
+.. versionchanged:: 5.7
+
+    The database backend now honors this setting; see the note under
+    :ref:`conf-database-result-backend` for details on what changes for
+    existing deployments.
+
 .. setting:: result_compression
 
 ``result_compression``
@@ -910,8 +1037,33 @@ serialization formats.
 
 Default: No compression.
 
+.. versionchanged:: 5.7
+
+    This setting is now applied to stored results. It was accepted but never
+    used before 5.7, so results were always stored uncompressed. Every worker
+    and client that reads results has to be on 5.7 or later before you turn
+    it on. An unknown compression method now raises
+    :exc:`~celery.exceptions.ImproperlyConfigured` instead of being ignored.
+
 Optional compression method used for task results.
 Supports the same options as the :setting:`task_compression` setting.
+
+A compressed result is stored as binary data, so this setting is only
+honoured by backends that can hold a payload of arbitrary bytes and hand it
+back unchanged. Those are the Redis, MongoDB, Cassandra, DynamoDB,
+Google Cloud Storage and file-system backends. On any other backend the
+setting is ignored, a warning is emitted when the backend is created, and
+results are stored uncompressed.
+
+For Redis configured with ``decode_responses=True``, this setting is also
+ignored, a warning is emitted, and results are stored uncompressed.
+
+Each compressed result records which method compressed it, so a worker or
+client reads a compressed result correctly whether or not it has this
+setting turned on itself, and results written before the setting was turned
+on stay readable. Older versions of Celery don't know how to read a
+compressed result at all, so when you roll this out, upgrade every worker
+and client first and turn the setting on afterwards.
 
 .. setting:: result_extended
 
@@ -921,7 +1073,18 @@ Supports the same options as the :setting:`task_compression` setting.
 Default: ``False``
 
 Enables extended task result attributes (name, args, kwargs, worker,
-retries, queue, delivery_info) to be written to backend.
+retries, queue, stamps) to be written to backend.
+
+.. versionadded:: 5.7
+    Added storing task stamping metadata (``stamps``) in the database backend.
+
+.. note::
+
+    When using the database backend with :setting:`result_extended` set to ``True``,
+    task stamping metadata is stored in a ``stamps`` column. For existing database deployments
+    upgrading with an already-created ``celery_taskmeta`` table, operators must execute the
+    appropriate DDL migration to add the column before upgrading (e.g., ``ALTER TABLE celery_taskmeta ADD COLUMN stamps BLOB;``
+    or ``BYTEA`` on PostgreSQL); this migration is required as result writes will otherwise fail.
 
 .. setting:: result_expires
 
@@ -947,6 +1110,56 @@ on backend specifications).
 
     When using the database or filesystem backend, ``celery beat`` must be
     running for the results to be expired.
+
+See :setting:`result_chord_expires` for chords whose header tasks run longer
+than this.
+
+.. setting:: result_chord_expires
+
+``result_chord_expires``
+~~~~~~~~~~~~~~~~~~~~~~~~
+
+.. versionadded:: 5.7
+
+Default: Same as :setting:`result_expires`.
+
+Time (in seconds, or a :class:`~datetime.timedelta` object) a chord's
+bookkeeping is kept after the chord starts or after one of its header tasks
+finishes. With the cache backend, each header task's result is also kept that
+long after the task finishes, and never for less than :setting:`result_expires`.
+When the chord finishes, the header results get :setting:`result_expires` back.
+If it runs out before the chord's last header task finishes, the chord's body
+never runs, so set it longer than the chord's total run time.
+A value of 0 means the chord's bookkeeping never expires while the chord is
+open, and the saved header of a chord with nested groups never expires.
+The bookkeeping of a chord that never completes, for example after a lost
+header task, is then never removed.
+
+.. note::
+
+    For the moment this only works with the cache and Redis backends.
+
+    Memcached reads an expiry over 30 days as an absolute time, so keep this
+    setting at 30 days or less with the cache backend.
+
+.. setting:: result_failure_expires
+
+``result_failure_expires``
+~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+.. versionadded:: 5.7
+
+Default: Same as :setting:`result_expires`.
+
+Time (in seconds, or a :class:`~datetime.timedelta` object) for when after
+the results of failed tasks will be deleted. Use it to keep failures longer,
+or shorter, than other results. A value of 0 means failed results never expire.
+
+Only results in the ``FAILURE`` state use this setting.
+
+.. note::
+
+    For the moment this only works with the Redis backend.
 
 .. setting:: result_cache_max
 
@@ -994,7 +1207,7 @@ Default: Disabled by default.
 
 Path to class that implements backend.
 
-Allows to override backend implementation.
+Allows overriding the backend implementation.
 This can be useful if you need to store additional metadata about executed tasks,
 override retry policies, etc.
 
@@ -1036,6 +1249,24 @@ Database backend settings
 
         result_backend_always_retry = True
         result_backend_max_retries = 10
+
+.. note::
+
+    **Database backend now honors** :setting:`result_serializer`
+
+    Prior to Celery 5.7, the database backend always stored the ``result``
+    column of the ``celery_taskmeta`` and ``celery_tasksetmeta`` tables as a
+    Python pickle, regardless of the configured :setting:`result_serializer`
+    (see `celery/celery#3025 <https://github.com/celery/celery/issues/3025>`_).
+    As of 5.7, the column holds the bytes produced by whatever serializer you
+    configure, exactly like every other result backend.
+
+    No schema change or migration is required: the column type on the
+    database side is unchanged, only what gets written into it. Rows written
+    by an earlier Celery version are always a pickle blob no matter what
+    :setting:`result_serializer` says, and are still read back correctly
+    after upgrading — the backend detects and unpickles them automatically.
+    Only newly written results use the configured serializer.
 
 Database URL Examples
 ~~~~~~~~~~~~~~~~~~~~~
@@ -1105,6 +1336,16 @@ strings (this is the part of the URI that comes after the ``db+`` prefix).
 
         CREATE INDEX ix_celery_taskmeta_date_done ON celery_taskmeta (date_done);
         CREATE INDEX ix_celery_tasksetmeta_date_done ON celery_tasksetmeta (date_done);
+
+.. versionchanged:: 5.7.1
+
+    The database result backend now stores and compares ``date_done`` as
+    naive UTC timestamps everywhere. Previously, on SQLite and MySQL
+    ``date_done`` was stored in local time while
+    :meth:`~celery.backends.database.DatabaseBackend.cleanup` compared against
+    UTC, and on PostgreSQL with a non-UTC server time zone aware timestamps
+    were shifted to the server's local time. Rows written before upgrading keep
+    their original timestamp offset until they expire.
 
 .. setting:: database_create_tables_at_setup
 
@@ -1198,6 +1439,62 @@ you to customize the table names:
         'group': 'myapp_groupmeta',
     }
 
+.. versionchanged:: 5.7
+
+    The ``date_done`` indexes are named after the configured tables
+    (``ix_myapp_taskmeta_date_done`` above), so apps with different table
+    names can share a database or schema. Tables created before this change
+    keep their existing index.
+
+.. note::
+
+    Starting in Celery 5.7, the database result backend supports storing task
+    children in the ``children`` column of ``celery_taskmeta``.
+    Celery automatically attempts to add this missing column to existing tables
+    at startup. If your database user does not have DDL / ``ALTER TABLE`` permissions,
+    you can execute the migration manually:
+
+    .. code-block:: sql
+
+        ALTER TABLE celery_taskmeta ADD COLUMN children BLOB;  -- SQLite / MySQL
+        ALTER TABLE celery_taskmeta ADD COLUMN children BYTEA; -- PostgreSQL
+
+.. setting:: database_engine_callback
+
+``database_engine_callback``
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+.. versionadded:: 5.7
+
+Default: :const:`None`.
+
+An optional callable (or dotted import path to one) that receives the
+SQLAlchemy engine immediately after it's created. Use this to register
+event listeners or apply any engine-level customization.
+
+This is useful for deployments that need per-connection authentication,
+such as injecting JWT tokens or using IAM-based auth via a ``do_connect``
+listener.
+
+Example configuration:
+
+.. code-block:: python
+
+    from sqlalchemy import event
+
+    def register_do_connect(engine):
+        @event.listens_for(engine, 'do_connect')
+        def on_connect(dialect, conn_rec, cargs, cparams):
+            cparams['password'] = get_auth_token()
+
+    app.conf.database_engine_callback = register_do_connect
+
+Can also be set as a dotted import path:
+
+.. code-block:: python
+
+    app.conf.database_engine_callback = 'myapp.db:register_do_connect'
+
 .. _conf-rpc-result-backend:
 
 RPC backend settings
@@ -1237,10 +1534,58 @@ E.g.
 Cache backend settings
 ----------------------
 
+.. versionchanged:: 5.7
+
+    The Memcached cache backend now uses :pypi:`pymemcache` exclusively.
+    Support for the :pypi:`pylibmc` and :pypi:`python-memcached` libraries
+    has been removed.
+
+.. versionchanged:: 5.7.1
+
+    A chord now completes once, after every header task stored its result,
+    even when the broker delivers a header task again. A copy that returns
+    after the chord completed no longer calls the body's errbacks, and a
+    chord whose header result was lost fails. The backend adds a key for
+    each header task that returns, and one for the chord when it completes,
+    with the memcached ``add`` command, and keeps them for twice
+    :setting:`result_expires`, or twice :setting:`result_chord_expires` when
+    that is longer, but at most 30 days. It deletes the header tasks' keys
+    when the chord completes.
+
+    Upgrade the workers of a chord together, or let running chords finish
+    first. While workers with and without this change share a chord, a
+    header task delivered twice can leave it pending or run its body twice.
+    So can a chord with a group in its header, such as a chain that ends in
+    a group.
+
 .. note::
 
-    The cache backend supports the :pypi:`pylibmc` and :pypi:`python-memcached`
-    libraries. The latter is used only if :pypi:`pylibmc` isn't installed.
+    The cache backend requires the :pypi:`pymemcache` library, which can be
+    installed with ``pip install celery[memcache]`` (or
+    ``celery[pymemcache]``).
+
+    When upgrading from an earlier version, keep the following in mind:
+
+    * Install :pypi:`pymemcache`: :pypi:`pylibmc` and
+      :pypi:`python-memcached` are no longer used, even if installed.
+    * The ``pylibmc://`` URL scheme is still accepted as an alias of
+      ``memcache://`` for backward compatibility.
+    * The ``behaviors`` and ``binary`` keys of
+      :setting:`cache_backend_options` are specific to :pypi:`pylibmc`.
+      They are now ignored and emit a deprecation warning. Other options
+      are passed to the :pypi:`pymemcache` client, so remove any option it
+      doesn't support.
+    * The client now waits for the server reply on every write and uses a
+      5 second connection and socket timeout by default. See
+      :setting:`cache_backend_options` to change these defaults.
+    * The ``get_best_memcache()`` and ``import_best_memcache()`` helpers of
+      :mod:`celery.backends.cache` are deprecated in favor of
+      ``get_memcache_client()``.
+    * When several servers are configured, a
+      :class:`pymemcache.client.hash.HashClient` is used to distribute keys
+      across them, which may lead to a different key distribution than with
+      :pypi:`pylibmc`. Results stored before the upgrade may not be found
+      afterwards.
 
 Using a single Memcached server:
 
@@ -1270,14 +1615,41 @@ The "memory" backend stores the cache in memory only:
 
 Default: ``{}`` (empty mapping).
 
-You can set :pypi:`pylibmc` options using the :setting:`cache_backend_options`
-setting:
+You can set :pypi:`pymemcache` client options using the
+:setting:`cache_backend_options` setting:
 
 .. code-block:: python
 
     cache_backend_options = {
-        'binary': True,
-        'behaviors': {'tcp_nodelay': True},
+        'connect_timeout': 2,
+        'timeout': 2,
+        'no_delay': True,
+    }
+
+Unless set in this setting, Celery passes the following options to the
+client:
+
+* ``default_noreply``: ``False``, so that the client reads the server reply
+  and raises an error when a result can't be stored (for example when it's
+  larger than the memcached item size limit). Setting it to ``True`` saves
+  one round trip per write, but failed writes are then silently ignored.
+* ``connect_timeout`` and ``timeout``: ``5.0`` seconds, so that an
+  unresponsive server doesn't block the worker forever. Set them to
+  ``None`` to wait indefinitely.
+
+The following extra options enable retries by wrapping the client in a
+:class:`pymemcache.client.retrying.RetryingClient`:
+
+* ``retry_attempts``: number of attempts (enables retries when set).
+* ``retry_delay``: delay in seconds between attempts.
+* ``retry_for``: list of exceptions to retry for.
+* ``do_not_retry_for``: list of exceptions to not retry for.
+
+.. code-block:: python
+
+    cache_backend_options = {
+        'retry_attempts': 3,
+        'retry_delay': 0.5,
     }
 
 .. setting:: cache_backend
@@ -1659,6 +2031,17 @@ Default: None.
 The read consistency used. Values can be ``ONE``, ``TWO``, ``THREE``, ``QUORUM``, ``ALL``,
 ``LOCAL_QUORUM``, ``EACH_QUORUM``, ``LOCAL_ONE``.
 
+.. versionchanged:: 5.7
+
+    Workers also use this level when they store a result: each write
+    attempt first reads the newest row of the task and skips the write
+    if that row is ``SUCCESS``. This adds one read per attempted write.
+    A level stricter than :setting:`cassandra_write_consistency` can
+    make writes fail while nodes are down, and a weaker one, such as
+    ``ONE``, can miss a ``SUCCESS`` stored on another replica.
+    The read and the write are separate steps. Two runs of the same
+    task that overlap can still both write.
+
 .. setting:: cassandra_write_consistency
 
 ``cassandra_write_consistency``
@@ -1987,6 +2370,26 @@ Timeout in seconds for reading of an azure block blob.
 GCS backend settings
 --------------------
 
+.. versionchanged:: 5.7.1
+
+    A chord now completes once, after every header task stored its result,
+    even when the broker delivers a header task again. A copy that returns
+    after the chord completed no longer calls the body's errbacks, and a
+    chord whose header result was lost fails. The backend creates a
+    Firestore document for each header task that returns, and one for the
+    chord when it completes, and keeps them for twice
+    :setting:`result_expires`, :setting:`result_chord_expires` or
+    ``gcs_ttl``, whichever is longest. It deletes the header tasks'
+    documents when the chord completes. When a document already exists, the
+    backend reads it, so the service account also needs read access to the
+    Firestore collection.
+
+    Upgrade the workers of a chord together, or let running chords finish
+    first. While workers with and without this change share a chord, a
+    header task delivered twice can leave it pending or run its body twice.
+    So can a chord with a group in its header, such as a chain that ends in
+    a group.
+
 .. note::
 
     This gcs backend driver requires :pypi:`google-cloud-storage` and :pypi:`google-cloud-firestore`.
@@ -2059,7 +2462,7 @@ For example to auto remove results after 24 hours::
 Default: 10.
 
 Threadpool size for GCS operations. Same value defines the connection pool size.
-Allows to control the number of concurrent operations. For example::
+Allows controlling the number of concurrent operations. For example::
 
     gcs_threadpool_maxsize = 20
 
@@ -2140,6 +2543,26 @@ Result is always serialized as text.
 
 AWS DynamoDB backend settings
 -----------------------------
+
+.. versionchanged:: 5.7.1
+
+    A chord now completes once, after every header task stored its result,
+    even when the broker delivers a header task again. A copy that returns
+    after the chord completed no longer calls the body's errbacks, and a
+    chord whose header result was lost fails. The backend stores an item for
+    each header task that returns, and one for the chord when it completes,
+    with a conditional ``PutItem``. It deletes the header tasks' items when
+    the chord completes. With ``ttl_seconds`` set, it keeps the others for
+    twice :setting:`result_expires`, :setting:`result_chord_expires` or
+    ``ttl_seconds``, whichever is longest. Without ``ttl_seconds`` the
+    chord's item, and the items of a chord that never completes, are not
+    removed, as results aren't.
+
+    Upgrade the workers of a chord together, or let running chords finish
+    first. While workers with and without this change share a chord, a
+    header task delivered twice can leave it pending or run its body twice.
+    So can a chord with a group in its header, such as a chain that ends in
+    a group.
 
 .. note::
 
@@ -2294,7 +2717,9 @@ This is a dict supporting the following keys:
 
 * ``port``
 
-    The port the Couchbase server is listening to. Defaults to ``8091``.
+    The key-value port of the Couchbase server. Defaults to the SDK's,
+    ``11210``. ``8091``, the HTTP port and the previous default, is ignored,
+    since the SDK can't connect to it.
 
 * ``bucket``
 
@@ -2719,7 +3144,10 @@ See :ref:`routing-options-rabbitmq-priorities`.
 
 Default: :const:`None`.
 
-See :ref:`routing-options-rabbitmq-priorities`.
+The interpretation of the priority value is broker-specific. With RabbitMQ,
+higher numbers denote higher priority; with Redis, priority ``0`` is the
+highest priority. See :ref:`routing-options-rabbitmq-priorities` and
+:ref:`redis-message-priorities`.
 
 .. setting:: task_inherit_parent_priority
 
@@ -3019,8 +3447,8 @@ a connection was closed.
 If the heartbeat value is 10 seconds, then
 the heartbeat will be monitored at the interval specified
 by the :setting:`broker_heartbeat_checkrate` setting (by default
-this is set to double the rate of the heartbeat value,
-so for the 10 seconds, the heartbeat is checked every 5 seconds).
+this is set to triple the rate of the heartbeat value,
+so for the 10 seconds, the heartbeat is checked about every 3.33 seconds).
 
 .. setting:: broker_heartbeat_checkrate
 
@@ -3028,13 +3456,13 @@ so for the 10 seconds, the heartbeat is checked every 5 seconds).
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 :transports supported: ``pyamqp``
 
-Default: 2.0.
+Default: 3.0.
 
 At intervals the worker will monitor that the broker hasn't missed
 too many heartbeats. The rate at which this is checked is calculated
 by dividing the :setting:`broker_heartbeat` value with this value,
-so if the heartbeat is 10.0 and the rate is the default 2.0, the check
-will be performed every 5 seconds (twice the heartbeat sending rate).
+so if the heartbeat is 10.0 and the rate is the default 3.0, the check
+will be performed about every 3.33 seconds (three checks per negotiated heartbeat interval).
 
 .. setting:: broker_use_ssl
 
@@ -3115,6 +3543,26 @@ contention can arise and you should consider increasing the limit.
 If set to :const:`None` or 0 the connection pool will be disabled and
 connections will be established and closed for every use.
 
+.. setting:: broker_pool_acquire_timeout
+
+``broker_pool_acquire_timeout``
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+.. versionadded:: 5.7
+
+Default: :const:`None` (block indefinitely).
+
+The maximum number of seconds Celery will wait when high-level sending APIs
+such as :meth:`~celery.app.base.Celery.send_task` or
+:meth:`~celery.app.task.Task.apply_async` acquire a connection or producer
+from the broker pool. When all :setting:`broker_pool_limit` connections are in
+use, such calls will block up to this many seconds before raising
+:exc:`~celery.exceptions.OperationalError`.
+
+Set this to a positive number (e.g. ``120``) to prevent these calls from
+blocking indefinitely under high concurrency. When :const:`None`, the
+previous behavior of blocking without a timeout is preserved.
+
 .. setting:: broker_connection_timeout
 
 ``broker_connection_timeout``
@@ -3159,7 +3607,9 @@ exceeded.
 ``broker_connection_retry_on_startup``
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-Default: Enabled.
+Default: :const:`None`, which falls back to
+:setting:`broker_connection_retry` and so is enabled unless you have
+disabled that.
 
 Automatically try to establish the connection to the AMQP broker on Celery startup if it is unavailable.
 
@@ -3328,6 +3778,40 @@ but if mostly CPU-bound, try to keep it close to the
 number of CPUs on your machine. If not set, the number of CPUs/cores
 on the host will be used.
 
+The command-line equivalent is the
+:option:`--concurrency <celery worker --concurrency>` argument.
+
+.. versionadded:: 5.7
+   The ``"auto"`` value.
+
+Accepts an integer or the string ``"auto"``. Setting it to ``"auto"``
+(equivalent to passing ``--concurrency=auto``) sizes the ``prefork``
+pool from the CPU resources available to the worker process on Linux:
+
+* the scheduler affinity mask (``taskset``, cpusets,
+  ``docker run --cpuset-cpus``), read via :func:`os.process_cpu_count`
+  or :func:`os.sched_getaffinity`, and
+* the cgroup CFS bandwidth quota (``cpu.max`` on cgroup v2,
+  ``cpu.cfs_quota_us`` / ``cpu.cfs_period_us`` on cgroup v1). The
+  worker's own cgroup is resolved from ``/proc/self/cgroup`` and every
+  ancestor up to the root is inspected; the smallest quota found wins,
+  so a limit set on a Kubernetes pod, a Docker container or a systemd
+  slice (``CPUQuota=``) is honored.
+
+The result is ``ceil(quota)``, clamped to at least 1 and at most the
+affinity CPU count. A fractional quota of 1.5 CPUs therefore yields 2
+processes, so the whole quota can be consumed at the cost of some CFS
+throttling; integer quotas are unaffected. When no quota is set the
+affinity CPU count is used and the worker logs at INFO level that no
+quota was found.
+
+For greenlet pools (``gevent``, ``eventlet``), the thread pool and the
+``solo`` pool, ``"auto"`` is a no-op and resolves to the affinity CPU
+count: concurrency for the IO pools is bound by memory and file
+descriptors, not CPU, and ``solo`` always runs one task at a time. On
+non-Linux platforms or when no cgroup CPU controller is mounted,
+``"auto"`` resolves to the affinity CPU count as well.
+
 .. setting:: worker_prefetch_multiplier
 
 ``worker_prefetch_multiplier``
@@ -3347,6 +3831,9 @@ To limit the broker to only deliver one message per process at a time,
 set :setting:`worker_prefetch_multiplier` to 1. Changing that setting to 0
 will allow the worker to keep consuming as many messages as it wants.
 
+The command-line equivalent is the
+:option:`--prefetch-multiplier <celery worker --prefetch-multiplier>` argument.
+
 If you need to completely disable broker prefetching while still using
 early acknowledgments, enable :setting:`worker_disable_prefetch`.
 When this option is enabled the worker only fetches a task from the broker
@@ -3359,7 +3846,9 @@ when one of its processes is available.
 You can also enable this via the :option:`--disable-prefetch <celery worker --disable-prefetch>`
 command line flag.
 
-For more on prefetching, read :ref:`optimizing-prefetch-limit`
+For more on prefetching, including how this setting interacts with late
+acknowledgment when reserving one task at a time, read
+:ref:`optimizing-prefetch-limit`.
 
 .. setting:: worker_eta_task_limit
 
@@ -3393,6 +3882,7 @@ memory, potentially causing out-of-memory issues.
     implied by :setting:`worker_prefetch_multiplier` would exceed this cap, the
     worker will stop consuming new messages until previously received tasks have
     been acknowledged.
+
 .. setting:: worker_disable_prefetch
 
 ``worker_disable_prefetch``
@@ -3700,9 +4190,15 @@ If enabled, the event receiver's queue will be marked as *durable*, meaning it w
 :transports supported: ``amqp``
 .. versionadded:: 5.6
 
-Default: ``False``
+Default: ``True``
 
 If enabled, the event queue will be *exclusive* to the current connection and automatically deleted when the connection closes.
+
+.. versionchanged:: 5.7
+
+   The default was changed from ``False`` to ``True`` for compatibility with RabbitMQ 4.3.0,
+   which no longer permits transient non-exclusive queues by default.
+   See `RabbitMQ Deprecated Features List <https://www.rabbitmq.com/release-information/deprecated-features-list>`_.
 
 .. warning::
 
@@ -3880,10 +4376,16 @@ If set to ``True``, the control exchange and queue will be durable — they will
 ``control_queue_exclusive``
 ---------------------------
 
-- **Default:** ``False``
+- **Default:** ``True``
 - **Type:** ``bool``
 
-If set to ``True``, the control queue will be exclusive to a single connection. This is generally not recommended in distributed environments.
+If set to ``True``, the control queue will be exclusive to a single connection.
+
+.. versionchanged:: 5.7
+
+   The default was changed from ``False`` to ``True`` for compatibility with RabbitMQ 4.3.0,
+   which no longer permits transient non-exclusive queues by default.
+   See `RabbitMQ Deprecated Features List <https://www.rabbitmq.com/release-information/deprecated-features-list>`_.
 
 .. warning::
 
@@ -3937,6 +4439,21 @@ The format to use for log messages.
 See the Python :mod:`logging` module for more information about log
 formats.
 
+.. setting:: worker_log_datefmt
+
+``worker_log_datefmt``
+~~~~~~~~~~~~~~~~~~~~~~
+
+.. versionadded:: 5.7
+
+Default: :const:`None`.
+
+The format to use for the ``%(asctime)s`` field of log messages, for example
+``"%Y-%m-%d %H:%M:%S"``. When unset, the :mod:`logging` module default is
+used, which appends milliseconds after a comma.
+
+See :meth:`logging.Formatter.formatTime` for the accepted directives.
+
 .. setting:: worker_task_log_format
 
 ``worker_task_log_format``
@@ -3946,13 +4463,24 @@ Default:
 
 .. code-block:: text
 
-    "[%(asctime)s: %(levelname)s/%(processName)s]
-        %(task_name)s[%(task_id)s]: %(message)s"
+    "[%(asctime)s: %(levelname)s/%(processName)s] %(task_name)s[%(task_id)s]: %(message)s"
 
 The format to use for log messages logged in tasks.
 
 See the Python :mod:`logging` module for more information about log
 formats.
+
+.. setting:: worker_task_log_datefmt
+
+``worker_task_log_datefmt``
+~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+.. versionadded:: 5.7
+
+Default: :const:`None`.
+
+The format to use for the ``%(asctime)s`` field of log messages logged in
+tasks. Behaves like :setting:`worker_log_datefmt`.
 
 .. setting:: worker_redirect_stdouts
 
@@ -4074,6 +4602,31 @@ Default: Disabled by default.
 
 If enabled the worker pool can be restarted using the
 :control:`pool_restart` remote control command.
+
+.. setting:: worker_pool_start_method
+
+``worker_pool_start_method``
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+.. versionadded:: 5.7
+
+Default: ``"fork"``.
+
+Start method used to create the child processes of the prefork pool. Only
+meaningful for the prefork pool; ignored by the eventlet/gevent/solo pools.
+
+- ``"fork"`` (default): children are created with ``fork()``. This is fast,
+  and shares the parent's already-imported modules and memory copy-on-write,
+  but is **unsafe** when the parent process has started threads or uses
+  C-extensions that are not fork-safe (for example gRPC, ``psycopg`` or
+  CUDA), and can deadlock or corrupt state in the children.
+- ``"spawn"``: each child is started in a fresh Python interpreter. This is
+  safe in the presence of threads and fork-unsafe C-extensions, at the cost
+  of slower start-up, higher memory usage, and the requirement that the app
+  and task arguments are picklable and that your entry point is guarded by
+  ``if __name__ == '__main__':``. A replacement child has to finish importing
+  your application within :setting:`worker_proc_alive_timeout`, so raise that
+  setting for applications that take longer to import.
 
 .. setting:: worker_autoscaler
 
@@ -4255,12 +4808,120 @@ that it's possible to shut down in a timely manner.
 Default: None.
 
 When using cron, the number of seconds :mod:`~celery.bin.beat` can look back
-when deciding whether a cron schedule is due. When set to `None`, cronjobs that
-are past due will always run immediately.
+when deciding whether a cron schedule is due. Only the most recent missed run
+time is considered: if it's within the deadline the task runs immediately,
+otherwise it waits until its next scheduled time. When set to `None`, cronjobs
+that are past due will always run immediately.
 
 .. warning::
 
     Setting this higher than 3600 (1 hour) is highly discouraged.
+
+.. setting:: beat_enable_remote_control
+
+``beat_enable_remote_control``
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+.. versionadded:: 5.7
+
+Default: Disabled.
+
+If enabled, :mod:`~celery.bin.beat` joins the same remote-control
+(pidbox) exchange the workers use, as a node named
+``celerybeat@hostname``, and answers :program:`celery inspect ping`.
+This makes it possible to health-check the beat process, for example
+as a Kubernetes liveness probe:
+
+.. code-block:: console
+
+    $ celery -A proj inspect ping -t 5 -d celerybeat@$(hostname)
+
+The command exits with a non-zero status when beat doesn't reply
+within the timeout. Note that :option:`--timeout <celery inspect
+--timeout>` defaults to one second, which a probe that also has to
+establish a broker connection can easily exceed.
+
+Beat replies with the same ``{'ok': 'pong'}`` a worker sends, and stops
+replying once the scheduler falls behind -- see
+:setting:`beat_remote_control_max_tick_age`.
+
+The node name defaults to ``celerybeat@hostname`` and can be set with
+:option:`--hostname <celery beat --hostname>`. The setting itself can be
+overridden per process with
+:option:`--enable-remote-control <celery beat --enable-remote-control>`.
+
+Note that when this is enabled, beat will also show up as a node in
+the output of destination-less :program:`celery inspect ping` and
+:program:`celery status`. Beat only implements the ``ping`` command;
+all other remote-control commands are ignored.
+
+Only standalone :program:`celery beat` is affected: a beat scheduler
+embedded in a worker (:option:`-B <celery worker -B>`) never starts a
+remote-control node, since the worker already answers for that
+process.
+
+The control node connects on its own, separately from the scheduler,
+under the same settings the worker uses:
+:setting:`broker_connection_retry_on_startup` for its first attempt
+when that is set, :setting:`broker_connection_retry` otherwise -- which
+is the default, since the startup setting defaults to :const:`None` --
+and :setting:`broker_connection_max_retries` for how long it keeps
+trying.
+
+**Once it gives up, it stays given up.** The scheduler carries on
+running and firing tasks, but beat answers no remote control commands
+for the rest of the process's life and logs an error saying so. A
+connection that drops after it was established gets one further attempt
+under the same settings; if that one also gives up, it is likewise
+final. Nothing here requires you to have disabled anything: on stock
+settings, a broker unreachable for longer than
+:setting:`broker_connection_max_retries` allows reaches the same place.
+
+That matters if you use :program:`celery inspect ping` as a liveness
+probe. The probe keeps failing, so a supervisor restarts beat and the
+connection is attempted afresh, which is the recovery. Without such a
+probe nothing notices, so check beat's log if remote control stops
+answering while the scheduler seems fine.
+
+Availability: RabbitMQ (AMQP) and Redis transports (the same
+transports that support worker remote control).
+
+.. setting:: beat_remote_control_max_tick_age
+
+``beat_remote_control_max_tick_age``
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+.. versionadded:: 5.7
+
+Default: :const:`None` (twice the scheduler's loop interval).
+
+Only has an effect when :setting:`beat_enable_remote_control` is
+enabled.
+
+Seconds the scheduler may go without completing a pass before beat
+stops answering :program:`celery inspect ping`. The control node runs
+in a thread of its own, so without this a ping would be answered even
+by a beat whose scheduler loop had wedged -- the exact failure a health
+check exists to catch.
+
+The default tolerates exactly one missed pass, measured against the
+interval the scheduler actually settled on -- a scheduler class may
+choose its own when :setting:`beat_max_loop_interval` is unset, as
+``django-celery-beat`` does -- and never drops below a floor of sixty
+seconds, so that a single slow pass on a short-interval scheduler is
+not mistaken for a stall.
+
+Beat records a tick when it starts, so a process that wedges before its
+first tick goes stale on the same schedule rather than looking healthy
+forever.
+
+Beat declines by staying silent, because :program:`celery inspect`
+exits non-zero only when no node replies at all; an error reply would
+leave the exit status at zero. Each refusal is logged as a warning, so
+a probe running once a minute against a stalled beat produces a warning
+a minute.
+
+Set to ``0`` to answer regardless of how long ago the last tick was.
 
 .. setting:: beat_logfile
 
