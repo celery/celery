@@ -161,3 +161,28 @@ def count_result_channels(self, count: int) -> int:
         group(noop.si(), noop.si()).apply_async()
     pubsub = self.backend.result_consumer._pubsub
     return len(pubsub.channels) if pubsub is not None else 0
+
+
+@shared_task
+def log_errback(request, exc, traceback):
+    print(f"log_errback called for {request.id}")
+
+
+@shared_task(bind=True)
+def lose_process_before_storing_result(self):
+    """SIGKILL this pool process when it's about to store the result.
+
+    That is after the task's link or next chain step was sent.
+    """
+    def die(*args, **kwargs):
+        os.kill(os.getpid(), SIGKILL)
+
+    self.backend.mark_as_done = die
+    return 1
+
+
+@shared_task(bind=True, time_limit=2)
+def exceed_time_limit_before_storing_result(self):
+    """Hang until the hard time limit when about to store the result."""
+    self.backend.mark_as_done = lambda *args, **kwargs: sleep(60)
+    return 1

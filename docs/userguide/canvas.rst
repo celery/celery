@@ -250,6 +250,28 @@ to ``apply_async``:
 The callback will only be applied if the task exited successfully,
 and it will be applied with the return value of the parent task as argument.
 
+.. versionchanged:: 5.8
+
+    The error callbacks no longer run beside a callback that was already
+    sent. With the prefork pool, a pool process that has sent the callbacks
+    writes the task's return value and child task ids to a marker file on
+    the worker host, then removes it once the result is stored. If the pool
+    process is lost or hits the hard time limit in between, the worker
+    stores ``SUCCESS`` from the marker instead of ``FAILURE``.
+
+    The marker files live in a private directory (mode ``0700``) that the
+    pool creates under ``/dev/shm`` where it exists, else in the system
+    temporary directory, and removes when it stops. A worker killed with
+    ``SIGKILL`` leaves the directory behind. The pool passes its path to
+    its processes in the ``_CELERY_CALLBACKS_MARKER_DIR`` environment
+    variable, which programs started by a task also inherit. It's internal,
+    so don't set it yourself.
+
+    A loss in the microseconds between sending the callbacks and writing
+    the marker can still run both. A result that can't be stored after the
+    callbacks were sent is recorded as ``FAILURE``, but the error callbacks
+    aren't called and the rest of the chain isn't failed.
+
 As I mentioned earlier, any arguments you add to a signature,
 will be prepended to the arguments specified by the signature itself!
 

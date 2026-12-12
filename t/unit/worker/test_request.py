@@ -15,12 +15,13 @@ from kombu.utils.uuid import uuid
 
 from celery import states
 from celery.app.task import Context
-from celery.app.trace import (TraceInfo, build_tracer, fast_trace_task, mro_lookup, reset_worker_optimizations,
-                              setup_worker_optimizations, trace_task, trace_task_ret)
+from celery.app.trace import (TraceInfo, _set_callbacks_marker_dir, _write_callbacks_marker, build_tracer,
+                              fast_trace_task, mro_lookup, reset_worker_optimizations, setup_worker_optimizations,
+                              trace_task, trace_task_ret)
 from celery.backends.base import BaseDictBackend
 from celery.exceptions import (Ignore, InvalidTaskError, Reject, Replaced, Retry, TaskRevokedError, Terminated,
                                TimeLimitExceeded, WorkerLostError)
-from celery.signals import task_failure, task_retry, task_revoked
+from celery.signals import after_task_publish, task_failure, task_retry, task_revoked
 from celery.utils.time import maybe_make_aware
 from celery.worker import request as module
 from celery.worker import strategy
@@ -2811,6 +2812,221 @@ class test_Request(RequestCase):
         req.on_failure(einfo)
 
         req._success_was_stored.assert_not_called()
+
+
+def _worker_lost():
+    try:
+        raise WorkerLostError('Worker exited prematurely: signal 9 (SIGKILL).')
+    except WorkerLostError:
+        return ExceptionInfo()
+
+
+class ChildLost(BaseException):
+    """The pool process died here: nothing after this point runs."""
+
+
+class test_callbacks_marker(RequestCase):
+    """#10954: a pool process lost after it sent the task's link."""
+
+    @pytest.fixture(autouse=True)
+    def marker_dir(self, tmp_path):
+        _set_callbacks_marker_dir(str(tmp_path))
+        yield str(tmp_path)
+        _set_callbacks_marker_dir(None)
+
+    def _tasks(self):
+        errbacks = []
+
+        @self.app.task(shared=False)
+        def report_failure(request, exc, traceback):
+            errbacks.append(type(exc).__name__)
+
+        @self.app.task(shared=False)
+        def announce(result):
+            return result
+
+        return announce, report_failure, errbacks
+
+    def _trace(self, job, **request):
+        # What the pool process gets: headers plus the embedded callbacks
+        # and errbacks, as in Request.execute().
+        tracer = build_tracer(self.mytask.name, self.mytask, app=self.app, eager=False)
+        child_request = dict(job._request_dict, **(job._payload[2] or {}), **request)
+        return tracer(job.id, job.args, job.kwargs, child_request)
+
+    def _write_marker(self, job, result=42):
+        _write_callbacks_marker(self.mytask.backend, job.id, result, job._context)
+
+    def _run_crash(self, crash_at):
+        announce, report_failure, errbacks = self._tasks()
+        published, ops, dead = [], [], []
+        job = self.xRequest(callbacks=[announce.s()], errbacks=[report_failure.s()])
+        backend = self.mytask.backend
+
+        def on_publish(sender=None, **_):
+            if sender == announce.name:
+                published.append(sender)
+
+        def wrap(name):
+            real = getattr(backend, name)
+
+            def call(*args, **kwargs):
+                if published:
+                    if dead or len(ops) == crash_at:
+                        dead.append(name)
+                        raise ChildLost(name)
+                    ops.append(name)
+                return real(*args, **kwargs)
+            return call
+
+        after_task_publish.connect(on_publish, weak=False)
+        try:
+            with patch.multiple(backend, get=wrap('get'), set=wrap('set'),
+                                delete=wrap('delete'), mget=wrap('mget')):
+                try:
+                    self._trace(job)
+                except ChildLost:
+                    pass
+        finally:
+            after_task_publish.disconnect(on_publish)
+        if not dead:
+            return None, ops
+        job.on_failure(_worker_lost())
+        return {'link': len(published), 'errback': len(errbacks),
+                'state': backend.get_status(job.id)}, ops
+
+    @pytest.mark.parametrize('crash_at', range(2))
+    def test_link_and_errback_never_both(self, crash_at):
+        # Lose the pool process at each backend call after the link is sent.
+        outcome, ops = self._run_crash(crash_at)
+        if outcome is None:
+            pytest.skip(f'no backend call #{crash_at} after the publish ({ops})')
+        assert outcome == {'link': 1, 'errback': 0, 'state': states.SUCCESS}, ops
+
+    def test_promote_stores_success_and_skips_errbacks(self, marker_dir):
+        _, report_failure, errbacks = self._tasks()
+        job = self.xRequest(errbacks=[report_failure.s()])
+        self._write_marker(job)
+        job.on_failure(_worker_lost())
+        assert self.mytask.backend.get_status(job.id) == states.SUCCESS
+        assert self.mytask.backend.get_result(job.id) == 42
+        assert errbacks == []
+        assert os.listdir(marker_dir) == []
+
+    def test_promote_acks_late_message(self):
+        self.mytask.acks_late = True
+        job = self.xRequest()
+        self._write_marker(job)
+        job.on_failure(_worker_lost())
+        job.on_ack.assert_called_once()
+        job.on_reject.assert_not_called()
+
+    def test_promote_acks_late_with_reject_on_worker_lost(self):
+        # The link is out: requeueing would run the task and the link again.
+        self.mytask.acks_late = True
+        self.mytask.reject_on_worker_lost = True
+        job = self.xRequest()
+        self._write_marker(job)
+        job.on_failure(_worker_lost())
+        job.on_ack.assert_called_once()
+        job.on_reject.assert_not_called()
+
+    def test_promote_sends_task_succeeded(self):
+        job = self.xRequest()
+        self._write_marker(job)
+        with patch.object(job, 'send_event') as send_event:
+            job.on_failure(_worker_lost())
+        assert [c.args[0] for c in send_event.call_args_list] == ['task-succeeded']
+
+    def test_promote_restores_children_from_marker(self):
+        announce, _, _ = self._tasks()
+        job = self.xRequest(callbacks=[announce.s()])
+        backend = self.mytask.backend
+        # The pool process writes the marker with the link's result, then
+        # dies before mark_as_done().
+        with patch.object(backend, 'mark_as_done', side_effect=ChildLost):
+            with pytest.raises(ChildLost):
+                self._trace(job)
+        fresh = self.xRequest(id=job.id, callbacks=[announce.s()])
+        fresh.on_failure(_worker_lost())
+        assert backend.get_status(job.id) == states.SUCCESS
+        assert len(self.app.AsyncResult(job.id).children) == 1
+
+    def test_promote_makes_no_backend_read(self):
+        # Only _success_was_stored() reads the backend from on_failure(),
+        # with its bounded retry (#10957).
+        job = self.xRequest()
+        self._write_marker(job)
+        backend = self.mytask.backend
+        with patch.object(backend, '_get_task_meta_for',
+                          wraps=backend._get_task_meta_for) as read, \
+                patch.object(backend, '_ensure_retryable',
+                             wraps=backend._ensure_retryable) as retryable:
+            job.on_failure(_worker_lost())
+        assert read.call_count == 2  # _success_was_stored() and the SUCCESS write
+        assert retryable.call_args_list[0].kwargs['max_retries'] == 3
+
+    def test_promote_store_error_still_skips_errbacks(self):
+        _, report_failure, errbacks = self._tasks()
+        job = self.xRequest(errbacks=[report_failure.s()])
+        self._write_marker(job)
+        with patch.object(self.mytask.backend, 'mark_as_done',
+                          side_effect=ConnectionError('backend gone')):
+            job.on_failure(_worker_lost())
+        assert errbacks == []
+
+    def test_no_marker_records_failure(self):
+        _, report_failure, errbacks = self._tasks()
+        job = self.xRequest(errbacks=[report_failure.s()])
+        job.on_failure(_worker_lost())
+        assert self.mytask.backend.get_status(job.id) == states.FAILURE
+        assert errbacks == ['WorkerLostError']
+
+    def test_unreadable_marker_records_failure(self, marker_dir):
+        _, report_failure, errbacks = self._tasks()
+        job = self.xRequest(errbacks=[report_failure.s()])
+        self._write_marker(job)
+        (path,) = os.listdir(marker_dir)
+        with open(os.path.join(marker_dir, path), 'wb') as fh:
+            fh.write(b'not a payload')
+        job.on_failure(_worker_lost())
+        assert self.mytask.backend.get_status(job.id) == states.FAILURE
+        assert os.listdir(marker_dir) == []
+
+    def test_success_already_stored_removes_marker(self, marker_dir):
+        # Lost after mark_as_done() but before the marker was removed.
+        job = self.xRequest()
+        self._write_marker(job)
+        self.mytask.backend.mark_as_done(job.id, 42)
+        with patch.object(self.mytask.backend, 'mark_as_done') as mark_as_done:
+            job.on_failure(_worker_lost())
+        mark_as_done.assert_not_called()
+        assert os.listdir(marker_dir) == []
+
+    def test_other_failures_ignore_marker(self):
+        job = self.xRequest()
+        self._write_marker(job)
+        try:
+            raise KeyError('boom')
+        except KeyError:
+            job.on_failure(ExceptionInfo())
+        assert self.mytask.backend.get_status(job.id) == states.FAILURE
+
+    def test_hard_time_limit_after_callbacks_stores_success(self, marker_dir):
+        # A hard time limit kills the pool process too. The pool calls
+        # on_failure() and then on_timeout() for it.
+        _, report_failure, errbacks = self._tasks()
+        job = self.xRequest(errbacks=[report_failure.s()])
+        self._write_marker(job)
+        try:
+            raise TimeLimitExceeded(2)
+        except TimeLimitExceeded:
+            job.on_failure(ExceptionInfo())
+        job.on_timeout(soft=False, timeout=2)
+        assert self.mytask.backend.get_status(job.id) == states.SUCCESS
+        assert self.mytask.backend.get_result(job.id) == 42
+        assert errbacks == []
+        assert os.listdir(marker_dir) == []
 
 
 class test_create_request_class(RequestCase):
