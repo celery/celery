@@ -195,6 +195,15 @@ class test_chain:
         c = add.s(4, 4) | add.s(8) | add.s(16)
         assert c().get(timeout=TIMEOUT) == 32
 
+    def test_unfrozen_chain_returns_the_new_value_on_reuse(self, manager):
+        workflow = chain(identity.s(), identity.s())
+
+        first = workflow.delay(1)
+        assert first.get(timeout=TIMEOUT) == 1
+
+        second = workflow.delay(2)
+        assert second.get(timeout=TIMEOUT) == 2
+
     @flaky
     def test_single_chain(self, manager):
         c = chain(add.s(3, 4))()
