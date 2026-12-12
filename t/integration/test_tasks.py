@@ -75,8 +75,9 @@ class test_tasks:
     def test_autoretry_limit_is_local_to_one_execution(self, manager):
         # The session worker reuses the same task instance across messages.
         with pytest.raises(ValueError, match='forced'):
-            retry_with_temporary_limit.delay(True).get(timeout=TIMEOUT)
-        assert retry_with_temporary_limit.delay(False).get(timeout=TIMEOUT) == 1
+            retry_with_temporary_limit.delay('forced').get(timeout=TIMEOUT)
+        assert retry_with_temporary_limit.delay('transient').get(timeout=TIMEOUT) == 1
+        assert retry_with_temporary_limit.delay('manual').get(timeout=TIMEOUT) is False
 
     def test_simple_call(self):
         """Tests direct simple call of task"""

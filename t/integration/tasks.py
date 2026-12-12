@@ -684,8 +684,12 @@ def task_with_declared_time_limits(self):
 
 
 @shared_task(bind=True, autoretry_for=(ValueError,), max_retries=1, default_retry_delay=0)
-def retry_with_temporary_limit(self, force_failure):
-    if force_failure:
+def retry_with_temporary_limit(self, mode):
+    if mode == 'manual' and not self.request.retries:
+        raise self.retry(max_retries=2, countdown=0)
+    if mode == 'manual':
+        return hasattr(self, 'override_max_retries')
+    if mode == 'forced':
         raise self.retry(exc=ValueError('forced'), max_retries=0)
     if not self.request.retries:
         raise ValueError('transient')
