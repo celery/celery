@@ -698,9 +698,11 @@ class test_add_to_chord:
             res = c.apply()
         assert res.get() == [0, 5, 6]
         # The eager tracer reports each result with store_result=False.
-        assert {(name, args[-1]) for name, args, _ in backend.mock_calls} == {
-            ('mark_as_done', False),
-        }
+        # remove_pending_result only drops bookkeeping of the ready groups.
+        assert {
+            (name, args[-1]) for name, args, _ in backend.mock_calls
+            if name != 'remove_pending_result'
+        } == {('mark_as_done', False)}
 
     def test_add_to_chord_eager_not_in_header(self):
         from celery import chord

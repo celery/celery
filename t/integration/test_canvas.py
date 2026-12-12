@@ -1511,6 +1511,26 @@ class test_result_set:
         rs.backend._cache.clear()
         assert rs.join_native(timeout=0, interval=30) == [2, 4, 6]
 
+    @pytest.mark.parametrize("build", [
+        lambda first: ResultSet([first]),
+        lambda first: GroupResult("buffered-gid", [first]),
+    ], ids=["ResultSet", "GroupResult"])
+    def test_join_of_member_already_in_the_buffer(self, manager, build):
+        """A member whose result message arrived during another get() (#11196)."""
+        if not manager.app.backend.supports_native_join:
+            raise pytest.skip("Requires a backend with native join")
+        first = add.delay(1, 1)
+        # Wait for first to finish without subscribing to it, then drain the
+        # consumer through another result so first's message is buffered.
+        for _ in range(100):
+            if manager.app.backend.get_task_meta(first.id, cache=False)["status"] == "SUCCESS":
+                break
+            sleep(0.1)
+        else:
+            pytest.fail("first did not finish, so its result was never buffered")
+        assert add.delay(2, 2).get(timeout=TIMEOUT) == 4
+        assert build(first).get(timeout=TIMEOUT) == [2]
+
     def test_get_many_slow_backend_counts_towards_timeout(self, manager, monkeypatch):
         """A slow backend poll must count against the get_many timeout (#11111).
 
