@@ -1,3 +1,4 @@
+import json
 import os
 import re
 from unittest.mock import patch
@@ -342,3 +343,36 @@ def test_cli_report_with_multiserver_result_backend(isolated_cli_runner: CliRunn
         assert 'redis://user:********@localhost:6379/0' in res.output
     finally:
         app.conf.result_backend = orig_backend
+
+
+@pytest.mark.parametrize('flag', ['--json', '-j'])
+def test_status_json_outputs_valid_json(flag: str, cli_runner: CliRunner):
+    replies = {'celery@node1': {'ok': 'pong'}}
+    with patch('celery.app.control.Inspect.ping', return_value=replies):
+        res = cli_runner.invoke(
+            celery,
+            [*_GLOBAL_OPTIONS, 'status', flag],
+            catch_exceptions=False,
+        )
+    assert res.exit_code == 0, (res, res.output)
+    assert json.loads(res.output) == replies
+
+
+@pytest.mark.parametrize('flag', ['--quiet', '-q'])
+def test_status_quiet_suppresses_online_summary(flag: str, cli_runner: CliRunner):
+    replies = {'celery@node1': {'ok': 'pong'}}
+    with patch('celery.app.control.Inspect.ping', return_value=replies):
+        normal = cli_runner.invoke(
+            celery,
+            [*_GLOBAL_OPTIONS, 'status'],
+            catch_exceptions=False,
+        )
+        quiet = cli_runner.invoke(
+            celery,
+            [*_GLOBAL_OPTIONS, flag, 'status'],
+            catch_exceptions=False,
+        )
+    assert normal.exit_code == 0, (normal, normal.output)
+    assert '1 node online.' in normal.output
+    assert quiet.exit_code == 0, (quiet, quiet.output)
+    assert 'online.' not in quiet.output
