@@ -709,6 +709,30 @@ class test_task_retries(TasksCase):
             result.get()
         assert self.retry_task_explicit_exception.iterations == 1
 
+    def test_manual_retry_override_is_local_to_attempt(self):
+        @self.app.task(bind=True, shared=False, autoretry_for=(ValueError,),
+                       max_retries=0)
+        def task(self, manual):
+            if not self.request.retries:
+                if manual:
+                    raise self.retry(max_retries=1, countdown=0)
+                raise ValueError('transient')
+            return self.request.retries
+
+        assert task.apply(args=(True,)).get() == 1
+        with pytest.raises(ValueError, match='transient'):
+            task.apply(args=(False,), throw=False).get()
+
+    def test_autoretry_clears_override_created_by_retry(self):
+        @self.app.task(bind=True, shared=False, autoretry_for=(ValueError,),
+                       retry_kwargs={'throw': False, 'max_retries': 1, 'countdown': 0})
+        def task(self):
+            if not self.request.retries:
+                raise ValueError('transient')
+            return hasattr(self, 'override_max_retries')
+
+        assert task.apply().get() is False
+
     def test_autoretry_override_when_retry_returns(self):
         @self.app.task(bind=True, shared=False, autoretry_for=(ValueError,),
                        retry_kwargs={'throw': False, 'countdown': 0})
