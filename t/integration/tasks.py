@@ -1,3 +1,4 @@
+import json
 import os
 from collections.abc import Iterable
 from time import sleep
@@ -392,7 +393,13 @@ def redis_echo_group_id(self, _, redis_key="redis-group-ids"):
 def redis_count(redis_key="redis-count"):
     """Task that increments a specified or well-known redis key."""
     redis_connection = get_redis_connection()
-    redis_connection.incr(redis_key)
+    return redis_connection.incr(redis_key)
+
+
+@shared_task
+def redis_store_result(value, redis_key="redis-results"):
+    """Task that appends a JSON-encoded value to a redis list."""
+    get_redis_connection().rpush(redis_key, json.dumps(value))
 
 
 @shared_task(bind=True)
