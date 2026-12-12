@@ -53,8 +53,12 @@ class test_Canvas:
         first = template.clone()
         second = template.clone()
 
-        linked_signature(first, option).stamp(workflow_id='first')
-        linked_signature(second, option).stamp(workflow_id='second')
+        # Stamp through the parent: a linked signature reconstructed
+        # from the stored dict is a copy since Signature.__init__
+        # copies its 'options' mapping (cf. #11192), so stamping the
+        # reconstruction itself would not persist in the stored link.
+        first.stamp(workflow_id='first')
+        second.stamp(workflow_id='second')
 
         assert linked_signature(first, option).options['workflow_id'] == 'first'
         assert linked_signature(second, option).options['workflow_id'] == 'second'
