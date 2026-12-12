@@ -709,6 +709,18 @@ class test_task_retries(TasksCase):
             result.get()
         assert self.retry_task_explicit_exception.iterations == 1
 
+    def test_autoretry_override_when_retry_returns(self):
+        @self.app.task(bind=True, shared=False, autoretry_for=(ValueError,),
+                       retry_kwargs={'throw': False, 'countdown': 0})
+        def task(self):
+            if not self.request.retries:
+                self.override_max_retries = 1
+                raise ValueError('transient')
+            return self.request.retries
+
+        assert task.apply().get() == 1
+        assert not hasattr(task, 'override_max_retries')
+
     def test_autoretry_max_retries_override_does_not_persist(self):
         # A single self.retry(max_retries=...) must not pin the autoretry
         # limit for every later execution of the task. The autoretry wrapper
