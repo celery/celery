@@ -1808,12 +1808,12 @@ class test_Heart:
 
 class test_Events:
 
-    def test_start_dispatcher_connection_heartbeat_and_hub(self):
+    def test_start_dispatcher_does_not_register_on_consumer_hub(self):
         c = Mock()
         Events(c).start(c)
         c.connection_for_write.assert_called_once_with(heartbeat=c.amqheartbeat)
         conn = c.connection_for_write.return_value
-        conn.transport.register_with_event_loop.assert_called_once_with(conn.connection, c.hub)
+        conn.transport.register_with_event_loop.assert_not_called()
 
     def test_start_without_hub_does_not_register(self):
         c = Mock()
