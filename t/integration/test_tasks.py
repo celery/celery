@@ -21,7 +21,8 @@ from .tasks import (AddParameterModel, ClassBasedAutoRetryTask, ExpectedExceptio
                     fail_unpickleable, print_unicode, record_replaced_task_nesting, reject_then_succeed,
                     reject_without_requeue, retry, retry_once, retry_once_headers, retry_once_ignore_result,
                     retry_once_priority, retry_once_with_result, retry_unpickleable, retry_with_args_after_kwargs,
-                    retry_with_kwargs_after_args, return_properties, return_request_time_limits,
+                    retry_with_kwargs_after_args, retry_with_temporary_limit, return_properties,
+                    return_request_time_limits,
                     second_order_replace1, sleeping, soft_time_limit_must_exceed_time_limit,
                     task_with_declared_time_limits)
 
@@ -71,6 +72,12 @@ def _producer(j):
 
 
 class test_tasks:
+
+    def test_autoretry_limit_is_local_to_one_execution(self, manager):
+        # The session worker reuses the same task instance across messages.
+        with pytest.raises(ValueError, match='forced'):
+            retry_with_temporary_limit.delay(True).get(timeout=TIMEOUT)
+        assert retry_with_temporary_limit.delay(False).get(timeout=TIMEOUT) == 1
 
     def test_simple_call(self):
         """Tests direct simple call of task"""
