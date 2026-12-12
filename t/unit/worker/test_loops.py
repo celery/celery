@@ -7,7 +7,7 @@ from unittest.mock import Mock
 import pytest
 from kombu.asynchronous import ERR, READ, WRITE, Hub
 from kombu.asynchronous.timer import Timer
-from kombu.exceptions import DecodeError, OperationalError
+from kombu.exceptions import ChannelError, DecodeError, OperationalError
 
 from celery.bootsteps import CLOSE, RUN
 from celery.exceptions import InvalidTaskError, WorkerLostError, WorkerShutdown, WorkerTerminate
@@ -139,7 +139,8 @@ def get_task_callback(*args, **kwargs):
 class test_event_heartbeats:
 
     def setup_method(self):
-        self.connection = Mock(connection_errors=(OSError,), channel_errors=())
+        self.connection = Mock(connection_errors=(OSError,),
+                               channel_errors=(ChannelError,))
         self.connection.get_heartbeat_interval.return_value = 20
         self.dispatcher = Mock(connection=self.connection,
                                mutex=threading.Lock())
@@ -166,6 +167,37 @@ class test_event_heartbeats:
             self.connection.channel.return_value)
         self.dispatcher.flush.assert_called_once_with()
         assert self.timer.call_repeatedly.call_count == 1
+
+    def test_channel_closed_during_drain(self):
+        self.connection.drain_events.side_effect = [ChannelError(), None, None]
+        tick = self.tick()
+        tick()
+        self.dispatcher.flush.assert_not_called()
+
+        tick()
+        tick()
+        self.connection.collect.assert_not_called()
+        self.connection.ensure_connection.assert_not_called()
+        self.connection.channel.assert_called_once_with()
+        self.dispatcher.producer.revive.assert_called_once_with(
+            self.connection.channel.return_value)
+        assert self.dispatcher.flush.call_count == 2
+
+    def test_channel_open_fails_after_reconnect(self):
+        self.connection.connected = False
+        channel = Mock()
+        self.connection.channel.side_effect = [ChannelError(), channel]
+        tick = self.tick()
+        tick()
+        self.connection.drain_events.assert_not_called()
+        self.dispatcher.flush.assert_not_called()
+
+        self.connection.connected = True
+        tick()
+        self.connection.ensure_connection.assert_called_once_with(max_retries=0)
+        self.connection.collect.assert_not_called()
+        self.dispatcher.producer.revive.assert_called_once_with(channel)
+        self.dispatcher.flush.assert_called_once_with()
 
     @pytest.mark.parametrize('stage', ['ensure_connection', 'channel'])
     def test_failed_reconnect_waits_for_next_tick(self, stage):

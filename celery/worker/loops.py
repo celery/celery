@@ -58,7 +58,10 @@ def _enable_event_heartbeats(timer, dispatcher, rate=2.0):
     if not heartbeat:
         return
 
+    needs_revive = False
+
     def tick(rate):
+        nonlocal needs_revive
         # Keep the dispatcher and its buffers: active tasks and the worker
         # heartbeat service hold references to this instance.
         with dispatcher.mutex:
@@ -67,7 +70,10 @@ def _enable_event_heartbeats(timer, dispatcher, rate=2.0):
             try:
                 if not connection.connected:
                     connection.ensure_connection(max_retries=0)
+                    needs_revive = True
+                if needs_revive:
                     dispatcher.producer.revive(connection.channel())
+                    needs_revive = False
                 try:
                     connection.drain_events(timeout=0.001)
                 except socket.timeout:
@@ -78,7 +84,12 @@ def _enable_event_heartbeats(timer, dispatcher, rate=2.0):
                 connection.heartbeat_check(rate)
             except connection.connection_errors + (OperationalError,) as exc:
                 logger.warning('Event dispatcher connection lost: %r', exc)
+                needs_revive = True
                 ignore_errors(connection, connection.collect)
+                return
+            except connection.channel_errors as exc:
+                logger.warning('Event dispatcher channel lost: %r', exc)
+                needs_revive = True
                 return
         dispatcher.flush()
 
