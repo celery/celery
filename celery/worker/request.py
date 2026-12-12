@@ -805,6 +805,28 @@ class Request:
             # chord header twice, and requeueing would run the task again.
             warn('Task %s[%s] succeeded before the worker was lost: %r',
                  self.name, self.id, exc)
+            result = success_meta.get('result')
+            if self._context.chord:
+                # The child may have been killed after storing SUCCESS but
+                # before running on_chord_part_return() (Issue #11038).
+                # Complete the chord part return from the main process so the
+                # chord does not remain PENDING forever.
+                #
+                # Only Redis chord counting is idempotent per header id.
+                # Cache / DynamoDB / GCS backends increment a counter, so a
+                # repeated part return from the parent can double-count and
+                # fail chords that already completed in the child. Gate on the
+                # Redis Lua helper until those backends tolerate repeats.
+                # This recovery path runs in the consumer process and may join
+                # header results before ack; a raised join leaves a late-ack
+                # message unacked for redelivery.
+                backend = self.task.backend
+                # Check the backend *class*: unittest.Mock makes hasattr()
+                # true for any name on the instance.
+                if getattr(type(backend), '_chord_part_return_script', None) is not None:
+                    backend.on_chord_part_return(
+                        self._context, states.SUCCESS, result,
+                    )
             if self.task.acks_late:
                 self.acknowledge()
 
@@ -812,7 +834,6 @@ class Request:
             # Reuse the metadata we just fetched instead of hitting the backend
             # again from the worker's main process (which can be slow during
             # an outage).
-            result = success_meta.get('result')
             self.send_event(
                 'task-succeeded',
                 result=saferepr(result, self.task.resultrepr_maxsize),
