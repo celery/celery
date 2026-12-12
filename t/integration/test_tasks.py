@@ -22,9 +22,8 @@ from .tasks import (AddParameterModel, ClassBasedAutoRetryTask, ExpectedExceptio
                     reject_without_requeue, retry, retry_once, retry_once_headers, retry_once_ignore_result,
                     retry_once_priority, retry_once_with_result, retry_unpickleable, retry_with_args_after_kwargs,
                     retry_with_kwargs_after_args, retry_with_temporary_limit, return_properties,
-                    return_request_time_limits,
-                    second_order_replace1, sleeping, soft_time_limit_must_exceed_time_limit,
-                    task_with_declared_time_limits)
+                    return_request_time_limits, second_order_replace1, sleeping,
+                    soft_time_limit_must_exceed_time_limit, task_with_declared_time_limits)
 
 TIMEOUT = 10
 
