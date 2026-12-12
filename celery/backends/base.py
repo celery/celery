@@ -399,6 +399,19 @@ class Backend:
             chain_elem_ctx.update(chain_elem_ctx.options)
             chain_elem_ctx.id = chain_elem_ctx.options.get('task_id')
             chain_elem_ctx.group = chain_elem_ctx.options.get('group_id')
+            # A group or nested chain step never runs as a task of its own:
+            # the result that later steps and any enclosing chord wait on is
+            # the leaf tasks inside it, not the container's own id. Descend
+            # into its tasks and skip the container itself, so no orphaned
+            # result is stored under its id and `on_chord_part_return()`
+            # is not called for it (see issue #11223).
+            if getattr(chain_elem_ctx, 'subtask_type', None) in ('group', 'chain'):
+                tasks = (chain_elem_ctx.kwargs or {}).get('tasks')
+                if tasks:
+                    if isinstance(tasks, dict):
+                        tasks = [tasks]
+                    chain_elems.extend(tasks)
+                continue
             # Only check state for chord members to avoid requiring a result backend
             # for ordinary chains. The already_failed check is only used when
             # calling on_chord_part_return() for chord members below.
@@ -436,8 +449,19 @@ class Backend:
             # the chord body, not the chord's own id. Descend into it so
             # the failure reaches that result (see issue #9674).
             if getattr(chain_elem_ctx, 'subtask_type', None) == 'chord':
-                chord_body = (chain_elem_ctx.kwargs or {}).get('body')
+                chord_kwargs = chain_elem_ctx.kwargs or {}
+                chord_body = chord_kwargs.get('body')
                 if chord_body is not None:
+                    # The header tasks are the results anyone waiting on
+                    # the chord actually waits on, so fail them too or
+                    # they stay PENDING forever (see issue #11223). A
+                    # chord without a body is skipped entirely, as before.
+                    chord_header = chord_kwargs.get('header')
+                    if chord_header is not None:
+                        if isinstance(chord_header, dict):
+                            chain_elems.append(chord_header)
+                        else:
+                            chain_elems.extend(chord_header)
                     chain_elems.append(chord_body)
 
     def _errback_arity_greater(self, errback, n):
