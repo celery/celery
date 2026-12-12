@@ -12,6 +12,13 @@ an overview of what's new in Celery 5.7.0.
 Unreleased
 ==========
 
+- Task arguments too large for the broker can now be kept out of the task
+  message. When their serialized size is above
+  :setting:`task_payload_offload_threshold`, they are stored in the
+  :setting:`task_payload_store` (the result backend by default, or a custom
+  :class:`~celery.app.payload.PayloadStore`) and the message carries only a
+  reference. The worker fetches them before running the task and deletes them
+  once it succeeds or fails. It's disabled by default (#7911).
 - A worker no longer loses ``acks_late`` tasks during a short result backend
   outage. While a task runs, a pool process now retries storing its state
   (``STARTED``, the result or the failure) for up to 20 seconds, stopping a

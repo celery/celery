@@ -18,6 +18,7 @@ from kombu.utils.encoding import safe_repr, safe_str
 
 from celery import current_app, group, signals, states
 from celery._state import _task_stack
+from celery.app.payload import PAYLOAD_REF_HEADER, maybe_delete_payload, resolve_payload
 from celery.app.task import Context
 from celery.app.task import Task as BaseTask
 from celery.app.task import get_actual_ignore_result
@@ -817,6 +818,10 @@ def trace_task_ret(name, uuid, request, body, content_type,
         )
     else:
         args, kwargs, embed = body
+    if request.get(PAYLOAD_REF_HEADER):
+        args, kwargs = resolve_payload(
+            app, request, args, kwargs,
+            accept=prepare_accept_content(app.conf.accept_content))
     hostname = gethostname()
     request.update({
         'args': args, 'kwargs': kwargs,
@@ -824,6 +829,8 @@ def trace_task_ret(name, uuid, request, body, content_type,
     }, **embed or {})
     R, I, T, Rstr = trace_task(app.tasks[name],
                                uuid, args, kwargs, request, app=app)
+    if request.get(PAYLOAD_REF_HEADER):
+        maybe_delete_payload(app, request, I)
     return (1, R, T) if I else (0, Rstr, T)
 
 
@@ -851,6 +858,9 @@ def fast_trace_task(task, uuid, request, body, content_type,
         )
     else:
         args, kwargs, embed = body
+    if request.get(PAYLOAD_REF_HEADER):
+        args, kwargs = resolve_payload(
+            tasks[task].app, request, args, kwargs, accept=accept)
     request.update({
         'args': args, 'kwargs': kwargs,
         'hostname': hostname, 'is_eager': False,
@@ -858,6 +868,8 @@ def fast_trace_task(task, uuid, request, body, content_type,
     R, I, T, Rstr = tasks[task].__trace__(
         uuid, args, kwargs, request,
     )
+    if request.get(PAYLOAD_REF_HEADER):
+        maybe_delete_payload(tasks[task].app, request, I)
     return (1, R, T) if I else (0, Rstr, T)
 
 

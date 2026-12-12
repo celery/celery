@@ -2157,6 +2157,27 @@ class test_RedisBackend(basetest_RedisBackend):
         self.b.expire('foo', 300)
         self.b.client.expire.assert_called_with('foo', 300)
 
+    def test_set_payload(self):
+        self.b.client = Mock(name='client')
+        self.b.set_payload('foo', b'data', 300)
+        self.b.client.setex.assert_called_once_with('foo', 300, b'data')
+        # Nothing waits for the payload, so it isn't published.
+        self.b.client.publish.assert_not_called()
+        self.b.client.pipeline.assert_not_called()
+
+    def test_set_payload__defaults_to_result_expires(self):
+        self.b.client = Mock(name='client')
+        self.b.expires = 60
+        self.b.set_payload('foo', b'data')
+        self.b.client.setex.assert_called_once_with('foo', 60, b'data')
+
+    def test_set_payload__no_expiry(self):
+        self.b.client = Mock(name='client')
+        self.b.expires = None
+        self.b.set_payload('foo', b'data')
+        self.b.client.set.assert_called_once_with('foo', b'data')
+        self.b.client.setex.assert_not_called()
+
     def test_apply_chord(self, unlock='celery.chord_unlock'):
         self.app.tasks[unlock] = Mock()
         header_result_args = (

@@ -34,6 +34,7 @@ extract_exec_options = mattrgetter(
     'queue', 'routing_key', 'exchange', 'priority', 'expires',
     'serializer', 'delivery_mode', 'compression', 'time_limit',
     'soft_time_limit', 'immediate', 'mandatory',  # imm+man is deprecated
+    'payload_offload_threshold',
 )
 
 # We take __repr__ very seriously around here ;)
@@ -211,6 +212,12 @@ class Context:
             'replaced_task_nesting': self.replaced_task_nesting,
             'origin': self.origin,
         }
+        # Arguments offloaded to the payload store: a copy of this request
+        # sent from the worker's main process (which never fetches them)
+        # points to the same payload.
+        payload_ref = getattr(self, 'payload_ref', None)
+        if payload_ref:
+            execution_options['payload_ref'] = payload_ref
         if hasattr(self, 'stamps') and hasattr(self, 'stamped_headers'):
             if self.stamps is not None and self.stamped_headers is not None:
                 execution_options['stamped_headers'] = self.stamped_headers
@@ -299,6 +306,11 @@ class Task:
     #: The name of a serializer that are registered with
     #: :mod:`kombu.serialization.registry`.  Default is `'json'`.
     serializer = None
+
+    #: Size in bytes above which the task's serialized arguments are
+    #: offloaded to the payload store instead of being sent in the message.
+    #: Defaults to the :setting:`task_payload_offload_threshold` setting.
+    payload_offload_threshold = None
 
     #: Hard time limit.
     #: Defaults to the :setting:`task_time_limit` setting.

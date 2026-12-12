@@ -80,7 +80,7 @@ __all__ = (
     'TaskError', 'QueueNotFound', 'IncompleteStream',
     'NotRegistered', 'AlreadyRegistered', 'TimeoutError',
     'MaxRetriesExceededError', 'TaskRevokedError',
-    'InvalidTaskError', 'ChordError',
+    'InvalidTaskError', 'ChordError', 'PayloadNotFoundError',
 
     # Backend related errors.
     'BackendError', 'BackendGetMetaError', 'BackendStoreError',
@@ -268,6 +268,13 @@ class InvalidTaskError(TaskError):
 
 class ChordError(TaskError):
     """A task part of the chord raised an exception."""
+
+
+class PayloadNotFoundError(TaskError):
+    """The offloaded arguments of a task could not be found.
+
+    See :setting:`task_payload_offload_threshold`.
+    """
 
 
 class CPendingDeprecationWarning(PendingDeprecationWarning):
