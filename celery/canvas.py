@@ -1301,6 +1301,7 @@ class _chain(Signature):
             self.app, _id, group_id, chord, clone=False,
             group_index=group_index,
         )
+        self.id = results[0].id if results else _id
         return results[0]
 
     def stamp(self, visitor=None, append_stamps=False, **headers):
@@ -1533,8 +1534,6 @@ class _chain(Signature):
                 while node.parent:
                     node = node.parent
                 prev_res = node
-        # Use the last task's actual ID, not the input parameter.
-        self.id = results[0].id if results else last_task_id
         if clone:
             for task in tasks:
                 _strip_chord_header_links(task)
