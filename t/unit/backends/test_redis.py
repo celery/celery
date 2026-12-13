@@ -979,6 +979,45 @@ class test_RedisResultConsumer:
             ('unsubscribe', True),
         ]
 
+    def test_on_wait_for_pending_holds_pending_messages_mutex(self):
+        """on_wait_for_pending cleanup must hold _pending_messages.mutex."""
+        from celery.utils.collections import BufferMap
+
+        consumer = self.get_consumer()
+        consumer.backend._pending_results = {}, {}
+        consumer.backend._pending_messages = BufferMap(10)
+
+        task_id = 'test-task-mutex'
+        meta = {
+            'task_id': task_id,
+            'status': states.SUCCESS,
+            'result': 42,
+        }
+        consumer.backend._pending_messages.put(task_id, meta)
+
+        held = []
+        original_pop = consumer.backend._pending_messages.pop
+
+        def wrapped_pop(key):
+            held.append(
+                self._lock_is_held(consumer.backend._pending_messages.mutex),
+            )
+            return original_pop(key)
+
+        consumer.backend._pending_messages.pop = wrapped_pop
+
+        class MockResult:
+            def _iter_meta(self, **kwargs):
+                return [meta]
+
+        try:
+            consumer.on_wait_for_pending(MockResult())
+        finally:
+            consumer.backend._pending_messages.pop = original_pop
+
+        assert held == [True]
+        assert consumer.backend._pending_messages.total == 0
+
     def test_concurrent_pubsub_access_is_serialized(self):
         """Race test for #4670.
 
