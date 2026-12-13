@@ -21,11 +21,11 @@ from .conftest import TEST_BACKEND, get_active_redis_channels, get_redis_connect
 from .tasks import (AddParameterModel, ClassBasedAutoRetryTask, ExpectedException, add, add_ignore_result,
                     add_not_typed, add_pydantic, add_pydantic_string_annotations, add_with_result, fail,
                     fail_unpickleable, print_unicode, record_replaced_task_nesting, reject_then_succeed,
-                    reject_without_requeue, retry, retry_once, retry_once_headers, retry_once_ignore_result,
-                    retry_once_priority, retry_once_with_result, retry_unpickleable, retry_with_args_after_kwargs,
-                    retry_with_kwargs_after_args, return_properties, return_request_time_limits,
-                    second_order_replace1, sleeping, soft_time_limit_must_exceed_time_limit,
-                    task_with_declared_time_limits)
+                    reject_without_requeue, rejected_by_prerun_handler, retry, retry_once, retry_once_headers,
+                    retry_once_ignore_result, retry_once_priority, retry_once_with_result, retry_unpickleable,
+                    retry_with_args_after_kwargs, retry_with_kwargs_after_args, return_properties,
+                    return_request_time_limits, second_order_replace1, sleeping,
+                    soft_time_limit_must_exceed_time_limit, task_with_declared_time_limits)
 
 TIMEOUT = 10
 
@@ -198,6 +198,14 @@ class test_tasks:
         assert result.ready() is True
         assert result.failed() is True
         assert result.successful() is False
+
+    @flaky
+    def test_task_prerun_handler_reject_stops_task(self, manager):
+        # Issue #7792
+        result = rejected_by_prerun_handler.delay()
+        with pytest.raises(celery.exceptions.Reject):
+            result.get(timeout=TIMEOUT)
+        assert result.status == 'FAILURE'
 
     @flaky
     def test_reject_with_requeue_redelivers_and_succeeds(self, manager):

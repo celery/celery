@@ -179,6 +179,13 @@ Provides arguments:
 
     The tasks keyword arguments.
 
+.. versionchanged:: 5.7.1
+
+    A handler that raises :exc:`~celery.exceptions.Reject` or
+    :exc:`~celery.exceptions.Ignore` now stops the task from running, as if
+    the task had raised it. Before, the exception was only logged and the
+    task ran. Other exceptions raised by a handler are still only logged.
+
 .. signal:: task_postrun
 
 ``task_postrun``

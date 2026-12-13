@@ -351,6 +351,44 @@ class test_trace(TraceCase):
         finally:
             signals.task_prerun.receivers[:] = []
 
+    @pytest.mark.parametrize('eager', [True, False])
+    @pytest.mark.parametrize('exc, state', [
+        (Reject('rejected', requeue=False), states.REJECTED),
+        (Ignore(), states.IGNORED),
+    ])
+    def test_prerun_receiver_Reject_or_Ignore_skips_task(
+            self, exc, state, eager):
+        # Issue #7792
+        body = Mock(name='body')
+
+        @self.app.task(shared=False)
+        def task():
+            body()
+
+        def on_prerun(**kwargs):
+            raise exc
+
+        signals.task_prerun.connect(on_prerun)
+        try:
+            _, info, _ = self.trace(task, (), {}, eager=eager)
+        finally:
+            signals.task_prerun.disconnect(on_prerun)
+        body.assert_not_called()
+        assert info.state == state
+        assert info.retval is exc
+
+    def test_prerun_receiver_other_error_does_not_skip_task(self):
+        def on_prerun(**kwargs):
+            raise KeyError('prerun')
+
+        signals.task_prerun.connect(on_prerun)
+        try:
+            retval, info, _ = self.trace(self.add, (2, 2), {})
+        finally:
+            signals.task_prerun.disconnect(on_prerun)
+        assert retval == 4
+        assert info is None
+
     def test_with_postrun_receivers(self):
         on_postrun = Mock()
         signals.task_postrun.connect(on_postrun)
