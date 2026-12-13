@@ -145,7 +145,7 @@ Celery is…
             - AMQP, Redis
             - Memcached,
             - SQLAlchemy, Django ORM
-            - Apache Cassandra, Elasticsearch, Riak
+            - Apache Cassandra, Elasticsearch
             - MongoDB, CouchDB, Couchbase, ArangoDB
             - Amazon DynamoDB, Amazon S3
             - Microsoft Azure Block Blob, Microsoft Azure Cosmos DB

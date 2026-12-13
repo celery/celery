@@ -97,6 +97,11 @@ class test_backends:
         with pytest.raises(ImportError):
             backends.by_name('fasodaopjeqijwqe', app.loader)
 
+    def test_riak_backend_not_aliased(self, app):
+        assert 'riak' not in backends.BACKEND_ALIASES
+        with pytest.raises(ModuleNotFoundError, match=r"No module named 'riak'"):
+            backends.by_name('riak', app.loader)
+
     def test_backend_by_url(self, app, url='redis://localhost/1'):
         from celery.backends.redis import RedisBackend
         backend, url_ = backends.by_url(url, app.loader)
