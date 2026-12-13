@@ -859,3 +859,32 @@ class test_AsyncBackendMixin:
         assert bucket[0]._cache['result'] == 42
         assert member._cache['result'] == 42
         assert duplicate._cache['result'] == 42
+
+    @pytest.mark.parametrize('backend_cls', [RedisBackend, RPCBackend])
+    @pytest.mark.parametrize('result_cls', ['ResultSet', 'GroupResult'])
+    def test_native_join_of_result_already_in_the_buffer(
+            self, app, backend_cls, result_cls):
+        # Issue #11196: the result message of a member arrived while nothing
+        # waited for it (e.g. during another get() draining the same
+        # consumer), so it sits in the buffer. Building the set resolves the
+        # member from the buffer, and joining the set must not wait for a
+        # message that will never come again.
+        backend = self._backend(app, backend_cls)
+        backend.result_consumer.drain_events = Mock(
+            name='drain_events', side_effect=socket.timeout)
+        backend.get_many = Mock(
+            name='get_many',
+            side_effect=lambda *a, **kw: iter([('tid', self._success('tid'))]),
+        )
+        backend.result_consumer.on_state_change(self._success('tid'), None)
+        assert 'tid' in backend._pending_messages
+
+        member = app.AsyncResult('tid')
+        if result_cls == 'GroupResult':
+            result = app.GroupResult('gid', [member])
+        else:
+            result = app.ResultSet([member])
+
+        assert member.state == states.SUCCESS
+        assert result.on_ready.ready
+        assert result.get(timeout=0) == [42]

@@ -593,7 +593,21 @@ class ResultSet(ResultBase):
     def __init__(self, results, app=None, ready_barrier=None, **kwargs):
         self._app = app
         self.results = results
-        self._set_ready_barrier(ready_barrier or barrier(results))
+        self._set_ready_barrier(ready_barrier or self._barrier_for(results))
+
+    @staticmethod
+    def _barrier_for(results):
+        # Workaround for vine 5.1.0, where barrier(results) never fires when a
+        # result is already ready as it is added (celery/vine#193). Go back to
+        # barrier(results) once Celery requires a vine release with that fix.
+        # Add the results first and let finalize() fire it if they are all
+        # ready; an empty barrier stays open for results added later (#11196).
+        ready_barrier = barrier()
+        for result in results or ():
+            ready_barrier.add(result)
+        if ready_barrier.size:
+            ready_barrier.finalize()
+        return ready_barrier
 
     def _set_ready_barrier(self, ready_barrier):
         self.on_ready = promise(args=(proxy(self),))
