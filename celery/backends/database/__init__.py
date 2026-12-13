@@ -290,9 +290,12 @@ class DatabaseBackend(BaseBackend):
         so a row that can't be decoded with the current serializer, but
         looks like a pickle payload (starts with the pickle protocol 2+
         marker that every pickle Celery/kombu produces starts with), is
-        assumed to be one of those and is unpickled directly instead.
-        Anything else re-raises the original decode error instead of
-        blindly unpickling arbitrary bytes.
+        assumed to be one of those and is unpickled directly instead --
+        but only when pickle is in the configured accept list. The
+        serializer/accept list is the security boundary: with a JSON-only
+        configuration the row is rejected with the original decode error
+        instead of being unpickled. Anything else re-raises the original
+        decode error instead of blindly unpickling arbitrary bytes.
         """
         if payload is None:
             return payload
@@ -303,6 +306,11 @@ class DatabaseBackend(BaseBackend):
             # Legacy rows written before celery/celery#3025 were stored via
             # SQLAlchemy's PickleType, which uses a binary pickle protocol.
             if payload[:1] != b'\x80':
+                raise
+            # Only unpickle when pickle is explicitly accepted (see
+            # celery/celery#11248). A JSON-only configuration must fail
+            # closed on a pickle blob instead of executing it.
+            if 'application/x-python-serialize' not in self.accept:
                 raise
             logger.warning(
                 'Task result payload could not be decoded using the '
