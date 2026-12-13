@@ -656,6 +656,50 @@ class test_prepare_exception:
                      'exc_type': Exception.__name__,
                      'exc_module': Exception.__module__}
 
+    @pytest.mark.parametrize('state', [states.RETRY, states.FAILURE])
+    @pytest.mark.parametrize('exc_cls', [TypeError, BaseException, objectexception.Nested])
+    def test_encode_result_json_exception_class(self, state, exc_cls):
+        self.b.serializer = 'json'
+        x = self.b.encode_result(exc_cls, state)
+        assert x == {
+            'exc_message': (),
+            'exc_type': getattr(exc_cls, '__qualname__', exc_cls.__name__),
+            'exc_module': exc_cls.__module__,
+        }
+        self.b.encode({'result': x})
+        y = self.b.exception_to_python(x)
+        assert isinstance(y, exc_cls)
+
+    def test_encode_result_pickle_exception_class(self):
+        self.b.serializer = 'pickle'
+        x = self.b.encode_result(TypeError, states.RETRY)
+        assert isinstance(x, TypeError)
+        y = self.b.exception_to_python(x)
+        assert isinstance(y, TypeError)
+
+    def test_encode_result_exception_class_requiring_args(self):
+        class RequiredArgError(Exception):
+            def __init__(self, required_arg):
+                super().__init__(required_arg)
+
+        self.b.serializer = 'json'
+        x = self.b.encode_result(RequiredArgError, states.RETRY)
+        assert x['exc_message'] == ()
+        self.b.encode({'result': x})
+
+        self.b.serializer = 'pickle'
+        px = self.b.encode_result(RequiredArgError, states.RETRY)
+        assert isinstance(px, BaseException)
+        py = self.b.exception_to_python(px)
+        assert isinstance(py, BaseException)
+
+    def test_mark_as_retry_with_exception_class_json_roundtrip(self):
+        backend = KVBackend(self.app, serializer='json')
+        backend.mark_as_retry('task-retry-exc-cls', TypeError)
+        meta = backend.get_task_meta('task-retry-exc-cls')
+        assert meta['status'] == states.RETRY
+        assert isinstance(meta['result'], TypeError)
+
 
 class KVBackend(KeyValueStoreBackend):
     mget_returns_dict = False
