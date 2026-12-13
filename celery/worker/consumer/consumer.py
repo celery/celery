@@ -33,8 +33,8 @@ from celery.utils.text import truncate
 from celery.utils.threads import bound_open_broker_sockets
 from celery.utils.time import humanize_seconds, rate
 from celery.worker import loops
-from celery.worker.state import (active_requests, maybe_shutdown, requests, reserved_requests, scheduled_requests,
-                                 successful_requests, task_reserved)
+from celery.worker.state import (active_requests, maybe_shutdown, rate_limit_waiting_requests, requests,
+                                 reserved_requests, scheduled_requests, successful_requests, task_reserved)
 
 __all__ = ('Consumer', 'Evloop', 'dump_body')
 
@@ -318,9 +318,29 @@ class Consumer:
         return TokenBucket(limit, capacity=1) if limit else None
 
     def reset_rate_limits(self):
+        old_buckets = dict(self.task_buckets)
         self.task_buckets.update(
             (n, self.bucket_for_task(t)) for n, t in self.app.tasks.items()
         )
+        for name, old_bucket in old_buckets.items():
+            if old_bucket is None or not old_bucket.contents:
+                continue
+            armed = self._limit_timers.pop(old_bucket, None)
+            if armed is not None and self.timer is not None:
+                try:
+                    self.timer.cancel(armed[1])
+                except Exception as exc:  # pylint: disable=broad-except
+                    logger.exception(
+                        'Error cancelling rate limit timer entry: %r', exc)
+            new_bucket = self.task_buckets.get(name)
+            if new_bucket is None:
+                while old_bucket.contents:
+                    request, _ = old_bucket.pop()
+                    self._limit_move_to_pool(request)
+            else:
+                while old_bucket.contents:
+                    new_bucket.add(old_bucket.pop())
+                self._schedule_bucket_request(new_bucket)
 
     def _update_prefetch_count(self, index=0):
         """Update prefetch count after pool/shrink grow operations.
@@ -347,7 +367,8 @@ class Consumer:
             abs(index) * self.prefetch_multiplier)
 
     def _limit_move_to_pool(self, request):
-        task_reserved(request)
+        # Already reserved while waiting in the rate-limit bucket.
+        rate_limit_waiting_requests.discard(request)
         self.on_task_request(request)
 
     def _schedule_bucket_request(self, bucket):
@@ -395,11 +416,21 @@ class Consumer:
         self._schedule_bucket_request(bucket)
 
     def _limit_task(self, request, bucket, tokens):
+        task_reserved(request)
+        rate_limit_waiting_requests.add(request)
         bucket.add((request, tokens))
         return self._schedule_bucket_request(bucket)
 
     def _limit_post_eta(self, request, bucket, tokens):
         self.qos.decrement_eventually()
+        # The strategy chose the bucket when the message arrived.  Use the
+        # current one, in case the rate limit changed while the ETA ran.
+        bucket = self.task_buckets.get(request.task_name, bucket)
+        if bucket is None:
+            task_reserved(request)
+            return self.on_task_request(request)
+        task_reserved(request)
+        rate_limit_waiting_requests.add(request)
         bucket.add((request, tokens))
         return self._schedule_bucket_request(bucket)
 
@@ -627,6 +658,7 @@ class Consumer:
             if r not in active_requests:
                 requests.pop(r.id, None)
         reserved_requests.clear()
+        rate_limit_waiting_requests.clear()
         reserved_requests.update(tuple(active_requests))
         # Scheduled (ETA/countdown) requests never became reserved, so they
         # aren't covered by the cleanup above. Cancel their pending timer

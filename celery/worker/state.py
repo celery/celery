@@ -19,7 +19,7 @@ from celery.exceptions import ImproperlyConfigured, WorkerShutdown, WorkerTermin
 from celery.utils.collections import LimitedSet
 
 __all__ = (
-    'SOFTWARE_INFO', 'reserved_requests', 'active_requests',
+    'SOFTWARE_INFO', 'reserved_requests', 'rate_limit_waiting_requests', 'active_requests',
     'scheduled_requests', 'total_count', 'revoked', 'task_reserved',
     'task_scheduled', 'maybe_shutdown', 'task_accepted', 'task_ready',
     'merge_revoked', 'Persistent',
@@ -80,6 +80,7 @@ requests = {}
 
 #: set of all reserved :class:`~celery.worker.request.Request`'s.
 reserved_requests = weakref.WeakSet()
+rate_limit_waiting_requests = weakref.WeakSet()
 
 #: set of currently active :class:`~celery.worker.request.Request`'s.
 active_requests = weakref.WeakSet()
@@ -145,6 +146,7 @@ should_terminate = None
 def reset_state():
     requests.clear()
     reserved_requests.clear()
+    rate_limit_waiting_requests.clear()
     active_requests.clear()
     scheduled_requests.clear()
     successful_requests.clear()

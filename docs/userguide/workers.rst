@@ -1188,6 +1188,13 @@ Dump of reserved tasks
 Reserved tasks are tasks that have been received, but are still waiting to be
 executed.
 
+.. versionchanged:: 5.7
+    Tasks waiting on a rate limit are included in the reserved set so they
+    show up under :meth:`~celery.app.control.Inspect.reserved` and
+    :meth:`~celery.app.control.Inspect.query_task`. Dashboards that count
+    reserved tasks will therefore see a higher number while rate limits hold
+    work back.
+
 You can get a list of these using
 :meth:`~celery.app.control.Inspect.reserved`:
 
