@@ -3,6 +3,8 @@ import os
 import pickle
 import select
 import socket
+import subprocess
+import sys
 import tempfile
 import threading
 from itertools import cycle
@@ -1515,6 +1517,97 @@ class test_AsynPool:
 
 
 class test_TaskPool:
+
+    @pytest.fixture(autouse=True)
+    def callbacks_marker_base(self, tmp_path, monkeypatch):
+        # Keep the markers directory of every pool started here in tmp_path.
+        from celery.app import trace
+        monkeypatch.setattr(mp, '_make_callbacks_marker_dir',
+                            lambda: tempfile.mkdtemp(dir=tmp_path))
+        yield tmp_path
+        trace._set_callbacks_marker_dir(None)
+
+    def test_make_callbacks_marker_dir(self, monkeypatch):
+        monkeypatch.undo()
+        path = mp._make_callbacks_marker_dir()
+        try:
+            assert os.path.isdir(path)
+            if sys.platform != 'win32':
+                assert os.stat(path).st_mode & 0o777 == 0o700
+        finally:
+            os.rmdir(path)
+
+    @patch('celery.concurrency.prefork.forking_enable')
+    def test_on_start_creates_callbacks_marker_dir(self, _forking_enable):
+        from celery.app import trace
+        app = Mock(conf=AttributeDict(DEFAULTS))
+        pool = TaskPool(4, app=app)
+        pool.BlockingPool = Mock()
+        pool.on_start()
+        path = pool._callbacks_marker_dir
+        try:
+            assert os.path.isdir(path)
+            assert trace._callbacks_marker_dir == path
+            assert os.environ[trace._CALLBACKS_MARKER_DIR_ENV] == path
+            initializer = pool.BlockingPool.call_args.kwargs['initializer']
+            assert initializer is mp.process_initializer
+        finally:
+            pool._pool = None
+            pool.on_stop()
+        assert not os.path.exists(path)
+        assert trace._callbacks_marker_dir is None
+        assert trace._CALLBACKS_MARKER_DIR_ENV not in os.environ
+        assert pool._callbacks_marker_dir is None
+
+    def test_spawned_child_reads_callbacks_marker_dir(self, tmp_path):
+        from celery.app import trace
+        env = dict(os.environ, **{trace._CALLBACKS_MARKER_DIR_ENV: str(tmp_path)})
+        out = subprocess.run(
+            [sys.executable, '-c',
+             'from celery.app import trace; print(trace._callbacks_marker_dir)'],
+            env=env, capture_output=True, text=True, check=True,
+        ).stdout.strip()
+        assert out == str(tmp_path)
+
+    @patch('celery.concurrency.prefork.forking_enable')
+    def test_on_terminate_removes_callbacks_marker_dir(self, _forking_enable):
+        app = Mock(conf=AttributeDict(DEFAULTS))
+        pool = TaskPool(4, app=app)
+        pool.BlockingPool = Mock()
+        pool.on_start()
+        path = pool._callbacks_marker_dir
+        pool.on_terminate()
+        assert not os.path.exists(path)
+
+    @patch('celery.concurrency.prefork.forking_enable')
+    def test_on_start_again_removes_the_previous_callbacks_marker_dir(self, _forking_enable):
+        app = Mock(conf=AttributeDict(DEFAULTS))
+        pool = TaskPool(4, app=app)
+        pool.BlockingPool = Mock()
+        pool.on_start()
+        first = pool._callbacks_marker_dir
+        try:
+            pool.on_start()
+            assert pool._callbacks_marker_dir != first
+            assert not os.path.exists(first)
+        finally:
+            pool._pool = None
+            pool.on_stop()
+
+    def test_make_callbacks_marker_dir_prefers_shared_memory(self, monkeypatch):
+        monkeypatch.undo()
+        made = []
+        monkeypatch.setattr(mp.os.path, 'isdir', lambda path: True)
+        monkeypatch.setattr(mp.os, 'access', lambda path, mode: True)
+        monkeypatch.setattr(mp.tempfile, 'mkdtemp',
+                            lambda prefix, dir: made.append(dir) or 'made')
+        assert mp._make_callbacks_marker_dir() == 'made'
+        assert made == ['/dev/shm']
+
+    def test_callbacks_marker_dir_creation_error(self, monkeypatch):
+        monkeypatch.undo()
+        with patch('celery.concurrency.prefork.tempfile.mkdtemp', side_effect=OSError('read-only')):
+            assert mp._make_callbacks_marker_dir() is None
 
     def test_start(self):
         pool = TaskPool(10)
