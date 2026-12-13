@@ -2889,6 +2889,10 @@ set to a CouchDB URL::
 
     result_backend = 'couchdb://username:password@host:port/container'
 
+Use ``couchdbs://`` instead of ``couchdb://`` to connect over HTTPS.
+
+.. versionadded:: 5.7
+
 The URL is formed out of the following parts:
 
 * ``username``
