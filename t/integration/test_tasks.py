@@ -199,7 +199,6 @@ class test_tasks:
         assert result.failed() is True
         assert result.successful() is False
 
-    @flaky
     def test_task_prerun_handler_reject_stops_task(self, manager):
         # Issue #7792
         result = rejected_by_prerun_handler.delay()
