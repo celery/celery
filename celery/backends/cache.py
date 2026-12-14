@@ -230,6 +230,14 @@ class CacheBackend(KeyValueStoreBackend):
         except KeyError:
             raise ImproperlyConfigured(UNKNOWN_BACKEND.format(
                 self.backend, ', '.join(backends)))
+        # The in-memory client is backed by one cache that is already
+        # shared between threads, so a single backend instance can
+        # safely be shared between threads and greenlets (see #7960).
+        # The memcached client holds a single socket and must stay
+        # local to each thread/greenlet, so leave it unset there.
+        if self.backend == 'memory' and not self.app.conf.value_set_for(
+                'result_backend_thread_safe'):
+            self.thread_safe = True
         self._encode_prefixes()  # rencode the keyprefixes
         if (self._chord_expires is not None
                 and self.chord_expires > MAX_RELATIVE_EXPIRES):

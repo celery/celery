@@ -991,6 +991,14 @@ If True, then the backend object is shared across threads.
 This may be useful for using a shared connection pool instead of creating
 a connection for every thread.
 
+.. versionchanged:: 5.8
+
+   The Redis, database and in-memory (``cache+memory``) backends now
+   default to thread-safe when this setting is not set, so greenlet
+   pools build one backend instead of one per greenlet.  Backends
+   whose client cannot be shared between threads or greenlets, like
+   memcached and RPC, keep the old per-thread behaviour.
+
 
 .. setting:: result_backend_transport_options
 
