@@ -17,7 +17,7 @@ ALIASES = {
 }
 
 try:
-    import concurrent.futures  # noqa
+    import concurrent.futures
 except ImportError:
     pass
 else:
