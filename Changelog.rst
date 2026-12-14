@@ -26,6 +26,12 @@ Unreleased
   client couldn't send tasks and a worker exited with "Unrecoverable error".
   It now logs a warning and creates the tables when the database is first
   used, as before 5.5 (#11189).
+- The database result backend now only reads results stored before 5.7.0
+  as legacy pickle rows when pickle is in
+  :setting:`result_accept_content`. If you still need to read those old
+  results, set ``result_accept_content = ['json', 'pickle']`` (adjusting
+  for your serializer) until they are gone; otherwise such a row is
+  rejected instead of being unpickled (#11248).
 
 
 .. _version-5.7.0:

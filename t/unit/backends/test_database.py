@@ -6,6 +6,7 @@ from unittest.mock import Mock, patch
 
 import pytest
 from freezegun import freeze_time
+from kombu.exceptions import DecodeError
 from kombu.utils.encoding import ensure_bytes
 
 from celery import states, uuid
@@ -711,6 +712,7 @@ class test_DatabaseBackend:
         back after upgrading must still work.
         """
         self.app.conf.result_serializer = 'json'
+        self.app.conf.result_accept_content = ['json', 'pickle']
         tb = DatabaseBackend(self.uri, app=self.app)
         tid = uuid()
 
@@ -753,7 +755,7 @@ class test_DatabaseBackend:
         session.commit()
         session.close()
 
-        with pytest.raises(Exception):
+        with pytest.raises(DecodeError):
             tb.get_task_meta(tid)
         assert not marker.exists()
 

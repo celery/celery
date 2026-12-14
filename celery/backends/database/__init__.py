@@ -310,7 +310,14 @@ class DatabaseBackend(BaseBackend):
             # Only unpickle when pickle is explicitly accepted (see
             # celery/celery#11248). A JSON-only configuration must fail
             # closed on a pickle blob instead of executing it.
-            if 'application/x-python-serialize' not in self.accept:
+            if not self.accept or \
+                    'application/x-python-serialize' not in self.accept:
+                logger.warning(
+                    'Detected a legacy pickle result row, but pickle is '
+                    'not in result_accept_content; add \'pickle\' to '
+                    'result_accept_content to read results stored '
+                    'before 5.7.0.',
+                )
                 raise
             logger.warning(
                 'Task result payload could not be decoded using the '
