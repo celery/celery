@@ -123,10 +123,17 @@ class test_CouchBackend:
         ('couchdbs://myhost:6984/mycoolcontainer', 'https'),
         ('http://myhost:5984/mycoolcontainer', 'http'),
         ('https://myhost:6984/mycoolcontainer', 'https'),
+        ('unknown://myhost:5984/mycoolcontainer', 'http'),
     ])
     def test_backend_scheme_by_url(self, url, scheme):
         x = CouchBackend(url, app=self.app)
         assert x.scheme == scheme
+
+    def test_connection_string_uses_https_for_couchdbs(self):
+        x = CouchBackend('couchdbs://myhost:6984/mycoolcontainer',
+                         app=self.app)
+        x._get_connection()
+        self.Server.assert_called_once_with('https://myhost:6984')
 
     def test_couchdbs_backend_by_url(self):
         url = 'couchdbs://myhost:6984/mycoolcontainer'
