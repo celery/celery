@@ -1611,6 +1611,48 @@ class test_RedisBackend(basetest_RedisBackend):
         with pytest.raises(ValueError):
             self.Backend(app=self.app)
 
+    def test_create_client_passes_streaming_credential_provider(self):
+        pytest.importorskip('redis')
+
+        import redis as real_redis
+        from redis.credentials import StreamingCredentialProvider
+
+        class StreamingProvider(StreamingCredentialProvider):
+            def __init__(self):
+                self.listeners = []
+
+            def get_credentials(self):
+                return ('default', 'secret')
+
+            async def get_credentials_async(self):
+                return self.get_credentials()
+
+            def on_next(self, callback):
+                self.listeners.append(callback)
+
+            def on_error(self, callback):
+                pass
+
+            def is_streaming(self):
+                return True
+
+        provider = StreamingProvider()
+        self.app.conf.redis_backend_credential_provider = provider
+        x = self.Backend(app=self.app)
+
+        assert 'credential_provider' in x.connparams
+        # The test module fakes the redis module, so point this backend
+        # at the real one: only a real client registers the listener.
+        x.redis = real_redis
+        client = x._create_client(**x.connparams)
+
+        # redis-py only registers its re-auth listener when the client
+        # itself gets the provider, so no listener means renewed tokens
+        # never reach the backend's connections.
+        assert provider.listeners
+        assert client.connection_pool.connection_kwargs[
+            'credential_provider'] is provider
+
     def test_url(self):
         self.app.conf.redis_socket_timeout = 30.0
         self.app.conf.redis_socket_connect_timeout = 100.0
