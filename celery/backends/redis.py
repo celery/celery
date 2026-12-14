@@ -859,6 +859,20 @@ class RedisBackend(BaseKeyValueStoreBackend, AsyncBackendMixin):
             pipe.publish(key, value)
             pipe.execute()
 
+    def set_payload(self, key, value, expires=None, **retry_policy):
+        # Unlike set(), don't publish the value: nothing waits for it, and
+        # it can be large.
+        if expires is None:
+            expires = self.expires
+        return self.ensure(self._set_payload, (key, value, expires),
+                           **retry_policy)
+
+    def _set_payload(self, key, value, expires):
+        if expires:
+            self.client.setex(key, expires, value)
+        else:
+            self.client.set(key, value)
+
     def forget(self, task_id):
         super().forget(task_id)
         self.result_consumer.cancel_for(task_id)

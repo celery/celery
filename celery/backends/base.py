@@ -1439,6 +1439,7 @@ class BaseKeyValueStoreBackend(Backend):
     task_keyprefix = 'celery-task-meta-'
     group_keyprefix = 'celery-taskset-meta-'
     chord_keyprefix = 'chord-unlock-'
+    payload_keyprefix = 'celery-task-payload-'
     implements_incr = False
     #: Set by backends with ``_add_chord_key(key, token)``: add unless present.
     implements_add = False
@@ -1482,11 +1483,13 @@ class BaseKeyValueStoreBackend(Backend):
             self.task_keyprefix = f"{global_keyprefix}{self.task_keyprefix}"
             self.group_keyprefix = f"{global_keyprefix}{self.group_keyprefix}"
             self.chord_keyprefix = f"{global_keyprefix}{self.chord_keyprefix}"
+            self.payload_keyprefix = f"{global_keyprefix}{self.payload_keyprefix}"
 
     def _encode_prefixes(self):
         self.task_keyprefix = self.key_t(self.task_keyprefix)
         self.group_keyprefix = self.key_t(self.group_keyprefix)
         self.chord_keyprefix = self.key_t(self.chord_keyprefix)
+        self.payload_keyprefix = self.key_t(self.payload_keyprefix)
 
     def get(self, key):
         raise NotImplementedError('Must implement the get method.')
@@ -1620,6 +1623,25 @@ class BaseKeyValueStoreBackend(Backend):
         if not task_id:
             raise ValueError(f'task_id must not be empty. Got {task_id} instead.')
         return self._get_key_for(self.task_keyprefix, task_id, key)
+
+    def get_key_for_payload(self, task_id):
+        """Get the key for the offloaded arguments of a task by id."""
+        if not task_id:
+            raise ValueError(f'task_id must not be empty. Got {task_id} instead.')
+        return self._get_key_for(self.payload_keyprefix, task_id)
+
+    def set_payload(self, key, value, expires=None):
+        """Store offloaded task arguments.
+
+        Arguments:
+            key (str): Key from :meth:`get_key_for_payload`.
+            value (bytes): The serialized arguments.
+            expires (int): Seconds to keep them, defaults to
+                :setting:`result_expires`.
+        """
+        self.set(key, value)
+        if expires:
+            self.expire(key, expires)
 
     def get_key_for_group(self, group_id, key=''):
         """Get the cache key for a group by id."""

@@ -457,6 +457,92 @@ Default: See :ref:`calling-retry`.
 Defines the default policy when retrying publishing a task message in
 the case of connection loss or other connection errors.
 
+.. setting:: task_payload_offload_threshold
+
+``task_payload_offload_threshold``
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+.. versionadded:: 5.8
+
+Default: :const:`None` (disabled).
+
+Size in bytes above which the serialized arguments of a task are moved out
+of the task message and into the :setting:`task_payload_store`. The message
+then carries only a reference to them, in the ``payload_ref`` header, and the
+pool process that runs the task fetches them back before calling it.
+
+Use this to send arguments larger than your broker accepts in a message,
+such as 256 KiB on Amazon SQS or the ``max_message_size`` of RabbitMQ:
+
+.. code-block:: python
+
+    app.conf.task_payload_offload_threshold = 128 * 1024
+
+The size is that of the arguments after serialization and before
+compression. If :setting:`task_compression` is set, the stored payload is
+compressed too. Only the positional and keyword arguments are offloaded;
+callbacks, errbacks, chains and chords stay in the message.
+The ``argsrepr`` and ``kwargsrepr`` headers are still computed from the real
+arguments, so events and monitoring tools show them as before.
+
+A payload is deleted once the task succeeds or fails. When the task is
+retried, rejected or ignored, it's kept until it expires
+(:setting:`task_payload_store_expires`).
+
+It can also be set for a task with the ``payload_offload_threshold`` task
+attribute, or for a single call with
+``apply_async(payload_offload_threshold=...)``.
+
+.. warning::
+
+    Upgrade all workers before enabling this on producers. A worker
+    without this feature runs an offloaded task with no arguments.
+
+The payload is fetched with the content type it was stored with, and the
+worker refuses it if that isn't in :setting:`accept_content`. If the payload
+has expired or was deleted, the task fails with
+:exc:`~celery.exceptions.PayloadNotFoundError`; if the store can't be reached,
+it fails with the store's error.
+
+.. setting:: task_payload_store
+
+``task_payload_store``
+~~~~~~~~~~~~~~~~~~~~~~
+
+.. versionadded:: 5.8
+
+Default: ``"backend"``.
+
+Where offloaded task arguments are kept (see
+:setting:`task_payload_offload_threshold`).
+
+``"backend"`` keeps them in the result backend, which must then be a
+key/value backend, such as Redis, Valkey or memcached. Keys use the
+``celery-task-payload-`` prefix, after the ``global_keyprefix`` set in
+:setting:`result_backend_transport_options`, if any.
+
+To keep them elsewhere, such as an object store, set this to the name of
+a subclass of :class:`celery.app.payload.PayloadStore`:
+
+.. code-block:: python
+
+    app.conf.task_payload_store = 'proj.payloads:S3PayloadStore'
+
+.. setting:: task_payload_store_expires
+
+``task_payload_store_expires``
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+.. versionadded:: 5.8
+
+Default: :const:`None` (the store's default: :setting:`result_expires` for
+the ``"backend"`` store).
+
+Time (in seconds, or a :class:`~datetime.timedelta` object) to keep an
+offloaded payload. It should be longer than a task can wait in the queue,
+including retries and ETAs, or the task fails with
+:exc:`~celery.exceptions.PayloadNotFoundError` when it runs.
+
 .. _conf-task-execution:
 
 Task execution settings
