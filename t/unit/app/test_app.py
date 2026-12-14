@@ -14,14 +14,14 @@ from datetime import timezone as datetime_timezone
 from logging import LogRecord
 from pickle import dumps, loads
 from typing import Optional
-from unittest.mock import ANY, DEFAULT, MagicMock, Mock, patch
+from unittest.mock import ANY, DEFAULT, MagicMock, Mock, call, patch
 
 import pytest
 from kombu import Exchange, Queue
-from kombu.exceptions import LimitExceeded
+from kombu.exceptions import EncodeError, LimitExceeded
 from pydantic import BaseModel
 from pydantic import BaseModel as PydanticBaseModel
-from pydantic import ValidationInfo, model_validator
+from pydantic import ConfigDict, Field, SecretStr, ValidationInfo, model_validator
 from vine import promise
 
 from celery import Celery, _state
@@ -77,6 +77,16 @@ class CustomReduceApp(Celery):
 
     def __reduce_args__(self):
         return super().__reduce_args__()
+
+
+class StringAnnotationModel(BaseModel):
+    """Model used in string annotations.
+
+    Declared at module level because ``typing.get_type_hints()`` can only
+    resolve string annotations from the module's globals.
+    """
+
+    value: int
 
 
 class test_module:
@@ -1038,6 +1048,427 @@ class test_App:
             assert task({'value': 1}) == {'value': datetime(2024, 5, 14, tzinfo=timezone.utc)}
             check.assert_called_once_with(ArgModel(value=1))
 
+    def test_task_with_pydantic_with_models_passed_by_caller(self):
+        """Test that models passed when calling a task are sent as dicts."""
+
+        class ArgModel(BaseModel):
+            value: int
+
+        class KwargModel(BaseModel):
+            value: datetime
+
+        with self.Celery() as app:
+            @app.task(pydantic=True)
+            def task(arg: ArgModel, kwarg: Optional[KwargModel] = None):
+                pass
+
+            with patch.object(app, 'send_task') as send_task:
+                task.delay(ArgModel(value=1), kwarg=KwargModel(value=datetime(2024, 5, 14, tzinfo=timezone.utc)))
+                task.apply_async((ArgModel(value=2),), {'kwarg': None})
+                task.s(ArgModel(value=3)).delay()
+
+            sent = [call.args[1:3] for call in send_task.call_args_list]
+            assert sent == [
+                (({'value': 1},), {'kwarg': {'value': '2024-05-14T00:00:00Z'}}),
+                (({'value': 2},), {'kwarg': None}),
+                (({'value': 3},), {}),
+            ]
+
+    def test_task_with_pydantic_with_models_passed_by_caller_eager(self):
+        """Test that models passed by the caller survive serialization in eager mode."""
+
+        class Model(BaseModel):
+            value: timedelta
+
+        with self.Celery() as app:
+            app.conf.task_always_eager = True
+            check = Mock()
+
+            @app.task(pydantic=True)
+            def task(arg: Model) -> Model:
+                check(arg)
+                return Model(value=arg.value * 2)
+
+            assert task.delay(Model(value=timedelta(days=1))).get() == {'value': 'P2D'}
+            check.assert_called_once_with(Model(value=timedelta(days=1)))
+
+    def test_task_with_pydantic_with_models_passed_by_caller_dump_kwargs(self):
+        """Test that pydantic_dump_kwargs is also used for models passed by the caller."""
+
+        class ArgModel(BaseModel):
+            value: int = Field(alias='Value')
+
+        with self.Celery() as app:
+            app.conf.task_always_eager = True
+            check = Mock()
+
+            # The model is only valid by alias, so the round trip needs by_alias=True
+            @app.task(pydantic=True, pydantic_dump_kwargs={'by_alias': True})
+            def task(arg: ArgModel):
+                check(arg)
+
+            task.delay(ArgModel(Value=1)).get()
+            check.assert_called_once_with(ArgModel(Value=1))
+
+    def test_task_without_pydantic_does_not_dump_models(self):
+        """Test that models passed to a task without pydantic=True are left alone."""
+
+        class ArgModel(BaseModel):
+            value: int
+
+        with self.Celery() as app:
+            @app.task
+            def task(arg):
+                pass
+
+            arg = ArgModel(value=1)
+            with patch.object(app, 'send_task') as send_task:
+                task.delay(arg)
+
+            assert send_task.call_args.args[1] == (arg,)
+
+    def test_task_with_pydantic_with_pickle_does_not_dump_models(self):
+        """Test that models are sent as they are when the pickle serializer is used."""
+
+        class ArgModel(BaseModel):
+            value: int
+
+        with self.Celery() as app:
+            @app.task(pydantic=True, serializer='pickle')
+            def pickle_task(arg: ArgModel):
+                pass
+
+            @app.task(pydantic=True)
+            def json_task(arg: ArgModel):
+                pass
+
+            arg = ArgModel(value=1)
+            with patch.object(app, 'send_task') as send_task:
+                pickle_task.delay(arg)
+                json_task.apply_async((arg,), serializer='pickle')
+
+            first, second = (call.args[1][0] for call in send_task.call_args_list)
+            assert first is arg
+            assert second is arg
+
+    def test_task_with_pydantic_with_json_hook_does_not_dump_models(self):
+        """Test that models defining kombu's __json__ hook are left to it."""
+
+        class ArgModel(BaseModel):
+            value: int = Field(alias='Value')
+
+            def __json__(self):
+                return self.model_dump(mode='json', by_alias=True)
+
+        with self.Celery() as app:
+            app.conf.task_always_eager = True
+            check = Mock()
+
+            # Dumping without by_alias=True would fail validation on the worker
+            @app.task(pydantic=True)
+            def task(arg: ArgModel):
+                check(arg)
+
+            task.delay(ArgModel(Value=1)).get()
+            check.assert_called_once_with(ArgModel(Value=1))
+
+    def test_task_with_pydantic_with_unserializable_model(self):
+        """Test that a model model_dump() can't serialize still raises EncodeError."""
+
+        class Thing:
+            pass
+
+        class ArgModel(BaseModel):
+            model_config = ConfigDict(arbitrary_types_allowed=True)
+            thing: Thing
+
+        with self.Celery() as app:
+            app.conf.task_always_eager = True
+
+            @app.task(pydantic=True)
+            def task(arg: ArgModel):
+                pass
+
+            with pytest.raises(EncodeError):
+                task.delay(ArgModel(thing=Thing()))
+
+    def test_task_with_pydantic_with_invalid_args_type(self):
+        """Test that args and kwargs of the wrong type still raise TypeError."""
+
+        class ArgModel(BaseModel):
+            value: int
+
+        with self.Celery() as app:
+            @app.task(pydantic=True)
+            def task(arg: ArgModel):
+                pass
+
+            @app.task(pydantic=True, typing=False)
+            def unchecked_task(arg: ArgModel):
+                pass
+
+            with pytest.raises(TypeError, match='task args must be a list or tuple'):
+                task.apply_async({'value': 1})
+            with pytest.raises(TypeError, match='task keyword arguments must be a mapping'):
+                unchecked_task.apply_async((), [('arg', ArgModel(value=1))])
+
+    def test_task_with_pydantic_with_masked_or_excluded_fields(self):
+        """Test that models losing values in model_dump() still raise EncodeError."""
+
+        class SecretModel(BaseModel):
+            secret: SecretStr
+
+        class ExcludeModel(BaseModel):
+            value: int = Field(0, exclude=True)
+
+        with self.Celery() as app:
+            app.conf.task_always_eager = True
+            check = Mock()
+
+            @app.task(pydantic=True)
+            def task(secret: Optional[SecretModel] = None, exclude: Optional[ExcludeModel] = None):
+                check(secret, exclude)
+
+            # The task would get '**********' as the secret
+            with pytest.raises(EncodeError):
+                task.delay(SecretModel(secret='hunter2'))
+            # The task would get the default instead of 1
+            with pytest.raises(EncodeError):
+                task.delay(exclude=ExcludeModel(value=1))
+            check.assert_not_called()
+
+            # Nothing is lost if the excluded field has its default
+            task.delay(exclude=ExcludeModel()).get()
+            check.assert_called_once_with(None, ExcludeModel())
+
+    def test_task_with_pydantic_with_subclass_of_annotated_model(self):
+        """Test that a subclass passed for its base class still raises EncodeError."""
+
+        class ArgModel(BaseModel):
+            value: int
+
+        class SubModel(ArgModel):
+            extra: int = 0
+
+        class ForbidModel(BaseModel):
+            model_config = ConfigDict(extra='forbid')
+            value: int
+
+        class SubForbidModel(ForbidModel):
+            extra: int = 0
+
+        with self.Celery() as app:
+            app.conf.task_always_eager = True
+            check = Mock()
+
+            @app.task(pydantic=True)
+            def task(arg: Optional[ArgModel] = None, forbid: Optional[ForbidModel] = None):
+                check(arg, forbid)
+
+            # The task would get an ArgModel without extra
+            with pytest.raises(EncodeError):
+                task.delay(SubModel(value=1, extra=5))
+            # Validating the dump as ForbidModel would fail on the worker
+            with pytest.raises(EncodeError):
+                task.delay(forbid=SubForbidModel(value=1))
+            check.assert_not_called()
+
+    def test_task_with_pydantic_with_strict_validation_and_models_passed_by_caller(self):
+        """Test that models strict validation rejects once dumped still raise EncodeError."""
+
+        class DatetimeModel(BaseModel):
+            value: datetime
+
+        class UUIDModel(BaseModel):
+            value: uuid.UUID
+
+        class IntModel(BaseModel):
+            value: int
+
+        moment = datetime(2024, 5, 14, tzinfo=timezone.utc)
+
+        with self.Celery() as app:
+            app.conf.task_always_eager = True
+            check = Mock()
+
+            @app.task(pydantic=True, pydantic_strict=True)
+            def task(
+                when: Optional[DatetimeModel] = None,
+                ident: Optional[UUIDModel] = None,
+                number: Optional[IntModel] = None,
+            ):
+                check(when, ident, number)
+
+            # mode='json' turns these fields into strings, which strict validation rejects
+            with pytest.raises(EncodeError):
+                task.delay(DatetimeModel(value=moment))
+            with pytest.raises(EncodeError):
+                task.delay(ident=UUIDModel(value=uuid.UUID(int=1)))
+            check.assert_not_called()
+
+            task.delay(number=IntModel(value=1)).get()
+            check.assert_called_once_with(None, None, IntModel(value=1))
+            check.reset_mock()
+
+            # The workaround from the docs
+            task.delay(DatetimeModel(value=moment).model_dump()).get()
+            check.assert_called_once_with(DatetimeModel(value=moment), None, None)
+
+    def test_task_with_pydantic_with_validator_failing_on_the_caller(self):
+        """Test that a model whose validator fails on the caller is sent as it is."""
+
+        connection = None  # only set up in worker processes
+
+        class ArgModel(BaseModel):
+            value: int
+
+            @model_validator(mode='after')
+            def check_on_worker(self, info: ValidationInfo):
+                if info.context and 'celery_app' in info.context:
+                    connection.check(self.value)
+                return self
+
+        with self.Celery() as app:
+            @app.task(pydantic=True)
+            def task(arg: ArgModel):
+                pass
+
+            arg = ArgModel(value=1)
+            with patch.object(app, 'send_task') as send_task:
+                task.delay(arg)
+            # Left to the serializer, as for tasks without pydantic=True
+            assert send_task.call_args.args[1][0] is arg
+
+            app.conf.task_always_eager = True
+            with pytest.raises(EncodeError):
+                task.delay(arg)
+
+    def test_task_with_pydantic_with_models_not_validated_by_the_task(self):
+        """Test that models for parameters the task doesn't validate as models are left alone."""
+
+        class ArgModel(BaseModel):
+            value: int
+
+        class OtherModel(BaseModel):
+            value: int
+
+        with self.Celery() as app:
+            @app.task(pydantic=True)
+            def task(
+                arg: ArgModel,
+                unannotated=None,
+                union: typing.Union[ArgModel, OtherModel, None] = None,
+                *rest,
+                **extra,
+            ):
+                pass
+
+            models = [ArgModel(value=index) for index in range(5)]
+            with patch.object(app, 'send_task') as send_task:
+                task.delay(models[0], models[1], union=models[2], extra=models[3])
+                task.delay(ArgModel(value=5), None, None, models[4])
+
+            first, second = send_task.call_args_list
+            assert first.args[1] == ({'value': 0}, models[1])
+            assert first.args[1][1] is models[1]
+            assert first.args[2] == {'union': models[2], 'extra': models[3]}
+            assert first.args[2]['union'] is models[2]
+            assert first.args[2]['extra'] is models[3]
+            assert second.args[1] == ({'value': 5}, None, None, models[4])
+            assert second.args[1][3] is models[4]
+
+    def test_task_with_pydantic_keeps_args_and_kwargs_without_models(self):
+        """Test that args and kwargs are sent as the caller passed them unless a model is dumped."""
+
+        class ArgModel(BaseModel):
+            value: int
+
+        with self.Celery() as app:
+            @app.task(pydantic=True)
+            def task(arg: Optional[ArgModel] = None, number: int = 0):
+                pass
+
+            args, kwargs = [None], {'number': 1}
+            with patch.object(app, 'send_task') as send_task:
+                task.apply_async(args, kwargs)
+                task.apply_async([ArgModel(value=1)], kwargs)
+                task.apply_async((ArgModel(value=2),), kwargs)
+
+            first, second, third = send_task.call_args_list
+            assert first.args[1] is args
+            assert first.args[2] is kwargs
+            # The type of args is kept when a model in it is dumped
+            assert second.args[1] == [{'value': 1}]
+            assert type(second.args[1]) is list
+            assert second.args[2] is kwargs
+            assert third.args[1] == ({'value': 2},)
+            assert type(third.args[1]) is tuple
+
+    def test_task_with_pydantic_with_kwargs_only_and_optional_model(self):
+        """Test models passed in kwargs only, and None for an Optional model."""
+
+        class ArgModel(BaseModel):
+            value: int
+
+        with self.Celery() as app:
+            @app.task(pydantic=True)
+            def task(arg: Optional[ArgModel] = None):
+                pass
+
+            kwargs = {'arg': None}
+            with patch.object(app, 'send_task') as send_task:
+                task.apply_async(kwargs={'arg': ArgModel(value=1)})
+                task.apply_async(kwargs=kwargs)
+                task.apply_async((None,))
+
+            first, second, third = send_task.call_args_list
+            assert first.args[1:3] == (None, {'arg': {'value': 1}})
+            assert second.args[1] is None
+            assert second.args[2] is kwargs
+            assert third.args[1:3] == ((None,), None)
+
+    def test_task_with_pydantic_with_bound_task_and_models_passed_by_caller(self):
+        """Test that models passed to a bound task are matched to the right parameters."""
+
+        class ArgModel(BaseModel):
+            value: int
+
+        with self.Celery() as app:
+            app.conf.task_always_eager = True
+            check = Mock()
+
+            @app.task(pydantic=True, bind=True)
+            def task(self, arg: ArgModel, kwarg: Optional[ArgModel] = None):
+                check(self.name, arg, kwarg)
+
+            task.delay(ArgModel(value=1), kwarg=ArgModel(value=2)).get()
+            check.assert_called_once_with(task.name, ArgModel(value=1), ArgModel(value=2))
+
+    def test_task_with_pydantic_with_string_annotations_and_models_passed_by_caller(self):
+        """Test models passed for string annotations, as with ``from __future__ import annotations``."""
+
+        class LocalModel(BaseModel):
+            value: int
+
+        with self.Celery() as app:
+            @app.task(pydantic=True)
+            def task(arg: 'StringAnnotationModel'):
+                pass
+
+            # get_type_hints() can't resolve a local class, so the task would get the dict
+            @app.task(pydantic=True)
+            def unresolved_task(arg: 'LocalModel'):
+                pass
+
+            arg = LocalModel(value=2)
+            with patch.object(app, 'send_task') as send_task:
+                task.delay(StringAnnotationModel(value=1))
+                unresolved_task.delay(arg)
+
+            first, second = send_task.call_args_list
+            assert first.args[1] == ({'value': 1},)
+            assert second.args[1][0] is arg
+
     def test_task_with_pydantic_with_pydantic_not_installed(self):
         """Test configuring a task with Pydantic when pydantic is not installed."""
 
@@ -1466,6 +1897,42 @@ class test_App:
         self.app.start()
         mocked_celery.main.assert_called()
 
+    @patch('celery.app.base.maybe_patch_concurrency')
+    @patch('celery.bin.celery.celery')
+    def test_start_patches_concurrency_before_running(self, mocked_celery,
+                                                      mocked_patch):
+        # Issue #8168: the eventlet/gevent monkey patches must be applied
+        # before the command runs, or the pool never executes tasks.
+        argv = ['worker', '-P', 'gevent']
+        manager = Mock()
+        manager.attach_mock(mocked_patch, 'patch')
+        manager.attach_mock(mocked_celery.main, 'main')
+
+        self.app.start(argv)
+
+        assert manager.mock_calls == [
+            call.patch(argv),
+            call.main(args=argv, standalone_mode=False),
+        ]
+
+    @patch('celery.app.base.maybe_patch_concurrency')
+    @patch('celery.bin.celery.celery')
+    def test_start_multi_does_not_patch_concurrency(self, mocked_celery,
+                                                    mocked_patch):
+        self.app.start(['multi', 'start', 'w1', '-P', 'gevent'])
+
+        mocked_patch.assert_not_called()
+        mocked_celery.main.assert_called()
+
+    @patch('celery.app.base.maybe_patch_concurrency')
+    @patch('celery.bin.celery.celery')
+    def test_worker_main_patches_concurrency(self, mocked_celery,
+                                             mocked_patch):
+        argv = ['worker', '--pool=gevent', '-c', '4']
+        self.app.worker_main(argv)
+
+        mocked_patch.assert_called_once_with(argv)
+
     @pytest.mark.parametrize('url,expected_fields', [
         ('pyamqp://', {
             'hostname': 'localhost',
@@ -1536,6 +2003,14 @@ class test_App:
             assert self.app._after_fork_registered
         finally:
             _appbase.register_after_fork = prev
+
+    @patch('celery.app.base.register_after_fork')
+    def test_ensure_after_fork__registers_once(self, register_after_fork):
+        self.app._after_fork_registered = False
+        self.app._ensure_after_fork()
+        self.app._ensure_after_fork()
+        register_after_fork.assert_called_once_with(
+            self.app, _appbase._after_fork_cleanup_app)
 
     def test_canvas(self):
         assert self.app._canvas.Signature
@@ -1679,6 +2154,13 @@ class test_App:
         self.app.amqp.send_task_message.assert_called_with(
             self.app.amqp.Producer(), 'foo',
             self.app.amqp.create_task_message())
+
+    def test_send_task_without_ignore_result_sends_none_header(self):
+        with self.app.producer_or_acquire() as producer:
+            with patch.object(producer, 'publish') as publish:
+                self.app.send_task('foo', producer=producer)
+
+        assert publish.call_args.kwargs['headers']['ignore_result'] is None
 
     @patch('celery.app.base.detect_quorum_queues', return_value=[False, ""])
     def test_send_task_honours_task_serializer(self, detect_quorum_queues):
@@ -2078,6 +2560,25 @@ class test_App:
         uuid.UUID(thread_oid)
         assert main_oid != thread_oid
 
+    def test_thread_oid_not_reused_with_thread_ident(self):
+        # The OS hands the ident of a finished thread to the next one,
+        # which must still get its own thread_oid (Issue #4039).
+        from concurrent.futures import ThreadPoolExecutor
+
+        def oids_in_new_thread():
+            with ThreadPoolExecutor(max_workers=1) as executor:
+                future = executor.submit(
+                    lambda: (self.app.thread_oid, self.app.thread_oid))
+            return future.result()
+
+        with patch('kombu.common.threading') as threading:
+            threading.get_ident.return_value = 1234
+            first = oids_in_new_thread()
+            second = oids_in_new_thread()
+        assert first[0] == first[1]
+        assert second[0] == second[1]
+        assert first[0] != second[0]
+
     def test_thread_backend_thread_safe(self):
         # Should share the backend object across threads
         from concurrent.futures import ThreadPoolExecutor
@@ -2100,6 +2601,44 @@ class test_App:
                 expires='2023-03-16T17:21:20.663973')
         except TypeError as e:
             pytest.fail(f'raise unexcepted error {e}')
+
+    @pytest.mark.parametrize('as_string', [False, True], ids=['datetime', 'string'])
+    @pytest.mark.parametrize('now,expires,expected_expiration', [
+        pytest.param(
+            datetime(2026, 3, 8, 1, 30, tzinfo=ZoneInfo('America/New_York')),
+            datetime(2026, 3, 8, 4, 0, tzinfo=ZoneInfo('America/New_York')),
+            90 * 60,
+            id='spring-forward',
+        ),
+        pytest.param(
+            datetime(2026, 11, 1, 1, 30, tzinfo=ZoneInfo('America/New_York'), fold=0),
+            datetime(2026, 11, 1, 1, 30, tzinfo=ZoneInfo('America/New_York'), fold=1),
+            60 * 60,
+            id='fall-back',
+        ),
+        pytest.param(
+            datetime(2026, 11, 1, 1, 15, tzinfo=ZoneInfo('America/New_York'), fold=1),
+            datetime(2026, 11, 1, 1, 45, tzinfo=ZoneInfo('America/New_York'), fold=0),
+            0,
+            id='past-during-fall-back',
+        ),
+        pytest.param(
+            datetime(2026, 3, 8, 1, 30, tzinfo=ZoneInfo('America/New_York')),
+            datetime(2026, 3, 8, 8, 0),
+            90 * 60,
+            id='naive-expiration-is-utc',
+        ),
+    ])
+    def test_send_task_expiration_across_dst(self, as_string, now, expires, expected_expiration):
+        self.app.amqp = MagicMock(name='amqp')
+        self.app.amqp.router.route.return_value = {}
+        self.app.now = Mock(return_value=now)
+
+        self.app.send_task('foo', (1, 2), expires=expires.isoformat() if as_string else expires)
+
+        self.app.amqp.send_task_message.assert_called_once_with(
+            ANY, 'foo', ANY, expiration=expected_expiration,
+        )
 
     @patch('celery.app.base.detect_quorum_queues', return_value=[True, "testcelery"])
     def test_native_delayed_delivery_countdown(self, detect_quorum_queues):
@@ -2206,6 +2745,59 @@ class test_App:
             routing_key='0.0.0.0.0.0.0.0.0.0.0.1.0.1.0.1.0.0.0.1.1.0.0.0.0.0.0.0.testcelery'
         )
 
+    @pytest.mark.parametrize('as_string', [False, True], ids=['datetime', 'string'])
+    @pytest.mark.parametrize('now,eta,expected_countdown,expected_routing_key', [
+        pytest.param(
+            datetime(2026, 3, 8, 1, 30, tzinfo=ZoneInfo('America/New_York')),
+            datetime(2026, 3, 8, 4, 0, tzinfo=ZoneInfo('America/New_York')),
+            90 * 60,
+            '0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.1.0.1.0.1.0.0.0.1.1.0.0.0.testcelery',
+            id='spring-forward',
+        ),
+        pytest.param(
+            datetime(2026, 11, 1, 1, 30, tzinfo=ZoneInfo('America/New_York'), fold=0),
+            datetime(2026, 11, 1, 1, 30, tzinfo=ZoneInfo('America/New_York'), fold=1),
+            60 * 60,
+            '0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.1.1.1.0.0.0.0.1.0.0.0.0.testcelery',
+            id='fall-back',
+        ),
+        pytest.param(
+            datetime(2026, 3, 8, 1, 30, tzinfo=ZoneInfo('America/New_York')),
+            datetime(2026, 3, 8, 8, 0),
+            90 * 60,
+            '0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.1.0.1.0.1.0.0.0.1.1.0.0.0.testcelery',
+            id='naive-eta-with-local-now',
+        ),
+    ])
+    @patch('celery.app.base.detect_quorum_queues', return_value=[True, "testcelery"])
+    def test_native_delayed_delivery_eta_across_dst(
+        self, detect_quorum_queues, as_string, now, eta, expected_countdown, expected_routing_key,
+    ):
+        self.app.amqp = MagicMock(name='amqp')
+        self.app.amqp.router.route.return_value = {
+            'queue': Queue(
+                'testcelery',
+                routing_key='testcelery',
+                exchange=Exchange('testcelery', type='topic')
+            )
+        }
+        self.app.now = Mock(return_value=now)
+
+        self.app.send_task('foo', (1, 2), eta=eta.isoformat() if as_string else eta)
+
+        assert self.app.amqp.create_task_message.call_args[0][4] == expected_countdown
+        exchange = Exchange(
+            'celery_delayed_27',
+            type='topic',
+        )
+        self.app.amqp.send_task_message.assert_called_once_with(
+            ANY,
+            ANY,
+            ANY,
+            exchange=exchange,
+            routing_key=expected_routing_key,
+        )
+
     @patch('celery.app.base.detect_quorum_queues', return_value=[True, "testcelery"])
     def test_native_delayed_delivery_eta_str(self, detect_quorum_queues):
         self.app.amqp = MagicMock(name='amqp')
@@ -2287,6 +2879,48 @@ class test_App:
 
         self.app.send_task('foo', (1, 2), eta=datetime(2024, 8, 23).isoformat())
 
+        self.app.amqp.send_task_message.assert_called_once_with(
+            ANY,
+            ANY,
+            ANY,
+            queue=Queue(
+                'testcelery',
+                routing_key='testcelery',
+                exchange=Exchange('testcelery', type='topic')
+            )
+        )
+
+    @pytest.mark.parametrize('now,eta,expected_countdown', [
+        pytest.param(
+            datetime(2026, 11, 1, 1, 15, tzinfo=ZoneInfo('America/New_York'), fold=1),
+            datetime(2026, 11, 1, 1, 45, tzinfo=ZoneInfo('America/New_York'), fold=0),
+            -1800,
+            id='datetime-during-fall-back',
+        ),
+        pytest.param(
+            datetime(2026, 11, 1, 1, 15, tzinfo=ZoneInfo('America/New_York'), fold=1),
+            '2026-11-01T01:45:00-04:00',
+            -1800,
+            id='string-during-fall-back',
+        ),
+    ])
+    @patch('celery.app.base.detect_quorum_queues', return_value=[True, "testcelery"])
+    def test_native_delayed_delivery_eta_in_the_past_during_fall_back(
+        self, detect_quorum_queues, now, eta, expected_countdown,
+    ):
+        self.app.amqp = MagicMock(name='amqp')
+        self.app.amqp.router.route.return_value = {
+            'queue': Queue(
+                'testcelery',
+                routing_key='testcelery',
+                exchange=Exchange('testcelery', type='topic')
+            )
+        }
+        self.app.now = Mock(return_value=now)
+
+        self.app.send_task('foo', (1, 2), eta=eta)
+
+        assert self.app.amqp.create_task_message.call_args[0][4] == expected_countdown
         self.app.amqp.send_task_message.assert_called_once_with(
             ANY,
             ANY,
@@ -2548,3 +3182,27 @@ class test_shared_task:
                     return 168
 
                 assert baz.app is yproj
+
+    def test_applied_twice_raises(self):
+        with pytest.raises(TypeError, match='more than once'):
+            @shared_task
+            @shared_task
+            def foo():
+                return 42
+
+        with pytest.raises(TypeError, match='more than once'):
+            @shared_task(name='xproj.foo')
+            @shared_task()
+            def bar():
+                return 42
+
+    def test_can_wrap_app_task(self):
+        with self.Celery('xproj', set_as_current=True) as xproj:
+            xproj.conf.task_always_eager = True
+
+            @shared_task
+            @xproj.task
+            def mul(x, y):
+                return x * y
+
+            assert mul.delay(2, 3).get() == 6

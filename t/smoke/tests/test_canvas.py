@@ -1,11 +1,13 @@
 import uuid
+from time import monotonic, sleep
 
 import pytest
 from pytest_celery import RESULT_TIMEOUT, CeleryTestSetup
 
 from celery.canvas import chain, chord, group, signature
+from t.canvas_helpers import ids_in_as_tuple
 from t.integration.conftest import get_redis_connection
-from t.integration.tasks import ExpectedException, add, fail, identity, redis_echo
+from t.integration.tasks import ExpectedException, add, fail, identity, redis_echo, tsum
 
 
 class test_signature:
@@ -101,6 +103,28 @@ class test_chain:
         )
         res = sig.apply_async()
         assert res.get(timeout=RESULT_TIMEOUT) == 6
+
+    @pytest.mark.parametrize("with_task_id", [False, True])
+    def test_chain_of_two_groups_as_tuple_holds_each_task_once(
+        self, celery_setup: CeleryTestSetup, with_task_id: bool
+    ):
+        """https://github.com/celery/celery/issues/9608"""
+        queue = celery_setup.worker.worker_queue
+        options = {"task_id": str(uuid.uuid4())} if with_task_id else {}
+        sig = chain(
+            add.si(1, 0).set(queue=queue),
+            group(add.s(1).set(queue=queue), add.s(2).set(queue=queue)),
+            group(tsum.s().set(queue=queue), tsum.s().set(queue=queue)),
+            tsum.s().set(queue=queue),
+            add.s(1).set(queue=queue),
+            **options,
+        )
+        res = sig.apply_async(queue=queue)
+        ids = ids_in_as_tuple(res.as_tuple())
+
+        # The first task, two tasks and a GroupResult per group, two last tasks.
+        assert len(ids) == len(set(ids)) == 9, ids
+        assert res.get(timeout=RESULT_TIMEOUT) == 11
 
 
 class test_chord:
@@ -226,3 +250,29 @@ class test_complex_workflow:
         assert not all(len(mapping) == 0 for mapping in res.backend._pending_results)
         res.forget()
         assert all(len(mapping) == 0 for mapping in res.backend._pending_results)
+
+
+class test_unregistered_task:
+    """A worker without a task during a rolling deploy must keep processing work."""
+
+    def test_chain_fails_and_the_worker_keeps_working(self, celery_setup: CeleryTestSetup):
+        queue = celery_setup.worker.worker_queue
+        missing = signature(
+            "t.smoke.tasks.not_deployed_yet",
+            app=celery_setup.app,
+            queue=queue,
+        )
+        result = chain(missing, identity.s().set(queue=queue)).apply_async()
+
+        # Observe the chain result state directly: result.get() may raise for
+        # the failed parent while the downstream result is still pending.
+        deadline = monotonic() + RESULT_TIMEOUT
+        while result.state != "FAILURE":
+            assert monotonic() < deadline, (
+                f"the last task is {result.state}, expected FAILURE"
+            )
+            sleep(0.5)
+
+        # The same worker must still be able to execute a registered task.
+        after = identity.si("still up").apply_async(queue=queue)
+        assert after.get(timeout=RESULT_TIMEOUT) == "still up"
