@@ -573,7 +573,8 @@ def build_tracer(name, task, loader=None, hostname=None, store_errors=True,
                         None,
                     )
                 loader_task_init(uuid, task)
-                if track_started:
+                # A task the prerun handler refused never starts.
+                if track_started and prerun_exc is None:
                     try:
                         task.backend.store_result(
                             uuid, {'pid': pid, 'hostname': hostname}, STARTED,
