@@ -389,6 +389,48 @@ class test_trace(TraceCase):
         assert retval == 4
         assert info is None
 
+    def test_prerun_receiver_Ignore_does_not_store_STARTED(self):
+        # Issue #7792: an ignored task must not stay STARTED.
+        @self.app.task(shared=False, track_started=True)
+        def task():
+            pass
+
+        def on_prerun(**kwargs):
+            raise Ignore()
+
+        signals.task_prerun.connect(on_prerun)
+        try:
+            _, info, _ = self.trace(task, (), {}, eager=False,
+                                    task_id='prerun-ignored')
+        finally:
+            signals.task_prerun.disconnect(on_prerun)
+        assert info.state == states.IGNORED
+        assert task.AsyncResult('prerun-ignored').state == states.PENDING
+
+    def test_prerun_receiver_Reject_keeps_requeue_when_backend_down(self):
+        # Issue #7792: storing STARTED would fail and requeue the message,
+        # overriding the handler's requeue=False.
+        exc = Reject('rejected', requeue=False)
+
+        @self.app.task(shared=False, track_started=True, acks_late=True)
+        def task():
+            pass
+
+        task.backend = Mock(name='backend')
+        task.backend.store_result.side_effect = ConnectionError('gone')
+        task.backend._store_error_safe_to_retry.return_value = True
+
+        def on_prerun(**kwargs):
+            raise exc
+
+        signals.task_prerun.connect(on_prerun)
+        try:
+            _, info, _ = self.trace(task, (), {}, eager=False)
+        finally:
+            signals.task_prerun.disconnect(on_prerun)
+        assert info.state == states.REJECTED
+        assert info.retval is exc
+
     def test_with_postrun_receivers(self):
         on_postrun = Mock()
         signals.task_postrun.connect(on_postrun)
