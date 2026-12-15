@@ -13,6 +13,7 @@ from celery import current_app, states
 from celery._state import _task_stack
 from celery.canvas import _chain, group, signature
 from celery.exceptions import ImproperlyConfigured, MaxRetriesExceededError, Reject, Replaced, Retry
+from celery.utils.time import timedelta_seconds
 from celery.local import class_property
 from celery.result import EagerResult, denied_join_result
 from celery.utils import abstract, deprecated
@@ -595,15 +596,17 @@ class Task:
 
             kwargs (Dict): The keyword arguments to pass on to the task.
 
-            countdown (float): Number of seconds into the future that the
-                task should execute.  Defaults to immediate execution.
+            countdown (float, ~datetime.timedelta): Number of seconds (or a
+                :class:`~datetime.timedelta`) into the future that the task
+                should execute.  Defaults to immediate execution.
 
             eta (~datetime.datetime): Absolute time and date of when the task
                 should be executed.  May not be specified if `countdown`
                 is also supplied.
 
-            expires (float, ~datetime.datetime): Datetime or
-                seconds in the future for the task should expire.
+            expires (float, ~datetime.datetime, ~datetime.timedelta): Datetime,
+                seconds in the future, or a :class:`~datetime.timedelta` for
+                when the task should expire.
                 The task won't be executed after the expiration time.
 
             shadow (str): Override task name used in logs/monitoring.
@@ -621,10 +624,11 @@ class Task:
             retry_policy (Mapping): Override the retry policy used.
                 See the :setting:`task_publish_retry_policy` setting.
 
-            time_limit (int): If set, overrides the default time limit.
+            time_limit (int, ~datetime.timedelta): If set, overrides the
+                default time limit.
 
-            soft_time_limit (int): If set, overrides the default soft
-                time limit.
+            soft_time_limit (int, ~datetime.timedelta): If set, overrides
+                the default soft time limit.
 
             queue (str, kombu.Queue): The queue to route the task to.
                 This must be a key present in :setting:`task_queues`, or
@@ -859,7 +863,8 @@ class Task:
 
                 If no exception was raised it will raise the ``exc``
                 argument provided.
-            countdown (float): Time in seconds to delay the retry for.
+            countdown (float, ~datetime.timedelta): Time in seconds (or a
+                :class:`~datetime.timedelta`) to delay the retry for.
             eta (~datetime.datetime): Explicit time and date to run the
                 retry at.
             max_retries (int): If set, overrides the default retry limit for
@@ -901,6 +906,8 @@ class Task:
 
         if not eta and countdown is None:
             countdown = self.default_retry_delay
+
+        countdown = timedelta_seconds(countdown)
 
         # Explicit args/kwargs can change how a task's parameters are passed
         # on retry. Keep inherited values that do not conflict with the new

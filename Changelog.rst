@@ -12,6 +12,14 @@ an overview of what's new in Celery 5.7.0.
 Unreleased
 ==========
 
+- :meth:`~celery.app.task.Task.apply_async`,
+  :func:`~celery.app.base.Celery.send_task`, and
+  :meth:`~celery.app.task.Task.retry` now accept
+  :class:`~datetime.timedelta` for ``countdown``, ``expires``,
+  ``time_limit``, and ``soft_time_limit``.  Pass
+  ``countdown=timedelta(minutes=5)`` instead of ``countdown=300``
+  wherever a duration is more readable.  Negative timedeltas for
+  ``expires`` are caught by the same validation as negative floats.
 - A worker no longer loses ``acks_late`` tasks during a short result backend
   outage. While a task runs, a pool process now retries storing its state
   (``STARTED``, the result or the failure) for up to 20 seconds, stopping a

@@ -16,7 +16,7 @@ from celery.utils.log import get_logger
 from celery.utils.nodenames import anon_nodename
 from celery.utils.saferepr import saferepr
 from celery.utils.text import indent as textindent
-from celery.utils.time import add_seconds_to_datetime, maybe_make_aware
+from celery.utils.time import add_seconds_to_datetime, maybe_make_aware, timedelta_seconds
 
 from . import routes as _routes
 
@@ -383,8 +383,7 @@ class AMQP:
             raise TypeError('task args must be a list or tuple')
         if not isinstance(kwargs, Mapping):
             raise TypeError('task keyword arguments must be a mapping')
-        if isinstance(countdown, timedelta):
-            countdown = countdown.total_seconds()
+        countdown = timedelta_seconds(countdown)
         if countdown:  # convert countdown to ETA
             self._verify_seconds(countdown, 'countdown')
             now = now or self.app.now()
@@ -393,7 +392,7 @@ class AMQP:
                 add_seconds_to_datetime(now, countdown), tz=timezone,
             )
         if isinstance(expires, timedelta):
-            expires_seconds = expires.total_seconds()
+            expires_seconds = timedelta_seconds(expires)
             self._verify_seconds(expires_seconds, 'expires')
             now = now or self.app.now()
             timezone = timezone or self.app.timezone
@@ -407,10 +406,8 @@ class AMQP:
             expires = maybe_make_aware(
                 add_seconds_to_datetime(now, expires), tz=timezone,
             )
-        if isinstance(time_limit, timedelta):
-            time_limit = time_limit.total_seconds()
-        if isinstance(soft_time_limit, timedelta):
-            soft_time_limit = soft_time_limit.total_seconds()
+        time_limit = timedelta_seconds(time_limit)
+        soft_time_limit = timedelta_seconds(soft_time_limit)
         if not isinstance(eta, str):
             eta = eta and eta.isoformat()
         # If we retry a task `expires` will already be ISO8601-formatted.
@@ -490,14 +487,13 @@ class AMQP:
             raise TypeError('task args must be a list or tuple')
         if not isinstance(kwargs, Mapping):
             raise TypeError('task keyword arguments must be a mapping')
-        if isinstance(countdown, timedelta):
-            countdown = countdown.total_seconds()
+        countdown = timedelta_seconds(countdown)
         if countdown:  # convert countdown to ETA
             self._verify_seconds(countdown, 'countdown')
             now = now or self.app.now()
             eta = add_seconds_to_datetime(now, countdown)
         if isinstance(expires, timedelta):
-            expires_seconds = expires.total_seconds()
+            expires_seconds = timedelta_seconds(expires)
             self._verify_seconds(expires_seconds, 'expires')
             now = now or self.app.now()
             expires = add_seconds_to_datetime(now, expires_seconds)
@@ -505,10 +501,8 @@ class AMQP:
             self._verify_seconds(expires, 'expires')
             now = now or self.app.now()
             expires = add_seconds_to_datetime(now, expires)
-        if isinstance(time_limit, timedelta):
-            time_limit = time_limit.total_seconds()
-        if isinstance(soft_time_limit, timedelta):
-            soft_time_limit = soft_time_limit.total_seconds()
+        time_limit = timedelta_seconds(time_limit)
+        soft_time_limit = timedelta_seconds(soft_time_limit)
         if not isinstance(eta, str):
             eta = eta and eta.isoformat()
         if not isinstance(expires, str):
