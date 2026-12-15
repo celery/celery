@@ -13,7 +13,6 @@ from celery import current_app, states
 from celery._state import _task_stack
 from celery.canvas import _chain, group, signature
 from celery.exceptions import ImproperlyConfigured, MaxRetriesExceededError, Reject, Replaced, Retry
-from celery.utils.time import timedelta_seconds
 from celery.local import class_property
 from celery.result import EagerResult, denied_join_result
 from celery.utils import abstract, deprecated
@@ -21,6 +20,7 @@ from celery.utils.functional import mattrgetter, maybe_list
 from celery.utils.imports import instantiate
 from celery.utils.nodenames import gethostname
 from celery.utils.serialization import raise_with_context
+from celery.utils.time import timedelta_seconds
 
 from .annotations import resolve_all as resolve_all_annotations
 from .registry import _unpickle_task_v2
