@@ -55,6 +55,12 @@ class Tasks(bootsteps.StartStopStep):
         c.qos = QoS(
             set_prefetch_count, c.initial_prefetch_count, max_prefetch=eta_task_limit
         )
+        # The initial prefetch count was already applied synchronously via
+        # basic_qos above, on this connection's default channel. Prime the
+        # kombu QoS state so the event loop's first update() does not
+        # redundantly re-send basic_qos and block on QosOk during startup,
+        # before the hub timer can service AMQP heartbeats.
+        c.qos.prev = c.qos.value
 
         if c.app.conf.worker_disable_prefetch:
             # Only apply disable-prefetch for Redis brokers
