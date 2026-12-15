@@ -697,3 +697,9 @@ def task_with_declared_time_limits(self):
         'time_limit': self.request.time_limit,
         'soft_time_limit': self.request.soft_time_limit,
     }
+
+
+@shared_task(store_eager_result=True)
+def fail_and_store_eager_result():
+    """Fail, as a task whose result is stored when it runs eagerly."""
+    raise ExpectedException("Task expected to fail")

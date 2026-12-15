@@ -161,3 +161,23 @@ def count_result_channels(self, count: int) -> int:
         group(noop.si(), noop.si()).apply_async()
     pubsub = self.backend.result_consumer._pubsub
     return len(pubsub.channels) if pubsub is not None else 0
+
+
+class LogsFailure(Task):
+    def on_failure(self, exc, task_id, args, kwargs, einfo):
+        print(f"on_failure called for {self.name}")
+
+
+@shared_task(base=LogsFailure)
+def fails_with_on_failure():
+    raise ValueError("expected to fail")
+
+
+@shared_task
+def applies_failing_task() -> str:
+    """Apply a failing task in this process and handle its exception."""
+    try:
+        fails_with_on_failure.apply(throw=True)
+    except ValueError:
+        return "handled"
+    return "not raised"
