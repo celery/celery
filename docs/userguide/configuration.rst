@@ -2895,7 +2895,7 @@ set it explicitly when your server listens for TLS elsewhere (CouchDB
 uses 6984 by default), for example
 ``couchdbs://username:password@host:6984/container``.
 
-.. versionadded:: 5.7
+.. versionadded:: 5.7.1
 
 The URL is formed out of the following parts:
 
