@@ -905,6 +905,87 @@ class test_WorkController(ConsumerCase):
         self.worker.terminate()
         self.worker.blueprint.stop.assert_called_once()
 
+    def test_terminate_sends_worker_shutdown(self):
+        # Issue 11092: a cold shutdown (SIGQUIT) never sent worker_shutdown,
+        # so handlers that flush metrics or close connections there never ran.
+        with patch('celery.signals.worker_shutdown') as ws:
+            self.worker.blueprint = Mock(name='blueprint')
+            self.worker.blueprint.state = RUN
+            self.worker.terminate()
+            ws.send.assert_called_once_with(sender=self.worker)
+
+    def test_terminate_sends_worker_shutdown_once(self):
+        # terminate() is a no-op once the blueprint is already terminating,
+        # so a second cold shutdown must not re-fire the signal.
+        with patch('celery.signals.worker_shutdown') as ws:
+            self.worker.blueprint = Mock(name='blueprint')
+            self.worker.blueprint.state = RUN
+            self.worker.terminate()
+            self.worker.blueprint.state = TERMINATE
+            self.worker.terminate()
+            ws.send.assert_called_once_with(sender=self.worker)
+
+    def test_stop_then_terminate_sends_worker_shutdown_once(self):
+        # A warm stop() leaves the blueprint in TERMINATE, so a later
+        # terminate() must not re-fire the signal.  This guards against a
+        # future Blueprint.stop() change that stops setting the state.
+        with patch('celery.signals.worker_shutdown') as ws:
+            self.worker.blueprint = Mock(name='blueprint')
+            self.worker.blueprint.state = RUN
+
+            def stop(*args, **kwargs):
+                self.worker.blueprint.state = TERMINATE
+            self.worker.blueprint.stop.side_effect = stop
+
+            self.worker.stop()
+            self.worker.terminate()
+            ws.send.assert_called_once_with(sender=self.worker)
+
+    def test_terminate_sends_worker_shutdown_after_the_teardown(self):
+        # As stop() does: a handler runs once the pool and consumer are down.
+        calls = []
+        self.worker.blueprint = Mock(name='blueprint')
+        self.worker.blueprint.state = RUN
+        with patch.object(self.worker, '_shutdown',
+                          side_effect=lambda **kw: calls.append('teardown')), \
+                patch('celery.signals.worker_shutdown') as ws:
+            ws.send.side_effect = lambda **kw: calls.append('worker_shutdown')
+            self.worker.terminate()
+        assert calls == ['teardown', 'worker_shutdown']
+
+    def test_terminate_in_sighandler_sends_worker_shutdown(self):
+        # A pool that is not signal safe is not torn down from a signal
+        # handler.  The signal is still sent, as stop() sends it.
+        self.worker.blueprint = Mock(name='blueprint')
+        self.worker.blueprint.state = RUN
+        self.worker.pool = Mock(name='pool', signal_safe=False)
+        with patch.object(self.worker, '_shutdown') as shutdown, \
+                patch('celery.signals.worker_shutdown') as ws:
+            self.worker.terminate(in_sighandler=True)
+        shutdown.assert_not_called()
+        ws.send.assert_called_once_with(sender=self.worker)
+
+    @pytest.mark.parametrize('calls', [
+        ('stop',), ('terminate',),
+        ('stop', 'stop'), ('stop', 'terminate'),
+        ('terminate', 'terminate'), ('terminate', 'stop'),
+        ('stop', 'terminate', 'stop'), ('terminate', 'stop', 'terminate'),
+    ])
+    def test_worker_shutdown_is_sent_once_for_any_order_of_stops(self, calls):
+        # Whatever order the warm and cold paths run in, with the blueprint
+        # moving to TERMINATE as the real one does.
+        self.worker.blueprint = Mock(name='blueprint')
+        self.worker.blueprint.state = RUN
+
+        def teardown(*args, **kwargs):
+            self.worker.blueprint.state = TERMINATE
+        self.worker.blueprint.stop.side_effect = teardown
+
+        with patch('celery.signals.worker_shutdown') as ws:
+            for call in calls:
+                getattr(self.worker, call)()
+        ws.send.assert_called_once_with(sender=self.worker)
+
     def test_terminate_bounds_open_broker_sockets(self):
         # Cold paths that never run on_cold_shutdown (WorkerTerminate raised
         # by the consumer, embedded callers) all land in terminate().

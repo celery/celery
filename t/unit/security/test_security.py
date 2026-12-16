@@ -84,6 +84,22 @@ class test_security(SecurityCase):
         os.remove(tmp_key1.name)
         os.remove(tmp_cert1.name)
 
+    @patch('celery.security.registry')
+    @patch('celery.security.register_auth')
+    @patch('builtins.open')
+    def test_setup_security_explicit_encoding(self, open_, register_auth, registry):
+        self.app.conf.task_serializer = 'auth'
+        self.app.conf.accept_content = ['auth']
+        self.app.conf.security_key = 'key.pem'
+        self.app.conf.security_certificate = 'cert.pem'
+        self.app.conf.security_cert_store = 'store.pem'
+
+        self.app.setup_security()
+
+        assert open_.call_count == 2
+        open_.assert_any_call('key.pem', encoding='utf-8')
+        open_.assert_any_call('cert.pem', encoding='utf-8')
+
     def test_setup_security_encrypted_key_file(self):
         with tempfile.NamedTemporaryFile(mode='w', delete=False) as tmp_key1:
             tmp_key1.write(ENCKEY1)
