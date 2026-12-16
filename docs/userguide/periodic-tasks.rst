@@ -353,6 +353,19 @@ Some examples:
 | ``crontab(0, 0,``                       | Execute every day on the first month       |
 |         ``month_of_year='*/3')``        | of every quarter.                          |
 +-----------------------------------------+--------------------------------------------+
+| ``crontab(0, 0,``                       | Execute on the first Monday of every       |
+|         ``day_of_month='1-7',``         | month.                                     |
+|         ``day_of_week='monday')``       |                                            |
++-----------------------------------------+--------------------------------------------+
+
+.. note::
+
+    If both ``day_of_month`` and ``day_of_week`` are restricted, Celery executes
+    the task only on days that match **both** fields, unlike
+    :manpage:`crontab(5)`, which executes it when **either** field matches. For
+    example, ``crontab(0, 0, day_of_month='1-7', day_of_week='monday')`` runs on
+    the first Monday of each month, not on every Monday and every day from the
+    1st to the 7th. ``crontab.from_string()`` follows the same rule.
 
 See :class:`celery.schedules.crontab` for more documentation.
 
