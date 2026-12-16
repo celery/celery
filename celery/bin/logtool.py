@@ -10,9 +10,13 @@ from celery.bin.base import CeleryCommand, handle_preload_options
 __all__ = ('logtool',)
 
 RE_LOG_START = re.compile(r'^\[\d\d\d\d\-\d\d-\d\d ')
-RE_TASK_RECEIVED = re.compile(r'.+?\] Received')
+# Matches both the current format (``Task name[id] received``, Celery 5.1+)
+# and the legacy format (``Received task: name[id]``).
+RE_TASK_RECEIVED = re.compile(
+    r'.+?\] (?:Received task:|Task [\w\.]+\[.+?\] received$)'
+)
 RE_TASK_READY = re.compile(r'.+?\] Task')
-RE_TASK_INFO = re.compile(r'.+?([\w\.]+)\[(.+?)\].+')
+RE_TASK_INFO = re.compile(r'.+?([\w\.]+)\[(.+?)\]')
 RE_TASK_RESULT = re.compile(r'.+?[\w\.]+\[.+?\] (.+)')
 
 REPORT_FORMAT = """
