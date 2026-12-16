@@ -63,10 +63,10 @@ class test_started_store_with_redis_backend:
         add.backend = self.backend
         return add
 
-    def trace(self, task=None, eager=False):
+    def trace(self, task=None, eager=False, request=None):
         task = task or self.add
         tracer = build_tracer(task.name, task, eager=eager, app=self.app)
-        return tracer('id-1', (2, 2), {}, None)
+        return tracer('id-1', (2, 2), {}, request)
 
     def stored_states(self):
         # Every store publishes the value it writes.
@@ -175,6 +175,55 @@ class test_started_store_with_redis_backend:
         assert self.clock.now < 5
         assert self.clock.now == pytest.approx(5 - _STORE_RETRY_LIMIT_MARGIN)
 
+    @pytest.mark.parametrize('time_limits', [(5, None), (None, 5), (8, 5), [8, 5]])
+    def test_stops_short_of_the_limit_the_worker_enforces(self, time_limits):
+        # The worker sends the limits it enforces: its own --time-limit and
+        # --soft-time-limit are not known to the task.
+        self.backend.client.get.side_effect = ConnectionError('backend gone')
+
+        with pytest.raises(Reject):
+            self.trace(request={'_time_limits': time_limits})
+
+        assert self.clock.now == pytest.approx(5 - _STORE_RETRY_LIMIT_MARGIN)
+
+    def test_the_limits_the_worker_enforces_replace_the_ones_of_the_task(self):
+        # The worker knows which limits its pool enforces.
+        task = self.make_task(soft_time_limit=10)
+        self.backend.client.get.side_effect = ConnectionError('backend gone')
+
+        with pytest.raises(Reject):
+            self.trace(task, request={'_time_limits': (None, 5)})
+
+        assert self.clock.now == pytest.approx(5 - _STORE_RETRY_LIMIT_MARGIN)
+
+    def test_stops_short_of_whichever_limit_fires_first(self):
+        # A hard limit below the soft one fires first.
+        self.backend.client.get.side_effect = ConnectionError('backend gone')
+
+        with pytest.raises(Reject):
+            self.trace(request={'_time_limits': (5, 15)})
+
+        assert self.clock.now == pytest.approx(5 - _STORE_RETRY_LIMIT_MARGIN)
+
+    def test_the_limits_are_not_part_of_the_request_the_task_sees(self):
+        # Otherwise they would be a custom header, which a retry publishes.
+        seen = []
+        task = self.make_task(body=lambda task: seen.append(
+            (task.request.headers, hasattr(task.request, '_time_limits'))))
+
+        self.trace(task, request={'_time_limits': (8, 5)})
+
+        assert seen == [(None, False)]
+
+    @pytest.mark.parametrize('time_limits', [5, (5,), 'abc', ('a', 'b'), (None, None)])
+    def test_ignores_limits_that_are_not_a_pair_of_numbers(self, time_limits):
+        self.backend.client.get.side_effect = ConnectionError('backend gone')
+
+        with pytest.raises(Reject):
+            self.trace(request={'_time_limits': time_limits})
+
+        assert self.clock.now == pytest.approx(TIMEOUT)
+
     def test_stores_from_the_task_body_fail_fast(self):
         errors = []
 
@@ -223,9 +272,9 @@ class test_store_result_retry:
             if self.calls <= self.failures:
                 raise OSError('database gone')
 
-    def store(self, backend, clock):
+    def store(self, backend, clock, limits=()):
         backend._sleep = clock.sleep
-        token = _store_retry.set((TIMEOUT, None))
+        token = _store_retry.set((TIMEOUT, limits))
         try:
             return backend.store_result('id-1', 42, states.SUCCESS)
         finally:
@@ -247,6 +296,44 @@ class test_store_result_retry:
         assert backend._store_error_safe_to_retry(excinfo.value)
         assert clock.now == pytest.approx(TIMEOUT)
 
+    def test_gives_up_before_the_next_time_limit(self, clock):
+        backend = self.FlakyBackend(10 ** 6, app=self.app)
+
+        with pytest.raises(BackendStoreError):
+            self.store(backend, clock, limits=((4, 4.5), (14, 14.5)))
+
+        assert clock.now == pytest.approx(4)
+
+    def test_after_the_soft_limit_fired_gives_up_before_the_hard_one(self, clock):
+        # The task's last state is stored after its soft time limit fired:
+        # only the hard one can interrupt that store.
+        backend = self.FlakyBackend(10 ** 6, app=self.app)
+        clock.now = 6.0
+
+        with pytest.raises(BackendStoreError):
+            self.store(backend, clock, limits=((4, 4.5), (14, 14.5)))
+
+        assert clock.now == pytest.approx(14)
+
+    def test_a_limit_can_fire_a_little_early(self, clock):
+        # The pool starts its timer before the tracer starts its own.
+        backend = self.FlakyBackend(10 ** 6, app=self.app)
+        clock.now = 4.7
+
+        with pytest.raises(BackendStoreError):
+            self.store(backend, clock, limits=((4, 4.5), (14, 14.5)))
+
+        assert clock.now == pytest.approx(14)
+
+    def test_after_its_only_limit_fired_waits_the_whole_timeout(self, clock):
+        backend = self.FlakyBackend(10 ** 6, app=self.app)
+        clock.now = 6.0
+
+        with pytest.raises(BackendStoreError):
+            self.store(backend, clock, limits=((4, 4.5),))
+
+        assert clock.now == pytest.approx(6 + TIMEOUT)
+
     def test_one_retry_loop_logs_the_backend_error(self, clock):
         backend = self.FlakyBackend(10, app=self.app)
         backend.on_backend_retryable_error = Mock(name='on_backend_retryable_error')
@@ -266,7 +353,7 @@ class test_store_result_retry:
         # without a pause.
         backend = self.FlakyBackend(10, app=self.app)
         backend._sleep = clock.sleep
-        token = _store_retry.set((TIMEOUT, clock.now - 1))
+        token = _store_retry.set((TIMEOUT, ((clock.now - 1, clock.now + 1),)))
         try:
             with pytest.raises(BackendStoreError):
                 backend.store_result('id-1', 42, states.SUCCESS)

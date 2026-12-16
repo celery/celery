@@ -733,14 +733,24 @@ def build_tracer(name, task, loader=None, hostname=None, store_errors=True,
 
     def trace_task(uuid, args, kwargs, request=None):
         # The task's stores wait out a short backend outage, but stop short
-        # of its time limit, so it can still be requeued rather than killed.
-        # Stores from the worker's main process, outside this, fail fast.
-        hard, soft = (request.get('timelimit') if request else None) or (None, None)
-        limit = soft or task.soft_time_limit or hard or task.time_limit
-        not_after = (
-            time.monotonic() + limit - _STORE_RETRY_LIMIT_MARGIN if limit else None
-        )
-        token = _store_retry.set((store_retry_timeout, not_after))
+        # of its next time limit, so it can still be requeued rather than
+        # killed. Stores from the worker's main process, outside this, fail
+        # fast.
+        limits = request.pop('_time_limits', None) if request else None
+        if not isinstance(limits, (list, tuple)) or len(limits) != 2:
+            # Not sent by a worker: the limits of the message and the task.
+            hard, soft = (request.get('timelimit') if request else None) or (None, None)
+            limits = hard or task.time_limit, soft or task.soft_time_limit
+        now = time.monotonic()
+        # (give up by, fired by), the limit that fires first first. The
+        # pool starts its timer before this process has read the message,
+        # so a limit can fire a little earlier than it does by this clock.
+        limits = tuple(sorted(
+            (now + limit - _STORE_RETRY_LIMIT_MARGIN,
+             now + limit - _STORE_RETRY_LIMIT_MARGIN / 2)
+            for limit in limits if isinstance(limit, (int, float)) and limit > 0
+        ))
+        token = _store_retry.set((store_retry_timeout, limits))
         try:
             return _trace_task(uuid, args, kwargs, request)
         finally:

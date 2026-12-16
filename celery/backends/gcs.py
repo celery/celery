@@ -273,7 +273,7 @@ class GCSBackend(GCSBackendBase):
             deps = self._restore_deps(gid, request)
             if deps is None:
                 return
-            size = len(deps)
+            size = self._chord_header_size(deps)
         if val >= size:
             # Read the deps once, to reduce the number of reads from GCS ($$)
             deps = self._restore_deps(gid, request)

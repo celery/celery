@@ -718,6 +718,25 @@ Configuring this setting only applies to tasks that are
 acknowledged **after** they have been executed and only if
 :setting:`task_acks_late` is enabled.
 
+.. versionchanged:: 5.7.1
+
+    A task whose message is requeued after a hard time limit is no longer
+    stored as ``FAILURE`` for that run. Its errbacks,
+    :meth:`~celery.app.task.Task.on_failure` and
+    :meth:`~celery.app.task.Task.after_return` are not called, and the
+    :signal:`task_failure` signal and the ``task-failed`` event are not
+    sent. The task runs again, and that run stores the result. To get a
+    ``FAILURE`` for each run that exceeds its limit, leave this setting
+    enabled.
+
+.. note::
+
+    A task that exceeds its hard time limit on every run is requeued each
+    time. On RabbitMQ 4.0 and later, quorum queues drop a message (or
+    dead-letter it) after 20 redeliveries by default, and nothing is then
+    stored for the task. See :ref:`quorum-queues-delivery-limit` for
+    details.
+
 .. setting:: task_reject_on_worker_lost
 
 ``task_reject_on_worker_lost``
@@ -1318,6 +1337,16 @@ strings (this is the part of the URI that comes after the ``db+`` prefix).
         CREATE INDEX ix_celery_taskmeta_date_done ON celery_taskmeta (date_done);
         CREATE INDEX ix_celery_tasksetmeta_date_done ON celery_tasksetmeta (date_done);
 
+.. versionchanged:: 5.7.1
+
+    The database result backend now stores and compares ``date_done`` as
+    naive UTC timestamps everywhere. Previously, on SQLite and MySQL
+    ``date_done`` was stored in local time while
+    :meth:`~celery.backends.database.DatabaseBackend.cleanup` compared against
+    UTC, and on PostgreSQL with a non-UTC server time zone aware timestamps
+    were shifted to the server's local time. Rows written before upgrading keep
+    their original timestamp offset until they expire.
+
 .. setting:: database_create_tables_at_setup
 
 ``database_create_tables_at_setup``
@@ -1526,6 +1555,8 @@ Cache backend settings
     Upgrade the workers of a chord together, or let running chords finish
     first. While workers with and without this change share a chord, a
     header task delivered twice can leave it pending or run its body twice.
+    So can a chord with a group in its header, such as a chain that ends in
+    a group.
 
 .. note::
 
@@ -2356,6 +2387,8 @@ GCS backend settings
     Upgrade the workers of a chord together, or let running chords finish
     first. While workers with and without this change share a chord, a
     header task delivered twice can leave it pending or run its body twice.
+    So can a chord with a group in its header, such as a chain that ends in
+    a group.
 
 .. note::
 
@@ -2528,6 +2561,8 @@ AWS DynamoDB backend settings
     Upgrade the workers of a chord together, or let running chords finish
     first. While workers with and without this change share a chord, a
     header task delivered twice can leave it pending or run its body twice.
+    So can a chord with a group in its header, such as a chain that ends in
+    a group.
 
 .. note::
 

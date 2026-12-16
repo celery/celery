@@ -11,9 +11,9 @@ from celery.exceptions import SoftTimeLimitExceeded, TimeLimitExceeded, WorkerLo
 from t.integration.conftest import get_redis_connection
 from t.integration.tasks import add, add_with_result, errback_new_style, identity, sleeping
 from t.smoke.conftest import SuiteOperations, TaskTermination
-from t.smoke.tasks import (ignores, noop, replace_with_task, self_termination_delay_timeout,
-                           self_termination_sigkill_with_retries, soft_time_limit_lower_than_time_limit,
-                           soft_time_limit_must_exceed_time_limit)
+from t.smoke.tasks import (exceeds_time_limit_on_first_delivery, ignores, noop, replace_with_task,
+                           self_termination_delay_timeout, self_termination_sigkill_with_retries,
+                           soft_time_limit_lower_than_time_limit, soft_time_limit_must_exceed_time_limit)
 
 
 class test_apply_async:
@@ -219,6 +219,22 @@ class test_time_limit:
         sleep(5)
         assert int(redis_connection.get(task_id)) == 1
         redis_connection.delete(task_id)
+
+    def test_hard_timeout_with_requeue_stores_only_the_last_run(self, celery_setup: CeleryTestSetup):
+        """A task that is requeued after a hard time limit has not failed (#11090)."""
+        queue = celery_setup.worker.worker_queue
+        sig = exceeds_time_limit_on_first_delivery.s().set(queue=queue)
+        sig.link_error(errback_new_style.s().set(queue=queue))
+        task_id = sig.freeze().id
+        redis_connection = get_redis_connection()
+        redis_connection.delete(task_id)
+
+        assert sig.apply_async().get(timeout=RESULT_TIMEOUT) == "second delivery"
+
+        # The errback counts its calls under the id of the failed task.
+        # Give a call time to arrive before checking that none did.
+        sleep(5)
+        assert redis_connection.get(task_id) is None
 
 
 class test_task_ignored_event:

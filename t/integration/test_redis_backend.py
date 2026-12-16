@@ -1,5 +1,7 @@
+import gc
 import socket
 import threading
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -92,6 +94,78 @@ def test_concurrent_result_gets_on_shared_pubsub(app, celery_session_worker):
 
     assert not failures
     assert gathered == {res.id: i for i, res in enumerate(results)}
+
+
+@pytest.mark.celery(
+    result_serializer='json',
+    accept_content=['json'],
+)
+def test_pubsub_replies_are_read_without_waiting_for_results(app):
+    # Issue #6963: a process that sends tasks but never waits for their
+    # results subscribes and unsubscribes once per task.  redis-py keeps
+    # every unsubscribed channel until it reads the reply, so they must be
+    # read without anyone draining the connection.
+    url = app.conf.result_backend
+    if not url.startswith('redis'):
+        pytest.skip('Requires redis result backend.')
+
+    consumer = app.backend.result_consumer
+
+    def send_and_forget(n, pause=0):
+        for _ in range(n):
+            task_id = uuid()
+            consumer.consume_from(task_id)
+            consumer.cancel_for(task_id)
+            time.sleep(pause)
+
+    try:
+        send_and_forget(200)
+        # Sending in a burst outruns the replies: let them arrive, then
+        # each task sent reads the ones already received.  The burst leaves
+        # at most 400 replies, and each task sent reads up to
+        # max_drain_received (10) and adds 2, so 100 tasks read them all.
+        # The pause lets each task's replies arrive before the next one is
+        # sent, so only the last task's are still on the way.
+        time.sleep(0.5)
+        send_and_forget(100, pause=0.01)
+        pubsub = consumer._pubsub
+        assert not consumer.subscribed_to
+        assert len(pubsub.pending_unsubscribe_channels) < 10
+        assert len(pubsub.channels) < 10
+    finally:
+        consumer.stop()
+
+
+@pytest.mark.celery(
+    result_serializer='json',
+    accept_content=['json'],
+)
+def test_sending_tasks_without_waiting_keeps_no_channels(
+    app, celery_session_worker,
+):
+    # Issue #6963, end to end: delay() subscribes for the result and the
+    # dropped AsyncResult unsubscribes, with nobody waiting for a result.
+    if not app.conf.result_backend.startswith('redis'):
+        pytest.skip('Requires redis result backend.')
+
+    for _ in range(100):
+        identity.delay(1)
+    gc.collect()
+    # The replies arrive after the burst; the next task sent reads them.
+    # The burst leaves at most 300 messages (subscribe, unsubscribe and
+    # result for each task), and each task sent reads up to
+    # max_drain_received (10) and adds 3, so 100 tasks read them all.
+    # The pause lets each task's replies arrive before the next one is
+    # sent, so only the last task's are still on the way.
+    time.sleep(0.5)
+    for _ in range(100):
+        identity.delay(1)
+        time.sleep(0.01)
+    gc.collect()
+
+    pubsub = app.backend.result_consumer._pubsub
+    assert len(pubsub.channels) < 10
+    assert len(pubsub.pending_unsubscribe_channels) < 10
 
 
 @pytest.mark.celery(

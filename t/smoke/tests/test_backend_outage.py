@@ -75,3 +75,22 @@ def run_tasks_through_backend_outage(celery_setup: CeleryTestSetup) -> None:
 class test_backend_outage:
     def test_tasks_survive_a_short_backend_outage(self, celery_setup: CeleryTestSetup):
         run_tasks_through_backend_outage(celery_setup)
+
+
+class WorkerTimeLimit:
+    """The worker's own limits, which the pool gives a task without one."""
+
+    def test_tasks_survive_a_short_backend_outage(self, celery_setup: CeleryTestSetup):
+        run_tasks_through_backend_outage(celery_setup)
+
+
+class test_backend_outage_with_worker_time_limit(WorkerTimeLimit):
+    @pytest.fixture
+    def default_worker_command(self, default_worker_container_cls):
+        return default_worker_container_cls.command("--time-limit=8")
+
+
+class test_backend_outage_with_worker_soft_time_limit(WorkerTimeLimit):
+    @pytest.fixture
+    def default_worker_command(self, default_worker_container_cls):
+        return default_worker_container_cls.command("--soft-time-limit=5")

@@ -20,6 +20,7 @@ from moto import mock_aws
 from celery import uuid
 from celery.app.task import Context
 from celery.backends.cache import CacheBackend
+from celery.result import ResultSet
 from t.unit import conftest
 from t.unit.backends.test_cache import MockPyMemcacheMixin
 
@@ -31,7 +32,11 @@ class Killed(BaseException):
 class ChordParts:
     """A chord whose body and errback record what they were called with."""
 
-    def __init__(self, app, backend, size=2, task_ids=None):
+    #: Whether the body carries the header's size, as _chord.run sets it.
+    sized = False
+
+    def __init__(self, app, backend, size=2, task_ids=None, headers=None,
+                 shape=None):
         # Header results restore with the app's backend, as in a worker.
         app._backend = self.backend = backend
         self.bodies, self.errors = [], []
@@ -49,21 +54,39 @@ class ChordParts:
 
         self.group_id = uuid()
         task_ids = task_ids or [uuid() for _ in range(size)]
-        self.headers = [app.AsyncResult(task_id) for task_id in task_ids]
+        #: The header tasks. ``shape`` puts some of them in groups, as a
+        #: chain that ends in a group does: ``[0, [1, 2]]``.
+        self.tasks = [app.AsyncResult(task_id) for task_id in task_ids]
+
+        def entries(shape):
+            return [app.GroupResult(uuid(), entries(part))
+                    if isinstance(part, list) else self.tasks[part]
+                    for part in shape]
+
+        self.headers = headers or (
+            entries(shape) if shape else list(self.tasks))
         self.body = body.s().on_error(errback.s())
+        if self.sized:
+            # As _chord._descend counts it: each task of a group in the
+            # header returns to the chord.
+            def count(results):
+                return sum(count(r.results) if isinstance(r, ResultSet)
+                           else 1 for r in results)
+            self.body['chord_size'] = count(self.headers)
         self.body.freeze()
         backend.apply_chord((self.group_id, self.headers), self.body)
 
-    def returns(self, index, ignore_result=False):
+    def returns(self, index, ignore_result=False, task_id=None):
         """Report header task ``index`` as done, with its index as result."""
-        request = Context(id=self.headers[index].id, group=self.group_id,
+        request = Context(id=task_id or self.tasks[index].id,
+                          group=self.group_id,
                           group_index=index, chord=self.body,
                           task='header', ignore_result=ignore_result)
         self.backend.mark_as_done(request.id, index, request=request)
 
     def fails(self, index, ignore_result=False):
         """Report header task ``index`` as failed, with its failure stored."""
-        request = Context(id=self.headers[index].id, group=self.group_id,
+        request = Context(id=self.tasks[index].id, group=self.group_id,
                           group_index=index, chord=self.body,
                           task='header', ignore_result=ignore_result)
         self.backend.mark_as_failure(
@@ -98,7 +121,7 @@ class ChordParts:
 
     def retries(self, index):
         """Report header task ``index`` as retrying, with the same task id."""
-        task_id = self.headers[index].id
+        task_id = self.tasks[index].id
         self.backend.mark_as_retry(task_id, KeyError(index))
 
     def expire_group(self):
@@ -169,6 +192,14 @@ class FakeFirestore:
         return SimpleNamespace(
             delete=deletes.append,
             commit=lambda: [doc.delete() for doc in deletes])
+
+
+@pytest.fixture(autouse=True, params=[False, True], ids=['unsized', 'sized'])
+def sized(request, monkeypatch):
+    # _chord.run puts the header's size in the body (#11045). A body from a
+    # generator header, or from an earlier version, has none.
+    monkeypatch.setattr(ChordParts, 'sized', request.param)
+    return request.param
 
 
 @pytest.fixture(params=['memory', 'pymemcache', 'dynamodb', 'gcs'])
@@ -348,6 +379,103 @@ def test_header_entries_sharing_a_task_id(app, backend):
     assert chord.errors == []
 
 
+def test_a_header_chain_ending_in_a_group(app, backend):
+    # Its header entry is the group: the tasks of the group return to the
+    # chord, and no result is stored under the id of the group.
+    group_tasks = [app.AsyncResult(uuid()), app.AsyncResult(uuid())]
+    chord = ChordParts(app, backend, headers=[
+        app.GroupResult(uuid(), group_tasks), app.AsyncResult(uuid())])
+    chord.returns(0, task_id=group_tasks[0].id)
+    chord.returns(1, task_id=group_tasks[1].id)
+    assert chord.bodies == []
+    chord.returns(2, task_id=chord.headers[1].id)
+    assert chord.bodies == [[[0, 1], 2]]
+    assert chord.errors == []
+    # The keys of its header tasks are deleted with the others.
+    assert not any(backend._chord_keys_exist([
+        backend._get_key_for_chord_part(chord.group_id, result.id)
+        for result in (*group_tasks, chord.headers[1])]))
+
+
+def test_a_header_group_with_a_group_in_it(app, backend):
+    # chain(a, group(b, chain(c, group(d, e)))) in a header.
+    inner = [app.AsyncResult(uuid()), app.AsyncResult(uuid())]
+    outer = [app.AsyncResult(uuid()), app.GroupResult(uuid(), inner)]
+    chord = ChordParts(app, backend, headers=[
+        app.GroupResult(uuid(), outer), app.AsyncResult(uuid())])
+    chord.returns(0, task_id=outer[0].id)
+    chord.returns(1, task_id=inner[0].id)
+    chord.returns(2, task_id=chord.headers[1].id)
+    assert chord.bodies == []
+    chord.returns(3, task_id=inner[1].id)
+    assert chord.bodies == [[[0, [1, 3]], 2]]
+    assert chord.errors == []
+
+
+def test_a_task_of_a_header_group_returning_twice_counts_once(app, backend):
+    group_tasks = [app.AsyncResult(uuid()), app.AsyncResult(uuid())]
+    chord = ChordParts(app, backend, headers=[
+        app.GroupResult(uuid(), group_tasks), app.AsyncResult(uuid())])
+    chord.returns(0, task_id=group_tasks[0].id)
+    chord.returns(0, task_id=group_tasks[0].id)
+    chord.returns(2, task_id=chord.headers[1].id)
+    assert chord.bodies == []
+    chord.returns(1, task_id=group_tasks[1].id)
+    chord.returns(1, task_id=group_tasks[1].id)
+    assert chord.bodies == [[[0, 1], 2]]
+    assert chord.errors == []
+
+
+def test_a_header_group_is_checked_once_all_its_tasks_returned(app, backend):
+    # The chord waits for each task of the group: checking for the results
+    # on every part after the first few reads them all again each time.
+    group_tasks = [app.AsyncResult(uuid()) for _ in range(5)]
+    chord = ChordParts(app, backend, headers=[
+        app.GroupResult(uuid(), group_tasks), app.AsyncResult(uuid())])
+    with patch.object(backend, '_complete_chord_once',
+                      wraps=backend._complete_chord_once) as complete:
+        for index, result in enumerate(group_tasks):
+            chord.returns(index, task_id=result.id)
+        assert complete.call_count == 0
+        chord.returns(5, task_id=chord.headers[1].id)
+    assert complete.call_count == 1
+    assert chord.bodies == [[[0, 1, 2, 3, 4], 5]]
+
+
+@pytest.mark.parametrize('backend', ['memory'], indirect=True)
+def test_the_results_of_a_header_group_expire_as_the_others(app, backend):
+    backend.expires, backend._chord_expires = 100, 600
+    group_tasks = [app.AsyncResult(uuid()), app.AsyncResult(uuid())]
+    chord = ChordParts(app, backend, headers=[
+        app.GroupResult(uuid(), group_tasks), app.AsyncResult(uuid())])
+    keys = [backend.get_key_for_task(result.id) for result in group_tasks]
+    with patch.object(backend, 'expire') as expire:
+        chord.returns(0, task_id=group_tasks[0].id)
+        chord.returns(1, task_id=group_tasks[1].id)
+        # Each part keeps its result for as long as the chord can take.
+        for key in keys:
+            expire.assert_any_call(key, 600)
+        expire.reset_mock()
+        chord.returns(2, task_id=chord.headers[1].id)
+    # The chord is done: back to the lifetime of any result.
+    for key in keys:
+        expire.assert_any_call(key, 100)
+
+
+def test_a_lost_result_in_a_header_group_fails_the_chord_once(app, backend):
+    group_tasks = [app.AsyncResult(uuid()), app.AsyncResult(uuid())]
+    chord = ChordParts(app, backend, headers=[
+        app.GroupResult(uuid(), group_tasks), app.AsyncResult(uuid())])
+    chord.returns(0, task_id=group_tasks[0].id)
+    chord.returns(1, task_id=group_tasks[1].id)
+    backend.delete(backend.get_key_for_task(group_tasks[0].id))
+    chord.returns(2, task_id=chord.headers[1].id)
+    chord.returns(2, task_id=chord.headers[1].id)
+    assert chord.bodies == []
+    assert len(chord.errors) == 1
+    assert group_tasks[0].id in str(chord.errors[0])
+
+
 def test_add_chord_key_counts_a_retried_write_as_its_own(backend):
     # A client that lost the reply to its write sends it again.
     key = backend.get_key_for_chord(uuid(), '.done')
@@ -392,6 +520,29 @@ def random_chord_events(rng):
     return size, events
 
 
+def random_header_shape(rng, size, depth=0):
+    """Return the header tasks, some of them in groups: ``[0, [1, [2, 3]]]``.
+
+    A chain in the header that ends in a group puts the group in the header.
+    """
+    shape, index = [], 0
+    while index < size:
+        if depth < 2 and rng.random() < 0.4:
+            length = rng.randint(1, size - index)
+            group = random_header_shape(rng, length, depth + 1)
+            shape.append(_shifted(group, index))
+            index += length
+        else:
+            shape.append(index)
+            index += 1
+    return shape
+
+
+def _shifted(shape, by):
+    return [_shifted(part, by) if isinstance(part, list) else part + by
+            for part in shape]
+
+
 def test_random_chords(app, backend):
     """Check random chords against a model of the chord's bookkeeping.
 
@@ -403,8 +554,11 @@ def test_random_chords(app, backend):
     """
     gcs = type(backend).__name__ == 'GCSBackend'
     for seed in range(300 if isinstance(backend, CacheBackend) else 50):
-        size, events = random_chord_events(random.Random(seed))
-        chord = ChordParts(app, backend, size)
+        rng = random.Random(seed)
+        size, events = random_chord_events(rng)
+        # Every other chord has groups in its header.
+        shape = random_header_shape(rng, size) if seed % 2 else list(range(size))
+        chord = ChordParts(app, backend, size, shape=shape)
         stored, count = set(), 0
         completed = expired = done = False
         errors = 0
@@ -441,6 +595,6 @@ def test_random_chords(app, backend):
                 if run(arg[1]):
                     check()
                 check()
-        context = f'seed={seed} size={size} events={events}'
-        assert chord.bodies == ([list(range(size))] if completed else []), context
+        context = f'seed={seed} shape={shape} events={events}'
+        assert chord.bodies == ([shape] if completed else []), context
         assert len(chord.errors) == errors, context
