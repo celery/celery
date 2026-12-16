@@ -10,14 +10,21 @@ from celery.bin.base import CeleryCommand, handle_preload_options
 __all__ = ('logtool',)
 
 RE_LOG_START = re.compile(r'^\[\d\d\d\d\-\d\d-\d\d ')
+# ``name[id]``: task names may contain any character except whitespace
+# and ``[`` (e.g. ``proj.add``, ``my-task``, ``proj:add``).
+_TASK = r'[^\s\[]+\[[^\]]+\]'
 # Matches both the current format (``Task name[id] received``, Celery 5.1+)
-# and the legacy format (``Received task: name[id]``).
+# and the legacy format (``Received task: name[id]``). The current format may
+# be followed by extra text if ``celery.app.trace.LOG_RECEIVED`` is customized
+# (e.g. ``Task name[id] received args=(2, 2)``).
 RE_TASK_RECEIVED = re.compile(
-    r'.+?\] (?:Received task:|Task [\w\.]+\[.+?\] received$)'
+    rf'.+?\] (?:Received task: {_TASK}|Task {_TASK} received\b)'
 )
 RE_TASK_READY = re.compile(r'.+?\] Task')
-RE_TASK_INFO = re.compile(r'.+?([\w\.]+)\[(.+?)\]')
-RE_TASK_RESULT = re.compile(r'.+?[\w\.]+\[.+?\] (.+)')
+RE_TASK_INFO = re.compile(
+    r'.+?\] (?:Received task: |Task )([^\s\[]+)\[([^\]]+)\]'
+)
+RE_TASK_RESULT = re.compile(rf'.+?\] Task {_TASK} (.+)')
 
 REPORT_FORMAT = """
 Report
@@ -41,7 +48,7 @@ class _task_counts(list):
 
 def task_info(line):
     m = RE_TASK_INFO.match(line)
-    return m.groups()
+    return m.groups() if m else None
 
 
 class Audit:
@@ -81,11 +88,12 @@ class Audit:
 
     def feed(self, line):
         if RE_LOG_START.match(line):
-            if RE_TASK_RECEIVED.match(line):
-                task_name, task_id = task_info(line)
+            info = task_info(line)
+            if info and RE_TASK_RECEIVED.match(line):
+                task_name, task_id = info
                 self.task_received(line, task_name, task_id)
-            elif RE_TASK_READY.match(line):
-                task_name, task_id = task_info(line)
+            elif info and RE_TASK_READY.match(line):
+                task_name, task_id = info
                 result = RE_TASK_RESULT.match(line)
                 if result:
                     result, = result.groups()

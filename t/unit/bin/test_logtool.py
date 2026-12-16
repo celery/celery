@@ -96,6 +96,61 @@ class test_Audit:
         assert len(lines) == 1
         assert 'Connected to redis' in lines[0]
 
+    @pytest.mark.parametrize('name', ['my-task', 'proj:add', 'proj.sub-pkg.my_task'])
+    @pytest.mark.parametrize('received', [
+        'Task {name}[{id}] received',
+        'Received task: {name}[{id}]',
+    ], ids=['current_format', 'legacy_format'])
+    def test_task_name_characters(self, tmp_path, name, received):
+        path = tmp_path / 'worker.log'
+        path.write_text(
+            '[2026-12-16 12:00:00,001: INFO/MainProcess] '
+            + received.format(name=name, id=ID1) + '\n'
+            f'[2026-12-16 12:00:00,050: INFO/ForkPoolWorker-1] '
+            f'Task {name}[{ID1}] succeeded in 0.01s: 4\n'
+        )
+        audit = Audit().run([str(path)])
+        report = audit.report()['task']
+        assert dict(report['types']) == {name: 1}
+        assert report['total'] == 1
+        assert report['completed'] == 1
+        assert report['errors'] == 0
+        assert audit.incomplete_tasks() == set()
+
+    def test_received_with_custom_suffix(self, tmp_path):
+        # ``celery.app.trace.LOG_RECEIVED`` can be customized to append
+        # e.g. the task arguments after "received".
+        path = tmp_path / 'worker.log'
+        path.write_text(
+            f'[2026-12-16 12:00:00,001: INFO/MainProcess] '
+            f'Task proj.add[{ID1}] received args=(2, 2) kwargs={{}}\n'
+            f'[2026-12-16 12:00:00,050: INFO/ForkPoolWorker-1] '
+            f'Task proj.add[{ID1}] succeeded in 0.01s: 4\n'
+        )
+        audit = Audit().run([str(path)])
+        report = audit.report()['task']
+        assert dict(report['types']) == {'proj.add': 1}
+        assert report['total'] == 1
+        assert report['completed'] == 1
+        assert report['errors'] == 0
+        assert audit.incomplete_tasks() == set()
+
+    def test_task_line_without_task_id(self, tmp_path):
+        # Logged by the worker when e.g. a pool process is killed; it starts
+        # with "Task" but has no ``name[id]`` to parse.
+        path = tmp_path / 'worker.log'
+        path.write_text(
+            '[2026-12-16 12:00:00,001: ERROR/MainProcess] Task handler raised '
+            "error: WorkerLostError('Worker exited prematurely: signal 9 "
+            "(SIGKILL) Job: 0.')\n"
+        )
+        lines = []
+        audit = Audit(on_debug=lines.append).run([str(path)])
+        assert audit.report()['task']['total'] == 0
+        assert audit.report()['task']['completed'] == 0
+        assert len(lines) == 1
+        assert 'Task handler raised error' in lines[0]
+
 
 class test_logtool_cli:
 
