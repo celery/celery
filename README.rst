@@ -568,7 +568,8 @@ you distribute a modified version without making your changes open source.
 
 The documentation (the contents of the ``docs`` directory) is licensed
 under the Creative Commons Attribution-ShareAlike 4.0 International
-(CC BY-SA 4.0) license, as described in ``docs/copyright.rst``.
+(CC BY-SA 4.0) license, as described in the `Copyright
+<https://docs.celeryq.dev/en/main/copyright.html>`_ page of the documentation.
 
 .. # vim: syntax=rst expandtab tabstop=4 shiftwidth=4 shiftround
 
