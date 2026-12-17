@@ -7,6 +7,7 @@ from datetime import datetime, timedelta, timezone
 from time import monotonic, sleep
 
 import pytest
+from kombu import pools
 
 from celery import chain, chord, group, signature, states
 from celery.backends.base import BaseKeyValueStoreBackend
@@ -2064,6 +2065,18 @@ class test_group:
         res = group(chain(), add.s(1, 2), chain(), add.s(3, 4)).apply_async()
         assert len(res.results) == 2
         assert res.get(timeout=TIMEOUT) == [3, 7]
+
+    @pytest.mark.timeout(30, func_only=True)
+    def test_group_with_chain_and_single_broker_connection(self, manager):
+        manager.app.conf.broker_pool_limit = 1
+        previous_limit = pools.get_limit()
+        try:
+            result = group(add.s(1, 1) | add.s(1), add.s(9, 1)).delay()
+        finally:
+            # The publisher and the session worker share Kombu's pools.
+            pools.set_limit(previous_limit)
+
+        assert result.get(timeout=10) == [3, 10]
 
 
 def assert_ids(r, expected_value, expected_root_id, expected_parent_id):
