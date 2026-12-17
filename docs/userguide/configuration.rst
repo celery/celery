@@ -4632,7 +4632,7 @@ meaningful for the prefork pool; ignored by the eventlet/gevent/solo pools.
   Linux and macOS. Like ``"spawn"``, it requires a picklable app and task
   arguments and a guarded worker entry point.
 
-  .. versionchanged:: next
+  .. versionchanged:: 5.8.0
       Added the ``"forkserver"`` choice.
 
 You can also select the start method using ``--pool-start-method``.
