@@ -560,6 +560,16 @@ License
 This software is licensed under the `New BSD License`. See the ``LICENSE``
 file in the top distribution directory for the full license text.
 
+The BSD license is an OSI approved Open Source license and is
+GPL-compatible. This makes it possible to combine Celery with other
+software that is released under the GPL; it does not mean that Celery is
+distributed under the GPL license. The BSD license, unlike the GPL, lets
+you distribute a modified version without making your changes open source.
+
+The documentation (the contents of the ``docs`` directory) is licensed
+under the Creative Commons Attribution-ShareAlike 4.0 International
+(CC BY-SA 4.0) license, as described in ``docs/copyright.rst``.
+
 .. # vim: syntax=rst expandtab tabstop=4 shiftwidth=4 shiftround
 
 .. |build-status| image:: https://github.com/celery/celery/actions/workflows/python-package.yml/badge.svg
