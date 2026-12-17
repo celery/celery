@@ -126,3 +126,16 @@ class test_FSCertStore(SecurityCase):
             isdir.return_value = False
             with pytest.raises(SecurityError):
                 x = FSCertStore(path)
+
+    @patch('os.path.isdir')
+    @patch('glob.glob')
+    @patch('celery.security.certificate.Certificate')
+    @patch('builtins.open')
+    def test_init_explicit_encoding(self, open_, Certificate, glob, isdir):
+        Certificate.return_value.has_expired.return_value = False
+        isdir.return_value = False
+        glob.return_value = ['foo.cert']
+        open_.return_value.__enter__.return_value.read.return_value = 'cert-data'
+
+        FSCertStore('foo.cert')
+        open_.assert_called_once_with('foo.cert', encoding='utf-8')
