@@ -61,6 +61,20 @@ class test_pool_start_method_spawn:
         assert result.get(timeout=RESULT_TIMEOUT) == 5
 
 
+class test_pool_start_method_forkserver:
+    @pytest.fixture
+    def default_worker_app(self, default_worker_app: Celery) -> Celery:
+        default_worker_app.conf.worker_pool_start_method = "forkserver"
+        default_worker_app.conf.worker_concurrency = 2
+        return default_worker_app
+
+    def test_workers_keep_accepting_tasks(self, celery_setup: CeleryTestSetup):
+        task = identity.s().set(queue=celery_setup.worker.worker_queue)
+        results = [task.delay(value) for value in range(8)]
+        assert [result.get(RESULT_TIMEOUT) for result in results] == list(range(8))
+        celery_setup.worker.assert_log_exists("ForkServerPoolWorker-")
+
+
 @pytest.mark.parametrize("method", list(WorkerRestart.Method))
 class test_worker_restart(SuiteOperations):
     @pytest.fixture
