@@ -1079,9 +1079,6 @@ class EagerResult(AsyncResult):
 
     def get(self, timeout=None, propagate=True,
             disable_sync_subtasks=True, **kwargs):
-        if disable_sync_subtasks:
-            assert_will_not_block()
-
         if self.successful():
             return self.result
         elif self.state in states.PROPAGATE_STATES:
