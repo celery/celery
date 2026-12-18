@@ -1699,6 +1699,14 @@ The above can be added to each task like this:
 The ``db`` attribute of the ``process_rows`` task will then
 always stay the same in each process.
 
+.. note::
+
+    Pass the task class itself to ``base``, as in ``base=DatabaseTask``.
+    Passing a task instance, such as the value returned by
+    ``app.register_task()``, or a string can raise a ``TypeError`` with a
+    ``metaclass conflict`` message. To specify the app's default task class
+    using an import path, see :ref:`custom-task-cls-app-wide`.
+
 .. _custom-task-cls-app-wide:
 
 App-wide usage
