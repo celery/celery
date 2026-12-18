@@ -1095,6 +1095,19 @@ class test_crontab_is_due:
         assert c.day_of_month == set(range(1, 32))
         assert c.month_of_year == set(range(1, 13))
 
+    @pytest.mark.parametrize('field,expected', [
+        ('minute', set(range(60))),
+        ('hour', set(range(24))),
+        ('day_of_week', set(range(7))),
+        ('day_of_month', set(range(1, 32))),
+        ('month_of_year', set(range(1, 13))),
+    ])
+    def test_crontab_spec_none_is_treated_as_star(self, field, expected):
+        c = self.crontab(**{field: None})
+        assert getattr(c, field) == expected
+        assert getattr(c, f'_orig_{field}') == '*'
+        assert c == self.crontab()
+
     @pytest.mark.parametrize('minute,expected', [
         (30, {30}),
         ('30', {30}),
