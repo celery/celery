@@ -2071,6 +2071,7 @@ class test_group:
         manager.app.conf.broker_pool_limit = 1
         previous_limit = pools.get_limit()
         try:
+            pools.set_limit(1)
             result = group(add.s(1, 1) | add.s(1), add.s(9, 1)).delay()
         finally:
             # The publisher and the session worker share Kombu's pools.
