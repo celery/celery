@@ -14,8 +14,8 @@ Unknown result backend: {0!r}.  Did you spell that correctly? ({1!r})
 
 # URL schemes where the '+' is part of the driver's own scheme rather
 # than a backend-alias separator, so the URL must not be split in
-# by_url().
-DRIVER_SCHEME_PREFIXES = ('mongodb+srv',)
+# by_url().  Matched exactly against the full scheme.
+DRIVER_SCHEMES = ('mongodb+srv',)
 
 BACKEND_ALIASES = {
     'rpc': 'celery.backends.rpc.RPCBackend',
@@ -76,7 +76,7 @@ def by_url(backend=None, loader=None):
             # (pymongo's 'mongodb+srv://'), stripping it would yield
             # an unparsable URI ('srv://...'), so the full URL is
             # passed through untouched instead.
-            if not scheme.startswith(DRIVER_SCHEME_PREFIXES):
+            if scheme not in DRIVER_SCHEMES:
                 url = rest
         else:
             backend = scheme

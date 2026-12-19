@@ -130,6 +130,18 @@ class test_backends:
         backend, url_ = backends.by_url(url, app.loader)
         assert url_ == expect_url
 
+    @pytest.mark.parametrize('url,expect_url', [
+        # only the exact 'mongodb+srv' scheme is passed through intact;
+        # similar-but-invalid schemes must keep the alias splitting
+        ('mongodb+srvx://uuuu:***@h/db', 'srvx://uuuu:***@h/db'),
+        ('mongodb+srv-extra://uuuu:***@h/db', 'srv-extra://uuuu:***@h/db'),
+        ('mongodb+something://host', 'something://host'),
+    ])
+    def test_backend_by_url_non_srv_mongodb_schemes_split(
+            self, url, expect_url, app):
+        backend, url_ = backends.by_url(url, app.loader)
+        assert url_ == expect_url
+
     def test_sym_raises_ValuError(self, app):
         with patch('celery.app.backends.symbol_by_name') as sbn:
             sbn.side_effect = ValueError()
