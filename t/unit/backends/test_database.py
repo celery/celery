@@ -9,9 +9,9 @@ import pytest
 from freezegun import freeze_time
 from kombu.utils.encoding import ensure_bytes
 
+from celery import exceptions as celery_exceptions
 from celery import states, uuid
 from celery.app.task import Context
-from celery import exceptions as celery_exceptions
 from celery.exceptions import ImproperlyConfigured
 from celery.result import result_from_tuple
 
