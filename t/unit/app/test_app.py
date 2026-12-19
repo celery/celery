@@ -2594,6 +2594,47 @@ class test_App:
             assert isinstance(thread_backend, Backend)
             assert main_backend is thread_backend
 
+    def test_custom_backend_without_thread_safe_attr(self):
+        class CustomBackend:
+            def __init__(self, app=None, url=None):
+                self.app = app
+                self.url = url
+
+        with self.Celery(backend=CustomBackend) as app:
+            backend = app.backend
+            assert isinstance(backend, CustomBackend)
+            assert backend.app is app
+            assert app._backend_cache is None
+
+        with self.Celery() as app:
+            app.backend_cls = CustomBackend
+            backend = app.backend
+            assert isinstance(backend, CustomBackend)
+            assert backend.app is app
+
+    def test_backend_setter_reset_to_none_and_override(self):
+        with self.Celery() as app:
+            app.conf.update(result_backend_thread_safe=True)
+            ts_backend = app.backend
+            assert app._backend_cache is ts_backend
+
+            app._backend = None
+            assert app._backend is None
+            assert app._backend_cache is None
+
+            class CustomBackend:
+                def __init__(self, app=None, url=None):
+                    self.app = app
+                    self.url = url
+
+            app._backend = ts_backend
+            assert app._backend is ts_backend
+
+            non_ts_backend = CustomBackend(app=app)
+            app._backend = non_ts_backend
+            assert app._backend is non_ts_backend
+            assert app._backend_cache is None
+
     def test_send_task_expire_as_string(self):
         try:
             self.app.send_task(
