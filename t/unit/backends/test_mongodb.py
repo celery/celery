@@ -258,6 +258,38 @@ class test_MongoBackend:
 
         assert compliant_uri('something://host') == 'mongodb+something://host'
 
+    def test_init_srv_uri_passthrough(self):
+        resolver = fake_resolver_dnspython()
+        self.app.conf.mongodb_backend_settings = None
+        uri = ('mongodb+srv://celeryuser:celerypassword@'
+               'dns-seedlist-host.example.com/celerydatabase')
+        with patch('dns.resolver.resolve', side_effect=resolver, create=True), \
+                patch('dns.resolver.query', side_effect=resolver, create=True):
+            mb = MongoBackend(app=self.app, url=uri)
+        assert mb.url == uri
+        assert mb.mongo_host == MONGODB_BACKEND_HOST
+        assert mb.user == CELERY_USER
+        assert mb.password == CELERY_PASSWORD
+        assert mb.database_name == CELERY_DATABASE
+
+    def test_by_url_srv_full_uri(self):
+        # regression: end-to-end through by_url() the full
+        # mongodb+srv:// URI must reach the backend intact
+        from celery.app import backends as app_backends
+        resolver = fake_resolver_dnspython()
+        self.app.conf.mongodb_backend_settings = None
+        uri = ('mongodb+srv://celeryuser:celerypassword@'
+               'dns-seedlist-host.example.com/celerydatabase')
+        with patch('dns.resolver.resolve', side_effect=resolver, create=True), \
+                patch('dns.resolver.query', side_effect=resolver, create=True):
+            backend_cls, url_ = app_backends.by_url(uri, self.app.loader)
+            mb = backend_cls(app=self.app, url=url_)
+        assert mb.url == uri
+        assert mb.mongo_host == MONGODB_BACKEND_HOST
+        assert mb.user == CELERY_USER
+        assert mb.password == CELERY_PASSWORD
+        assert mb.database_name == CELERY_DATABASE
+
     @pytest.mark.usefixtures('depends_on_current_app')
     def test_reduce(self):
         x = MongoBackend(app=self.app)
@@ -299,6 +331,42 @@ class test_MongoBackend:
                 host=mongodb_uri, **self.backend._prepare_client_options()
             )
             assert sentinel.connection == connection
+
+    def test_get_connection_no_connection_mongodb_srv_uri(self):
+        with patch('pymongo.MongoClient') as mock_Connection:
+            srv_uri = ('mongodb+srv://celeryuser:celerypassword@'
+                       'cluster.example.com/celerydatabase')
+            self.backend._connection = None
+            self.backend.mongo_host = None
+            self.backend.host = srv_uri
+            self.backend.user = None
+            self.backend.password = None
+
+            mock_Connection.return_value = sentinel.connection
+
+            connection = self.backend._get_connection()
+            mock_Connection.assert_called_once_with(
+                host=srv_uri, **self.backend._prepare_client_options()
+            )
+            assert sentinel.connection == connection
+
+    def test_get_connection_srv_uri_settings_host(self):
+        # regression: a mongodb+srv:// URI given through
+        # mongodb_backend_settings['host'] must reach pymongo intact,
+        # not be rebuilt as 'mongodb://mongodb+srv://...'
+        with patch('pymongo.MongoClient') as mock_Connection:
+            srv_uri = ('mongodb+srv://celeryuser:celerypassword@'
+                       'cluster.example.com/celerydatabase')
+            self.app.conf.mongodb_backend_settings = {'host': srv_uri}
+            mock_Connection.return_value = sentinel.connection
+            mb = MongoBackend(app=self.app)
+
+            connection = mb._get_connection()
+            mock_Connection.assert_called_once_with(
+                host=srv_uri, **mb._prepare_client_options()
+            )
+            assert sentinel.connection == connection
+        self.app.conf.mongodb_backend_settings = None
 
     def test_get_connection_with_authmechanism(self):
         with patch('pymongo.MongoClient') as mock_Connection:
