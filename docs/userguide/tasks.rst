@@ -1702,10 +1702,12 @@ always stay the same in each process.
 .. note::
 
     Pass the task class itself to ``base``, as in ``base=DatabaseTask``.
-    Passing a task instance, such as the value returned by
-    ``app.register_task()``, or a string can raise a ``TypeError`` with a
-    ``metaclass conflict`` message. To specify the app's default task class
-    using an import path, see :ref:`custom-task-cls-app-wide`.
+    Passing a task instance or a string raises a ``TypeError`` with a
+    ``metaclass conflict`` message, possibly not until the app is finalized.
+    A common cause is reusing the class name for the registered instance, as in
+    ``DatabaseTask = app.register_task(DatabaseTask())``. To specify the app's
+    default task class using an import path, see
+    :ref:`custom-task-cls-app-wide`.
 
 .. _custom-task-cls-app-wide:
 
