@@ -1108,6 +1108,14 @@ class test_crontab_is_due:
         assert getattr(c, f'_orig_{field}') == '*'
         assert c == self.crontab()
 
+    def test_crontab_spec_none_alongside_explicit_fields(self):
+        c = self.crontab(minute=None, hour='*/6')
+        assert c.minute == set(range(60))
+        assert c._orig_minute == '*'
+        assert c.hour == {0, 6, 12, 18}
+        assert c._orig_hour == '*/6'
+        assert c != self.crontab()
+
     @pytest.mark.parametrize('minute,expected', [
         (30, {30}),
         ('30', {30}),
