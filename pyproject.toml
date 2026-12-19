@@ -45,7 +45,6 @@ omit = [
     "*/site-packages/*",
     "*/pypy/*",
     "*/celery/bin/graph.py",
-    "*celery/bin/logtool.py",
     "*celery/task/base.py",
     "*celery/contrib/sphinx.py",
     "*celery/concurrency/asynpool.py",
