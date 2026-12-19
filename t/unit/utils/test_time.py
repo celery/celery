@@ -1,5 +1,5 @@
 import sys
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from datetime import timezone as _timezone
 from datetime import tzinfo
 from unittest.mock import Mock, patch
@@ -409,6 +409,42 @@ class test_ffwd:
     def test_radd_with_unknown_gives_NotImplemented(self):
         x = ffwd(year=2012)
         assert x.__radd__(object()) == NotImplemented
+
+    def test_radd_preserves_fold_on_same_day(self):
+        tz = ZoneInfo('Europe/Berlin')
+        start = datetime(2026, 10, 25, 2, 30, fold=1, tzinfo=tz)
+        ends_in = ffwd(minute=35, second=0, microsecond=0)
+        result = start + ends_in
+        assert result == datetime(2026, 10, 25, 2, 35, fold=1, tzinfo=tz)
+        assert result.fold == 1
+        assert result.utcoffset() == timedelta(hours=1)
+        assert remaining(start, ends_in, start) == timedelta(minutes=5)
+
+    def test_radd_preserves_fold_when_weekday_matches_same_day(self):
+        tz = ZoneInfo('Europe/Berlin')
+        start = datetime(2026, 10, 25, 2, 30, fold=1, tzinfo=tz)  # Sunday
+        result = start + ffwd(weekday=6, minute=35, second=0, microsecond=0)
+        assert result == datetime(2026, 10, 25, 2, 35, fold=1, tzinfo=tz)
+        assert result.fold == 1
+
+    def test_radd_resets_fold_when_date_changes(self):
+        tz = ZoneInfo('Europe/Berlin')
+        start = datetime(2026, 10, 25, 2, 30, fold=1, tzinfo=tz)
+        # Next year's DST fall-back day via explicit year/month/day
+        result = start + ffwd(year=2027, month=10, day=31, hour=2, minute=35,
+                              second=0, microsecond=0)
+        assert result == datetime(2027, 10, 31, 2, 35, fold=0, tzinfo=tz)
+        assert result.fold == 0
+        assert result.utcoffset() == timedelta(hours=2)
+
+        # Advancing by days via weeks
+        next_week = start + ffwd(weeks=1, hour=2, minute=35,
+                                 second=0, microsecond=0)
+        assert next_week == datetime(2026, 11, 1, 2, 35, fold=0, tzinfo=tz)
+        assert next_week.fold == 0
+
+    def test_radd_with_date(self):
+        assert date(2026, 10, 25) + ffwd(day=26) == date(2026, 10, 26)
 
 
 class test_utcoffset:

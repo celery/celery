@@ -503,11 +503,19 @@ class ffwd:
         year = self.year or other.year
         month = self.month or other.month
         day = min(monthrange(year, month)[1], self.day or other.day)
-        ret = other.replace(**dict(dictfilter(self._fields()),
-                                   year=year, month=month, day=day))
+        fields = dict(dictfilter(self._fields()),
+                      year=year, month=month, day=day)
+        if isinstance(other, datetime) and (year, month, day) != (
+            other.year, other.month, other.day
+        ):
+            fields['fold'] = 0
+        ret = other.replace(**fields)
+        days = self.days
         if self.weekday is not None:
-            ret += timedelta(days=(7 - ret.weekday() + self.weekday) % 7)
-        return ret + timedelta(days=self.days)
+            days += (7 - ret.weekday() + self.weekday) % 7
+        if days:
+            ret += timedelta(days=days)
+        return ret
 
     def _fields(self, **extra: Any) -> dict[str, Any]:
         return dictfilter({
