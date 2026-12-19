@@ -1747,9 +1747,10 @@ class Celery:
     @_backend.setter
     def _backend(self, backend):
         """Set the backend object on the app"""
-        if backend.thread_safe:
+        if backend is not None and getattr(backend, 'thread_safe', False):
             self._backend_cache = backend
         else:
+            self._backend_cache = None
             self._local.backend = backend
 
     @property
