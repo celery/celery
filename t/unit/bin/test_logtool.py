@@ -135,6 +135,24 @@ class test_Audit:
         assert report['errors'] == 0
         assert audit.incomplete_tasks() == set()
 
+    def test_result_containing_received(self, tmp_path):
+        # A task result of "received" must not be mistaken for the
+        # "Task name[id] received" message.
+        path = tmp_path / 'worker.log'
+        path.write_text(
+            f'[2026-12-16 12:00:00,001: INFO/MainProcess] '
+            f'Task proj.add[{ID1}] received\n'
+            f'[2026-12-16 12:00:00,050: INFO/ForkPoolWorker-1] '
+            f'Task proj.add[{ID1}] succeeded in 0.01s: received\n'
+        )
+        audit = Audit().run([str(path)])
+        report = audit.report()['task']
+        assert dict(report['types']) == {'proj.add': 1}
+        assert report['total'] == 1
+        assert report['completed'] == 1
+        assert report['errors'] == 0
+        assert audit.incomplete_tasks() == set()
+
     def test_task_line_without_task_id(self, tmp_path):
         # Logged by the worker when e.g. a pool process is killed; it starts
         # with "Task" but has no ``name[id]`` to parse.
