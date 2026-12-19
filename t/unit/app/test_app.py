@@ -2538,6 +2538,32 @@ class test_App:
             assert type(backend) is Backend
             assert backend.app is app
 
+    def test_backend_as_class_without_thread_safe(self):
+        class CustomBackend:
+            def __init__(self, app=None, url=None):
+                self.app = app
+                self.url = url
+
+        with self.Celery(backend=CustomBackend) as app:
+            backend = app.backend
+            assert type(backend) is CustomBackend
+            assert backend.app is app
+
+            from concurrent.futures import ThreadPoolExecutor
+            with ThreadPoolExecutor(max_workers=1) as executor:
+                future = executor.submit(lambda: app.backend)
+            assert future.result() is not backend
+
+    def test_backend_reset(self):
+        with self.Celery() as app:
+            app.conf.update(result_backend_thread_safe=True)
+            backend = app.backend
+            assert app._backend_cache is backend
+
+            app._backend = None
+            assert app._backend is None
+            assert app.backend is not backend
+
     def test_thread_backend(self):
         # Test that app.backend returns the new backend for each thread
         main_backend = self.app.backend
