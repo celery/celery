@@ -1,5 +1,6 @@
 import json
 import os
+import time
 from datetime import datetime, timedelta, timezone
 from pickle import dumps, loads
 from unittest.mock import Mock, patch
@@ -8,6 +9,7 @@ import pytest
 from freezegun import freeze_time
 from kombu.utils.encoding import ensure_bytes
 
+from celery import exceptions as celery_exceptions
 from celery import states, uuid
 from celery.app.task import Context
 from celery.exceptions import ImproperlyConfigured
@@ -1988,3 +1990,125 @@ class test_EngineCallback:
         tid = 'test-task-id'
         tb.mark_as_done(tid, 42)
         assert len(connect_calls) >= 1
+
+
+@skip.if_pypy
+class test_DatabaseBackend_get_many:
+
+    @pytest.fixture(autouse=True)
+    def remove_db(self):
+        yield
+        if os.path.exists(DB_PATH):
+            os.remove(DB_PATH)
+
+    def setup_method(self):
+        self.uri = 'sqlite:///' + DB_PATH
+        self.app.conf.result_serializer = 'json'
+        self.b = DatabaseBackend(self.uri, app=self.app)
+
+    @pytest.fixture
+    def selects(self):
+        from sqlalchemy import event
+        from sqlalchemy.engine import Engine
+        statements = []
+
+        def before_cursor_execute(conn, cursor, statement, *args):
+            if statement.lstrip().upper().startswith('SELECT'):
+                statements.append(statement)
+        event.listen(Engine, 'before_cursor_execute', before_cursor_execute)
+        yield statements
+        event.remove(Engine, 'before_cursor_execute', before_cursor_execute)
+
+    def done(self, n):
+        ids = [uuid() for _ in range(n)]
+        for i, tid in enumerate(ids):
+            self.b.mark_as_done(tid, i)
+        self.b._cache.clear()
+        return ids
+
+    def test_returns_ready_results_and_skips_pending(self):
+        ids = self.done(3)
+        pending = uuid()
+        self.b.mark_as_started(failed := uuid())
+        self.b.mark_as_failure(failed, KeyError('x'))
+        self.b._cache.clear()
+        got = dict(self.b.get_many(ids + [pending, failed], max_iterations=1))
+        assert {tid: meta['result'] for tid, meta in got.items() if tid in ids} == \
+            {tid: i for i, tid in enumerate(ids)}
+        assert got[failed]['status'] == states.FAILURE
+        assert pending not in got
+
+    def test_reads_each_poll_with_one_query(self, selects):
+        ids = self.done(50)
+        selects.clear()
+        assert len(dict(self.b.get_many(ids, max_iterations=1))) == 50
+        assert len(selects) == 1
+
+    def test_splits_large_id_lists_into_chunks(self, selects):
+        self.b.get_many_chunk_size = 2
+        ids = self.done(5)
+        selects.clear()
+        assert sorted(dict(self.b.get_many(ids, max_iterations=1))) == sorted(ids)
+        assert len(selects) == 3
+
+    def test_cached_ready_results_are_not_read_again(self, selects):
+        ids = self.done(2)
+        self.b.get_task_meta(ids[0])
+        selects.clear()
+        assert sorted(dict(self.b.get_many(ids, max_iterations=1))) == sorted(ids)
+        assert len(selects) == 1
+
+    def test_times_out_while_a_result_is_pending(self):
+        ids = self.done(1) + [uuid()]
+        with pytest.raises(celery_exceptions.TimeoutError):
+            list(self.b.get_many(ids, timeout=0.05, interval=0.01))
+
+    def test_group_get_joins_natively_with_one_query_per_poll(self, selects):
+        from celery.result import AsyncResult, GroupResult
+        ids = self.done(20)
+        self.app._backend = self.b
+        group = GroupResult(uuid(), [AsyncResult(tid, app=self.app) for tid in ids], app=self.app)
+        selects.clear()
+        assert group.get(timeout=1, disable_sync_subtasks=False) == list(range(20))
+        assert len(selects) == 1
+
+    def test_group_get_fills_every_slot_of_a_repeated_task(self):
+        from celery.result import AsyncResult, GroupResult
+        ids = self.done(2)
+        self.app._backend = self.b
+        group = GroupResult(uuid(), [AsyncResult(t, app=self.app) for t in (ids[0], ids[1], ids[0])],
+                            app=self.app)
+        assert group.get(timeout=1, disable_sync_subtasks=False) == [0, 1, 0]
+
+    def test_retries_stop_at_the_timeout(self):
+        from celery.backends.database import DatabaseError
+        self.app.conf.result_backend_always_retry = True
+        self.app.conf.result_backend_max_retries = 100
+        self.b = DatabaseBackend(self.uri, app=self.app)
+        ids = self.done(1) + [uuid()]
+
+        def down(*args, **kwargs):
+            raise DatabaseError('stmt', {}, Exception('connection lost'))
+        with patch.object(self.b, '_get_ready_metas', side_effect=down):
+            started = time.monotonic()
+            with pytest.raises(DatabaseError):
+                list(self.b.get_many(ids, timeout=0.3, interval=0.01))
+            assert time.monotonic() - started < 2
+
+    def test_database_errors_are_retried(self):
+        from celery.backends.database import DatabaseError
+        self.app.conf.result_backend_always_retry = True
+        self.b = DatabaseBackend(self.uri, app=self.app)
+        ids = self.done(1)
+        real = self.b._get_ready_metas
+        calls = []
+
+        def flaky(*args, **kwargs):
+            calls.append(1)
+            if len(calls) == 1:
+                raise DatabaseError('stmt', {}, Exception('connection lost'))
+            return real(*args, **kwargs)
+        with patch.object(self.b, '_get_ready_metas', side_effect=flaky), \
+                patch('celery.backends.base.time.sleep'):
+            assert dict(self.b.get_many(ids, max_iterations=1))[ids[0]]['result'] == 0
+        assert len(calls) == 2
