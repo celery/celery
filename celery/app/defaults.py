@@ -80,7 +80,7 @@ NAMESPACES = Namespace(
         scheduler=Option('celery.beat:PersistentScheduler'),
         schedule_filename=Option('celerybeat-schedule'),
         sync_every=Option(0, type='int'),
-        cron_starting_deadline=Option(None, type=int)
+        cron_starting_deadline=Option(None, type='int')
     ),
     broker=Namespace(
         url=Option(None, type='string'),
@@ -212,7 +212,7 @@ NAMESPACES = Namespace(
             -1,
             type='int', old={'celery_max_cached_results'},
         ),
-        compression=Option(type='str'),
+        compression=Option(type='string'),
         exchange=Option('celeryresults'),
         exchange_type=Option('direct'),
         expires=Option(
