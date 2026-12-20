@@ -1,4 +1,6 @@
 """CouchDB result store backend."""
+from urllib.parse import quote
+
 from kombu.utils.encoding import bytes_to_str
 from kombu.utils.url import _parse_url
 
@@ -57,7 +59,14 @@ class CouchBackend(KeyValueStoreBackend):
     def _get_connection(self):
         """Connect to the CouchDB server."""
         if self.username and self.password:
-            conn_string = f'{self.scheme}://{self.username}:{self.password}@{self.host}:{self.port}'
+            # kombu's URL parser percent-decodes credentials, and pycouchdb
+            # decodes them again when it splits them out of this string, so
+            # they must be re-encoded here or reserved characters corrupt the
+            # URL (or crash extract_credentials on an extra '@').
+            username = quote(self.username, safe='')
+            password = quote(self.password, safe='')
+            conn_string = (f'{self.scheme}://{username}:{password}'
+                           f'@{self.host}:{self.port}')
             server = pycouchdb.Server(conn_string, authmethod='basic')
         else:
             conn_string = f'{self.scheme}://{self.host}:{self.port}'

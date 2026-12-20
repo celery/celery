@@ -172,7 +172,7 @@ class Pidfile:
     def read_pid(self):
         """Read and return the current pid."""
         with ignore_errno('ENOENT'):
-            with open(self.path) as fh:
+            with open(self.path, encoding='utf-8') as fh:
                 line = fh.readline()
                 if line.strip() == line:  # must contain '\n'
                     raise ValueError(
@@ -226,7 +226,7 @@ class Pidfile:
         content = f'{pid}\n'
 
         pidfile_fd = os.open(self.path, PIDFILE_FLAGS, PIDFILE_MODE)
-        pidfile = os.fdopen(pidfile_fd, 'w')
+        pidfile = os.fdopen(pidfile_fd, 'w', encoding='utf-8')
         try:
             pidfile.write(content)
             # flush and sync so that the re-read below works.
@@ -238,7 +238,7 @@ class Pidfile:
         finally:
             pidfile.close()
 
-        rfh = open(self.path)
+        rfh = open(self.path, encoding='utf-8')
         try:
             if rfh.read() != content:
                 raise LockFailed(
