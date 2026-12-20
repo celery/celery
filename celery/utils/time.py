@@ -514,6 +514,7 @@ class ffwd:
         if self.weekday is not None:
             days += (7 - ret.weekday() + self.weekday) % 7
         # Adding even a zero timedelta resets ``fold``.
+        # Adding even a zero timedelta resets ``fold``.
         if days:
             ret += timedelta(days=days)
         return ret
