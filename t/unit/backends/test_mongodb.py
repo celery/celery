@@ -283,6 +283,7 @@ class test_MongoBackend:
         with patch('dns.resolver.resolve', side_effect=resolver, create=True), \
                 patch('dns.resolver.query', side_effect=resolver, create=True):
             backend_cls, url_ = app_backends.by_url(uri, self.app.loader)
+            assert url_ == uri
             mb = backend_cls(app=self.app, url=url_)
         assert mb.url == uri
         assert mb.mongo_host == MONGODB_BACKEND_HOST
@@ -314,6 +315,22 @@ class test_MongoBackend:
             connection = self.backend._get_connection()
             mock_Connection.assert_called_once_with(
                 host='mongodb://localhost:27017',
+                **self.backend._prepare_client_options()
+            )
+            assert sentinel.connection == connection
+
+    def test_get_connection_no_connection_host_non_default_port(self):
+        # regression: a plain hostname with a non-default port must keep
+        # that port in the rebuilt URI, not silently fall back to 27017
+        with patch('pymongo.MongoClient') as mock_Connection:
+            self.backend._connection = None
+            self.backend.host = 'localhost'
+            self.backend.port = 27018
+            mock_Connection.return_value = sentinel.connection
+
+            connection = self.backend._get_connection()
+            mock_Connection.assert_called_once_with(
+                host='mongodb://localhost:27018',
                 **self.backend._prepare_client_options()
             )
             assert sentinel.connection == connection
