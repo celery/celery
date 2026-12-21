@@ -570,7 +570,17 @@ class AsynPool(_pool.Pool):
     def _event_process_exit(self, hub, proc):
         # This method is called whenever the process sentinel is readable.
         self._untrack_child_process(proc, hub)
+        self._maintain_until_reaped(hub, proc)
+
+    def _maintain_until_reaped(self, hub, proc, delay=0.01, waited=0.0):
+        # The sentinel can be readable before waitpid() is able to reap the
+        # child (Issue #9588), which left its slot empty until the
+        # maintain_pool timer.  Retry shortly instead, with backoff, and let
+        # the timer take over once the retries would wait as long as it does.
         self.maintain_pool()
+        if proc in self._pool and waited + delay <= self.timers[self.maintain_pool]:
+            hub.call_later(delay, self._maintain_until_reaped,
+                           hub, proc, delay * 2, waited + delay)
 
     def _track_child_process(self, proc, hub):
         """Helper method determines appropriate fd for process."""
@@ -766,6 +776,20 @@ class AsynPool(_pool.Pool):
         def on_process_down(proc):
             """Called when a worker process exits."""
             if getattr(proc, 'dead', None):
+                # Queues may no longer be mapped to this process, in which
+                # case on_partial_read could not call destroy_queues.
+                for index in (fileno_to_outq, fileno_to_synq):
+                    for fd, owner in list(index.items()):
+                        if owner is proc:
+                            index.pop(fd, None)
+                for fd, owner in list(fileno_to_inq.items()):
+                    if owner is proc:
+                        fileno_to_inq.pop(fd, None)
+                        all_inqueues.discard(fd)
+                        busy_workers.discard(fd)
+                        self._active_writes.discard(fd)
+                self._untrack_child_process(proc, hub)
+                waiting_to_start.discard(proc)
                 return
             process_flush_queues(proc)
             _remove_from_index(
@@ -1443,6 +1467,13 @@ class AsynPool(_pool.Pool):
             self.on_inqueue_close(queues[0]._writer.fileno(), proc)
         except OSError:
             pass
+        # on_partial_read marks the process dead, so on_process_down skips
+        # its index cleanup. Use the cached fds even if a queue is closed,
+        # but leave entries belonging to a replacement process intact.
+        for fd, index in ((proc.outqR_fd, self._fileno_to_outq),
+                          (proc.synqW_fd, self._fileno_to_synq)):
+            if index.get(fd) is proc:
+                index.pop(fd, None)
         for queue in queues:
             if queue:
                 for sock in (queue._reader, queue._writer):

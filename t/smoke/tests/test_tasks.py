@@ -1,16 +1,19 @@
 from __future__ import annotations
 
+from time import monotonic, sleep
+
 import pytest
 from pytest_celery import RESULT_TIMEOUT, CeleryTestSetup, CeleryTestWorker, CeleryWorkerCluster
 from tenacity import retry, stop_after_attempt, wait_fixed
 
 from celery import Celery, signature
 from celery.exceptions import SoftTimeLimitExceeded, TimeLimitExceeded, WorkerLostError
-from t.integration.tasks import add, add_with_result, identity
+from t.integration.conftest import get_redis_connection
+from t.integration.tasks import add, add_with_result, errback_new_style, identity, sleeping
 from t.smoke.conftest import SuiteOperations, TaskTermination
-from t.smoke.tasks import (noop, replace_with_task, self_termination_delay_timeout,
-                           self_termination_sigkill_with_retries, soft_time_limit_lower_than_time_limit,
-                           soft_time_limit_must_exceed_time_limit)
+from t.smoke.tasks import (exceeds_time_limit_on_first_delivery, ignores, noop, replace_with_task,
+                           self_termination_delay_timeout, self_termination_sigkill_with_retries,
+                           soft_time_limit_lower_than_time_limit, soft_time_limit_must_exceed_time_limit)
 
 
 class test_apply_async:
@@ -198,3 +201,85 @@ class test_time_limit:
         )
 
         assert result.get(timeout=RESULT_TIMEOUT) is None
+
+    def test_hard_timeout_calls_the_errback_once(self, celery_setup: CeleryTestSetup):
+        """A hard time limit runs the failure handling once (#11090)."""
+        queue = celery_setup.worker.worker_queue
+        sig = self_termination_delay_timeout.s().set(queue=queue)
+        sig.link_error(errback_new_style.s().set(queue=queue))
+        task_id = sig.freeze().id
+        redis_connection = get_redis_connection()
+        redis_connection.delete(task_id)
+
+        with pytest.raises(TimeLimitExceeded):
+            sig.apply_async().get(timeout=RESULT_TIMEOUT)
+
+        # The errback counts its calls under the id of the failed task.
+        # Give a second call time to arrive before counting.
+        sleep(5)
+        assert int(redis_connection.get(task_id)) == 1
+        redis_connection.delete(task_id)
+
+    def test_hard_timeout_with_requeue_stores_only_the_last_run(self, celery_setup: CeleryTestSetup):
+        """A task that is requeued after a hard time limit has not failed (#11090)."""
+        queue = celery_setup.worker.worker_queue
+        sig = exceeds_time_limit_on_first_delivery.s().set(queue=queue)
+        sig.link_error(errback_new_style.s().set(queue=queue))
+        task_id = sig.freeze().id
+        redis_connection = get_redis_connection()
+        redis_connection.delete(task_id)
+
+        assert sig.apply_async().get(timeout=RESULT_TIMEOUT) == "second delivery"
+
+        # The errback counts its calls under the id of the failed task.
+        # Give a call time to arrive before checking that none did.
+        sleep(5)
+        assert redis_connection.get(task_id) is None
+
+
+class test_task_ignored_event:
+    @pytest.fixture
+    def default_worker_app(self, default_worker_app: Celery) -> Celery:
+        app = default_worker_app
+        app.conf.worker_send_task_events = True
+        return app
+
+    def watch(self, celery_setup: CeleryTestSetup, sig, until: str):
+        """Run ``sig`` and follow its events, as a monitor would, up to ``until``."""
+        app = celery_setup.app
+        state = app.events.State()
+        seen = []
+        sent = []
+        deadline = monotonic() + RESULT_TIMEOUT
+
+        def on_event(event):
+            state.event(event)
+            if sent and event.get("uuid") == sent[0].id:
+                seen.append(event["type"])
+            # Worker heartbeats keep this handler running, so the
+            # deadline ends the capture when ``until`` never comes.
+            if until in seen or monotonic() > deadline:
+                receiver.should_stop = True
+
+        def on_consume_ready(*args, **kwargs):
+            sent.append(sig.apply_async(queue=celery_setup.worker.worker_queue))
+
+        with app.connection() as connection:
+            receiver = app.events.Receiver(connection, handlers={"*": on_event})
+            receiver.on_consume_ready = on_consume_ready
+            receiver.capture(wakeup=False)
+        return state.tasks[sent[0].id], seen
+
+    def test_ignored_task_ends_as_ignored(self, celery_setup: CeleryTestSetup):
+        task, seen = self.watch(celery_setup, ignores.si(), "task-ignored")
+        assert seen[-1:] == ["task-ignored"]
+        assert task.state == "IGNORED"
+
+    def test_replaced_task_is_not_shown_as_ignored(self, celery_setup: CeleryTestSetup):
+        # The replacement sleeps so that every event of the replaced
+        # task is in before the last one.
+        replace_with = signature(sleeping, args=(2,), queue=celery_setup.worker.worker_queue)
+        task, seen = self.watch(celery_setup, replace_with_task.si(replace_with), "task-succeeded")
+        assert seen[-1:] == ["task-succeeded"]
+        assert "task-ignored" not in seen
+        assert task.state == "SUCCESS"

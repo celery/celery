@@ -10,6 +10,8 @@ import pytest
 
 import celery
 from celery import chain, chord, group
+from celery.app.routes import Router
+from celery.backends.base import SyncBackendMixin
 from celery.canvas import StampingVisitor
 from celery.signals import before_task_publish, task_received
 from celery.utils.serialization import UnpickleableExceptionWrapper
@@ -256,6 +258,44 @@ class test_tasks:
         result = sleeping.delay(10)
         with pytest.raises(celery.exceptions.TimeoutError):
             result.get(timeout=5)
+
+    def test_wait_for_timeout_with_slow_backend(self, manager, monkeypatch):
+        """A slow backend poll must count against the wait_for timeout (#11111).
+
+        The fake clock advances 0.5s inside counting_get_task_meta, so
+        each poll costs 0.5s against a 1s timeout: the wait must raise
+        after exactly 2 polls. Without the fix the poll time is ignored
+        and the wait only times out after 6 polls (one per 0.2s sleep).
+        Advancing the clock in the mocked backend call, rather than on
+        every monotonic() call, keeps the test independent of how the
+        implementation reads the clock. The poll-interval sleep is
+        patched out too, so the test never really sleeps. Everything
+        else (real backend, real round-trip) is live. wait_for is called
+        directly: AsyncResult.get() takes the async consumer path on
+        backends that have one, which never polls. Skipped on backends
+        without a polling wait_for (e.g. redis, rpc).
+        """
+        backend = manager.app.backend
+        if not isinstance(backend, SyncBackendMixin):
+            raise pytest.skip('Backend has no polling wait_for')
+        polls = []
+        orig_get_task_meta = backend.get_task_meta
+        clock = [0.0]
+
+        def counting_get_task_meta(*args, **kwargs):
+            polls.append(1)
+            clock[0] += 0.5
+            return orig_get_task_meta(*args, **kwargs)
+
+        def fake_monotonic():
+            return clock[0]
+
+        monkeypatch.setattr(backend, 'get_task_meta', counting_get_task_meta)
+        monkeypatch.setattr('celery.backends.base.monotonic', fake_monotonic)
+        monkeypatch.setattr('time.sleep', lambda s: None)
+        with pytest.raises(celery.exceptions.TimeoutError):
+            backend.wait_for(str(uuid4()), timeout=1, interval=0.2)
+        assert len(polls) == 2
 
     @pytest.mark.timeout(60)
     @flaky
@@ -639,6 +679,21 @@ class test_tasks:
     def test_properties(self, celery_session_worker):
         res = return_properties.apply_async(app_id="1234")
         assert res.get(timeout=TIMEOUT)["app_id"] == "1234"
+
+    def test_router_fun__returned_dict_is_not_modified(self, manager):
+        # A router may return the same dict for every call, e.g. a value
+        # looked up in a settings mapping.
+        route = {'queue': 'celery'}
+        router = Router([lambda *args, **kwargs: route],
+                        manager.app.amqp.queues, app=manager.app)
+        first = return_properties.apply_async(router=router,
+                                              priority=7, expires=60)
+        second = return_properties.apply_async(router=router)
+        assert first.get(timeout=TIMEOUT)['priority'] == 7
+        properties = second.get(timeout=TIMEOUT)
+        assert not properties.get('priority')
+        assert 'expiration' not in properties
+        assert route == {'queue': 'celery'}
 
     def test_soft_time_limit_exceeding_time_limit(self):
 

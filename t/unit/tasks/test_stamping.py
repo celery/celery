@@ -849,6 +849,26 @@ class test_stamping_mechanism(CanvasCase):
             assert headers["on_errback"] is True
             assert headers["header"] == "value"
 
+    @pytest.mark.parametrize("add_link", [Signature.link, Signature.link_error])
+    def test_link_stamp_does_not_leak_to_sibling(self, add_link):
+        class FirstLinkVisitor(StampingVisitor):
+            def on_signature(self, sig, **headers) -> dict:
+                return {}
+
+            def on_callback(self, link, **headers) -> dict:
+                return {"first_only": True} if link.task == "first" else {}
+
+            on_errback = on_callback
+
+        parent = self.app.signature("parent")
+        first = add_link(parent, self.app.signature("first"))
+        second = add_link(parent, self.app.signature("second"))
+
+        parent.stamp_links(FirstLinkVisitor())
+
+        assert first.options["first_only"] is True
+        assert "first_only" not in second.options
+
     def test_callback_stamping_link_after_stamp(self, subtests):
         self.app.conf.task_always_eager = True
         self.app.conf.task_store_eager_result = True
@@ -1188,6 +1208,23 @@ class test_stamping_mechanism(CanvasCase):
             else "Assertion failed"
         )
         assert assertion_result, err_msg
+
+    def test_list_stamp_does_not_leak_between_group_members(self):
+        class TaskNameVisitor(StampingVisitor):
+            def on_signature(self, sig, **headers) -> dict:
+                return {"tags": [sig.task]}
+
+        first = self.app.signature("first")
+        second = self.app.signature("second")
+        tags = ["base"]
+
+        group(first, second, app=self.app).stamp(TaskNameVisitor(), tags=tags)
+
+        assert "first" in first.options["tags"]
+        assert "second" not in first.options["tags"]
+        assert "second" in second.options["tags"]
+        assert "first" not in second.options["tags"]
+        assert tags == ["base"]
 
     def test_group_stamping_one_level(self, subtests):
         self.app.conf.task_always_eager = True

@@ -5,6 +5,7 @@ from pickle import dumps, loads
 from unittest.mock import Mock, patch
 
 import pytest
+from freezegun import freeze_time
 from kombu.utils.encoding import ensure_bytes
 
 from celery import states, uuid
@@ -594,6 +595,31 @@ class test_DatabaseBackend:
         inspect(engine).has_table("celery_taskmeta")
         inspect(engine).has_table("celery_tasksetmeta")
 
+    def test_table_creation_at_setup_waits_out_an_unreachable_database(self):
+        from sqlalchemy import inspect
+
+        from celery.backends.database import DatabaseError
+
+        self.app.conf.database_create_tables_at_setup = True
+        self.app.conf.result_backend_max_retries = 0
+        down = DatabaseError('connection refused', None, None)
+        with patch.object(SessionManager, 'prepare_models', side_effect=down), \
+                patch('celery.backends.database.logger') as logger:
+            tb = DatabaseBackend(self.uri, app=self.app)
+
+        logger.warning.assert_called_once()
+        assert not tb.session_manager.prepared
+        # The tables are created when the database is first used.
+        tb.store_result('setup-outage', 42, states.SUCCESS)
+        assert tb.get_task_meta('setup-outage', cache=False)['status'] == states.SUCCESS
+        assert inspect(tb.session_manager.get_engine(tb.url)).has_table('celery_taskmeta')
+
+    def test_table_creation_at_setup_raises_other_errors(self):
+        self.app.conf.database_create_tables_at_setup = True
+        with patch.object(SessionManager, 'prepare_models', side_effect=ValueError('bad')), \
+                pytest.raises(ValueError):
+            DatabaseBackend(self.uri, app=self.app)
+
     def test_missing_task_id_is_PENDING(self):
         tb = DatabaseBackend(self.uri, app=self.app)
         assert tb.get_state('xxx-does-not-exist') == states.PENDING
@@ -934,6 +960,39 @@ class test_DatabaseBackend:
         assert meta['status'] == states.SUCCESS
         assert meta['result'] == 42
 
+    @pytest.mark.parametrize('enable_utc', [True, False])
+    @pytest.mark.parametrize('result_extended', [False, True])
+    def test_store_result_update_stores_utc_date_done(self, enable_utc, result_extended):
+        self.app.conf.update(timezone='America/New_York', enable_utc=enable_utc, result_extended=result_extended)
+        tb = DatabaseBackend(self.uri, app=self.app)
+        tid = uuid()
+        started_at = datetime(2026, 1, 1, 12, tzinfo=timezone.utc)
+        completed_at = started_at + timedelta(minutes=5)
+
+        with freeze_time(started_at) as clock:
+            tb.mark_as_started(tid)
+            assert tb.get_task_meta(tid, cache=False)['status'] == states.STARTED
+            clock.move_to(completed_at)
+            tb.mark_as_done(tid, 42)
+
+        meta = tb.get_task_meta(tid, cache=False)
+        assert meta['status'] == states.SUCCESS
+        assert meta['date_done'] == completed_at.replace(tzinfo=None)
+
+    def test_store_result_update_preserves_naive_date_done(self, monkeypatch):
+        self.app.conf.update(timezone='America/New_York', enable_utc=False)
+        tb = DatabaseBackend(self.uri, app=self.app)
+        tid = uuid()
+        naive_done = datetime(2026, 1, 1, 7, 5, 0)
+        monkeypatch.setattr(self.app, 'now', lambda: naive_done)
+
+        tb.mark_as_done(tid, 42)
+
+        meta = tb.get_task_meta(tid, cache=False)
+        assert meta['status'] == states.SUCCESS
+        assert meta['date_done'] == naive_done
+        assert meta['date_done'].tzinfo is None
+
     def start_while_other_run_succeeds(self, tb, tid, on_locked_read):
         # A second run starts just as the first one saves its SUCCESS
         query_task = tb._query_task
@@ -1086,11 +1145,244 @@ class test_DatabaseBackend:
             self.app.conf.timezone = original_timezone
             self.app.conf.result_expires = original_expires
 
+    @pytest.mark.parametrize('enable_utc', [True, False])
+    def test_cleanup_keeps_fresh_result_in_timezone_west_of_utc(self, enable_utc):
+        self.app.conf.update(timezone='America/New_York', enable_utc=enable_utc, result_expires=3600)
+        tb = DatabaseBackend(self.uri, app=self.app)
+        tid = uuid()
+        completed_at = datetime(2026, 1, 1, 12, tzinfo=timezone.utc)
+
+        # Let the INSERT default and the result update sample different times.
+        with freeze_time(completed_at, ignore=['celery.backends.database.models']) as clock:
+            tb.mark_as_done(tid, 42)
+            clock.tick(timedelta(seconds=1))
+            tb.cleanup()
+
+        assert tb.get_task_meta(tid, cache=False)['status'] == states.SUCCESS
+
+    @pytest.mark.parametrize('enable_utc', [True, False])
+    def test_cleanup_expires_result_on_time_in_timezone_east_of_utc(self, enable_utc):
+        self.app.conf.update(timezone='Asia/Tokyo', enable_utc=enable_utc, result_expires=3600)
+        tb = DatabaseBackend(self.uri, app=self.app)
+        tid = uuid()
+        completed_at = datetime(2026, 1, 1, 12, tzinfo=timezone.utc)
+
+        with freeze_time(completed_at, ignore=['celery.backends.database.models']) as clock:
+            tb.mark_as_done(tid, 42)
+            clock.tick(timedelta(seconds=3599))
+            tb.cleanup()
+            meta = tb.get_task_meta(tid, cache=False)
+            assert meta['status'] == states.SUCCESS
+
+            clock.tick(timedelta(seconds=2))
+            tb.cleanup()
+            assert tb.get_task_meta(tid, cache=False)['status'] == states.PENDING
+
+        assert meta['date_done'] == completed_at.replace(tzinfo=None)
+
+    @pytest.mark.parametrize('tz', ['America/New_York', 'Asia/Tokyo'])
+    def test_only_naive_datetimes_reach_the_database(self, tz):
+        # A database converts an aware value to its own time zone before it
+        # compares it with, or stores it in, the naive date_done column. On
+        # PostgreSQL with a server time zone other than UTC that shifts the
+        # cleanup cutoff and the group's date_done by the server's offset.
+        from sqlalchemy import event
+        from sqlalchemy.engine import Engine
+
+        self.app.conf.update(timezone=tz, result_expires=3600)
+        tb = DatabaseBackend(self.uri, app=self.app)
+        gid = uuid()
+        seen = []
+
+        def record(conn, cursor, statement, parameters, context, executemany):
+            # compiled_parameters holds the values before the dialect turns
+            # them into what its driver wants (strings, on SQLite).
+            for row in context.compiled_parameters:
+                seen.extend(v for v in row.values() if isinstance(v, datetime))
+
+        event.listen(Engine, 'after_cursor_execute', record)
+        try:
+            tb.mark_as_done(uuid(), 42)
+            tb.save_group(gid, self.app.GroupResult(gid, []))
+            tb.cleanup()
+        finally:
+            event.remove(Engine, 'after_cursor_execute', record)
+
+        # Task insert and update, group insert, and one cutoff per table.
+        assert len(seen) == 5
+        assert [value for value in seen if value.tzinfo is not None] == []
+
     def test_Task__repr__(self):
         assert 'foo' in repr(Task('foo'))
 
     def test_TaskSet__repr__(self):
         assert 'foo', repr(TaskSet('foo' in None))
+
+
+@skip.if_pypy
+class test_DatabaseBackend_chord_unlock_claim:
+
+    @pytest.fixture(autouse=True)
+    def remmove_db(self):
+        yield
+        if os.path.exists(DB_PATH):
+            os.remove(DB_PATH)
+
+    def setup_method(self):
+        self.uri = 'sqlite:///' + DB_PATH
+        self.app.conf.result_serializer = 'pickle'
+        self.b = DatabaseBackend(self.uri, app=self.app)
+
+    def test_first_claim_wins_and_blocks_second(self):
+        gid = uuid()
+        status, token = self.b.try_claim_chord_unlock(gid)
+        assert status == 'claimed'
+        assert token
+        # A second run while the lease is fresh must not finish the
+        # chord itself.
+        status, token = self.b.try_claim_chord_unlock(gid)
+        assert status == 'in_progress'
+        assert token is None
+
+    def test_dispatched_blocks_later_claims(self):
+        gid = uuid()
+        status, token = self.b.try_claim_chord_unlock(gid)
+        assert status == 'claimed'
+        self.b.mark_chord_unlock_dispatched(gid, token)
+        status, token = self.b.try_claim_chord_unlock(gid)
+        assert status == 'dispatched'
+        assert token is None
+
+    def test_lost_insert_race_sees_existing_claim(self):
+        # The claim row already exists (a copy inserted it first, so
+        # our insert hits the unique task_id): we must not claim too.
+        import time
+
+        gid = uuid()
+        self.b.store_result(
+            self.b._chord_unlock_claim_id(gid),
+            {'token': 'other-copy', 'claimed_at': time.time()},
+            states.STARTED,
+        )
+        status, token = self.b.try_claim_chord_unlock(gid)
+        assert status == 'in_progress'
+        assert token is None
+
+    def test_abandoned_claim_can_be_taken_over(self):
+        import time
+
+        gid = uuid()
+        self.b.store_result(
+            self.b._chord_unlock_claim_id(gid),
+            {'token': 'lost-worker', 'claimed_at': time.time() - 3600},
+            states.STARTED,
+        )
+        status, token = self.b.try_claim_chord_unlock(gid)
+        assert status == 'claimed'
+        assert token != 'lost-worker'
+
+    def test_takeover_stores_the_new_claim(self):
+        # After a takeover the claim row must hold the new token and a
+        # fresh lease, so the next copy waits instead of taking it too.
+        import time
+
+        gid = uuid()
+        claim_id = self.b._chord_unlock_claim_id(gid)
+        self.b.store_result(
+            claim_id,
+            {'token': 'lost-worker', 'claimed_at': time.time() - 3600},
+            states.STARTED,
+        )
+        status, token = self.b.try_claim_chord_unlock(gid)
+        assert status == 'claimed'
+        assert self.b.get_task_meta(claim_id, cache=False)['result']['token'] == token
+        assert self.b.try_claim_chord_unlock(gid) == ('in_progress', None)
+
+    def test_reset_clears_dispatched_claim(self):
+        gid = uuid()
+        status, token = self.b.try_claim_chord_unlock(gid)
+        assert status == 'claimed'
+        self.b.mark_chord_unlock_dispatched(gid, token)
+        self.b.reset_chord_unlock_claim(gid)
+        status, token = self.b.try_claim_chord_unlock(gid)
+        assert status == 'claimed'
+
+    def test_vanished_row_is_reinserted(self):
+        # The claim row disappears (a new chord run reset it) between
+        # the lost insert and the locked read: the insert is tried
+        # once more and wins.
+        import time
+
+        gid = uuid()
+        self.b.store_result(
+            self.b._chord_unlock_claim_id(gid),
+            {'token': 'other-copy', 'claimed_at': time.time()},
+            states.STARTED,
+        )
+        orig_query_task = self.b._query_task
+
+        def query_after_reset(session, task_id, for_update=False):
+            session.query(self.b.task_cls).filter_by(
+                task_id=task_id).delete()
+            session.flush()
+            return orig_query_task(session, task_id,
+                                   for_update=for_update)
+
+        with patch.object(self.b, '_query_task', query_after_reset):
+            status, token = self.b.try_claim_chord_unlock(gid)
+        assert status == 'claimed'
+        assert token
+        assert token != 'other-copy'
+
+    def test_vanished_row_lost_again_to_a_copy(self):
+        # The row is gone when read under the lock, but a copy inserts
+        # it again before our second insert: we must not claim too.
+        import time
+
+        gid = uuid()
+        self.b.store_result(
+            self.b._chord_unlock_claim_id(gid),
+            {'token': 'other-copy', 'claimed_at': time.time()},
+            states.STARTED,
+        )
+        with patch.object(self.b, '_query_task', return_value=[]):
+            status, token = self.b.try_claim_chord_unlock(gid)
+        assert status == 'in_progress'
+        assert token is None
+
+    def test_claim_failure_fails_open_on_unexpected_error(self):
+        # An unexpected storage error must not lose the chord body.
+        with patch.object(
+                self.b, '_update_result',
+                side_effect=RuntimeError('boom')):
+            status, token = self.b.try_claim_chord_unlock(uuid())
+        assert status == 'claimed'
+        assert token
+
+    def test_decide_with_malformed_claimed_at_is_treated_as_abandoned(self):
+        # A stored lease whose claimed_at cannot be parsed must not
+        # block the chord forever: it is treated as abandoned.
+        gid = uuid()
+        self.b.store_result(
+            self.b._chord_unlock_claim_id(gid),
+            {'token': 'lost-worker', 'claimed_at': 'not-a-time'},
+            states.STARTED,
+        )
+        status, token = self.b.try_claim_chord_unlock(gid)
+        assert status == 'claimed'
+        assert token != 'lost-worker'
+
+    def test_decide_with_non_dict_payload_is_treated_as_abandoned(self):
+        # Same for a stored lease that is not a dict at all.
+        gid = uuid()
+        self.b.store_result(
+            self.b._chord_unlock_claim_id(gid),
+            'not-a-dict',
+            states.STARTED,
+        )
+        status, token = self.b.try_claim_chord_unlock(gid)
+        assert status == 'claimed'
+        assert token
 
 
 @skip.if_pypy

@@ -9,6 +9,25 @@ in the main branch & 5.7.x series, please see :ref:`whatsnew-5.7` for
 an overview of what's new in Celery 5.7.0.
 
 
+Unreleased
+==========
+
+- A worker no longer loses ``acks_late`` tasks during a short result backend
+  outage. While a task runs, a pool process now retries storing its state
+  (``STARTED``, the result or the failure) for up to 20 seconds, stopping a
+  second before the task's time limit, when the error is one the backend
+  reports as safe to retry. A task with :setting:`task_track_started` that
+  still can't store ``STARTED`` is requeued, with a warning, instead of being
+  acknowledged without running. Before, such tasks were lost, and a result
+  that failed to store was lost too (#8588).
+- The database result backend no longer fails to start when the database
+  is unreachable. Since 5.5, it creates its tables when it is set up
+  (:setting:`database_create_tables_at_setup`), so during a short outage a
+  client couldn't send tasks and a worker exited with "Unrecoverable error".
+  It now logs a warning and creates the tables when the database is first
+  used, as before 5.5 (#11189).
+
+
 .. _version-5.7.0:
 
 5.7.0
