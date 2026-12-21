@@ -9,7 +9,7 @@ from kombu.utils.encoding import ensure_bytes
 
 from celery import states
 from celery.backends.base import BaseBackend
-from celery.exceptions import ImproperlyConfigured
+from celery.exceptions import ImproperlyConfigured, TimeoutError
 from celery.result import result_from_tuple
 from celery.utils.imports import symbol_by_name
 from celery.utils.time import is_naive, maybe_timedelta
@@ -301,19 +301,31 @@ class DatabaseBackend(BaseBackend):
 
         Takes the same arguments as the key/value backends' ``get_many``.
         """
-        deadline = None
-        if timeout is not None and self.always_retry:
-            deadline = time.monotonic() + timeout
-
-        def fetch_ready(ids):
-            # with a timeout, retry a failing query only until it runs out
-            return self._ensure_retryable(
-                self._get_ready_metas, ids, READY_STATES, deadline=deadline,
-                max_retries=None if deadline is None else 0)
-        return self._get_many_by(
-            fetch_ready, task_ids, timeout=timeout, interval=interval,
-            on_message=on_message, on_interval=on_interval,
-            max_iterations=max_iterations, READY_STATES=READY_STATES)
+        interval = 0.5 if interval is None else interval
+        ids = set(task_ids)
+        started = time.monotonic()
+        iterations = 0
+        while ids:
+            ready = self._ensure_retryable(
+                self._get_ready_metas, ids, READY_STATES)
+            ids.difference_update(ready)
+            for task_id, meta in ready.items():
+                if on_message is not None:
+                    on_message(meta)
+                yield task_id, meta
+            if not ids:
+                break
+            if timeout is not None and time.monotonic() - started >= timeout:
+                raise TimeoutError(f'Operation timed out ({timeout})')
+            if on_interval:
+                on_interval()
+            iterations += 1
+            if max_iterations and iterations >= max_iterations:
+                break
+            nap = interval
+            if timeout is not None:
+                nap = max(0, min(interval, timeout - (time.monotonic() - started)))
+            time.sleep(nap)
 
     def _get_ready_metas(self, task_ids, READY_STATES=states.READY_STATES):
         """Return ``{task_id: meta}`` for the ids whose result is ready."""

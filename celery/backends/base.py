@@ -1044,74 +1044,6 @@ class Backend:
         """Hook called before retrying a recoverable backend exception."""
         return None
 
-    def _get_many_by(self, fetch_ready, task_ids, timeout=None, interval=0.5,
-                     on_message=None, on_interval=None, max_iterations=None,
-                     READY_STATES=states.READY_STATES):
-        """Poll ``fetch_ready`` until every id in ``task_ids`` is ready.
-
-        ``fetch_ready(ids)`` reads all of ``ids`` in one request and returns
-        ``{task_id: meta}`` for those in one of ``READY_STATES``; the others
-        are asked for again on the next poll. Results already in the cache
-        are not read again.
-        """
-        interval = 0.5 if interval is None else interval
-        ids = task_ids if isinstance(task_ids, set) else set(task_ids)
-        cached_ids = set()
-        cache = self._cache
-        for task_id in ids:
-            try:
-                cached = cache[task_id]
-            except KeyError:
-                pass
-            else:
-                if cached['status'] in READY_STATES:
-                    yield bytes_to_str(task_id), cached
-                    cached_ids.add(task_id)
-
-        ids.difference_update(cached_ids)
-        iterations = 0
-        time_elapsed = 0.0
-        while ids:
-            keys = list(ids)
-            started = monotonic()
-            r = fetch_ready(keys)
-            cache.update(r)
-            ids.difference_update({bytes_to_str(v) for v in r})
-            # Count the backend request against the deadline, not just the
-            # sleep between polls, so a slow backend cannot push the wait
-            # past the timeout.
-            time_elapsed += monotonic() - started
-            for key, value in r.items():
-                if on_message is not None:
-                    on_message(value)
-                yield bytes_to_str(key), value
-            if not ids:
-                # everything asked for has been handed back, so there is
-                # nothing left to time out on. wait_for checks the same way,
-                # returning a ready result before it looks at the deadline.
-                break
-            if timeout is not None and time_elapsed >= timeout:
-                raise TimeoutError(f'Operation timed out ({timeout})')
-            if on_interval:
-                started = monotonic()
-                on_interval()
-                time_elapsed += monotonic() - started
-            if timeout is not None and time_elapsed >= timeout:
-                raise TimeoutError(f'Operation timed out ({timeout})')
-            iterations += 1
-            if max_iterations and iterations >= max_iterations:
-                # no further check follows this one, so sleeping would only
-                # delay the caller (e.g. ResultSet._iter_meta polls with
-                # max_iterations=1 and paid one full interval for it)
-                break
-            # don't busy loop, and never sleep past the deadline: with the
-            # deadline counted in whole intervals, timeout=0 waited forever
-            # and any timeout below interval overshot to interval.
-            nap = interval if timeout is None else min(interval,
-                                                       timeout - time_elapsed)
-            time.sleep(nap)
-            time_elapsed += nap
-
     def get_task_meta(self, task_id, cache=True):
         """Get task meta from backend.
 
@@ -1742,14 +1674,64 @@ class BaseKeyValueStoreBackend(Backend):
     def get_many(self, task_ids, timeout=None, interval=0.5, no_ack=True,
                  on_message=None, on_interval=None, max_iterations=None,
                  READY_STATES=states.READY_STATES):
-        def fetch_ready(keys):
-            return self._mget_to_results(
-                self.mget([self.get_key_for_task(k) for k in keys]),
-                keys, READY_STATES)
-        return self._get_many_by(
-            fetch_ready, task_ids, timeout=timeout, interval=interval,
-            on_message=on_message, on_interval=on_interval,
-            max_iterations=max_iterations, READY_STATES=READY_STATES)
+        interval = 0.5 if interval is None else interval
+        ids = task_ids if isinstance(task_ids, set) else set(task_ids)
+        cached_ids = set()
+        cache = self._cache
+        for task_id in ids:
+            try:
+                cached = cache[task_id]
+            except KeyError:
+                pass
+            else:
+                if cached['status'] in READY_STATES:
+                    yield bytes_to_str(task_id), cached
+                    cached_ids.add(task_id)
+
+        ids.difference_update(cached_ids)
+        iterations = 0
+        time_elapsed = 0.0
+        while ids:
+            keys = list(ids)
+            started = monotonic()
+            r = self._mget_to_results(self.mget([self.get_key_for_task(k)
+                                                 for k in keys]), keys, READY_STATES)
+            cache.update(r)
+            ids.difference_update({bytes_to_str(v) for v in r})
+            # Count the backend request against the deadline, not just the
+            # sleep between polls, so a slow backend cannot push the wait
+            # past the timeout.
+            time_elapsed += monotonic() - started
+            for key, value in r.items():
+                if on_message is not None:
+                    on_message(value)
+                yield bytes_to_str(key), value
+            if not ids:
+                # everything asked for has been handed back, so there is
+                # nothing left to time out on. wait_for checks the same way,
+                # returning a ready result before it looks at the deadline.
+                break
+            if timeout is not None and time_elapsed >= timeout:
+                raise TimeoutError(f'Operation timed out ({timeout})')
+            if on_interval:
+                started = monotonic()
+                on_interval()
+                time_elapsed += monotonic() - started
+            if timeout is not None and time_elapsed >= timeout:
+                raise TimeoutError(f'Operation timed out ({timeout})')
+            iterations += 1
+            if max_iterations and iterations >= max_iterations:
+                # no further check follows this one, so sleeping would only
+                # delay the caller (e.g. ResultSet._iter_meta polls with
+                # max_iterations=1 and paid one full interval for it)
+                break
+            # don't busy loop, and never sleep past the deadline: with the
+            # deadline counted in whole intervals, timeout=0 waited forever
+            # and any timeout below interval overshot to interval.
+            nap = interval if timeout is None else min(interval,
+                                                       timeout - time_elapsed)
+            time.sleep(nap)
+            time_elapsed += nap
 
     def _forget(self, task_id):
         self.delete(self.get_key_for_task(task_id))
