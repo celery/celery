@@ -1776,21 +1776,15 @@ class test_group:
     def test_callback_called_by_group(self, manager, subtests):
         if not manager.app.conf.result_backend.startswith("redis"):
             raise pytest.skip("Requires redis result backend.")
-        redis_connection = get_redis_connection()
 
-        callback_msg = str(uuid.uuid4()).encode()
-        redis_key = str(uuid.uuid4())
-        callback = redis_echo.si(callback_msg, redis_key=redis_key)
+        callback = redis_echo.si(b'unused', redis_key=str(uuid.uuid4()))
 
         group_sig = group(identity.si(42), identity.si(1337))
-        group_sig.link(callback)
-        redis_connection.delete(redis_key)
+        with pytest.raises(TypeError, match='use a chord'):
+            group_sig.link(callback)
         with subtests.test(msg="Group result is returned"):
             res = group_sig.delay()
             assert res.get(timeout=TIMEOUT) == [42, 1337]
-        with subtests.test(msg="Callback is called after group is completed"):
-            await_redis_echo({callback_msg, }, redis_key=redis_key)
-        redis_connection.delete(redis_key)
 
     def test_errback_called_by_group_fail_first(self, manager, subtests):
         if not manager.app.conf.result_backend.startswith("redis"):
@@ -1924,21 +1918,16 @@ class test_group:
     def test_group_with_callback_child_replaced(self, manager, subtests):
         if not manager.app.conf.result_backend.startswith("redis"):
             raise pytest.skip("Requires redis result backend.")
-        redis_connection = get_redis_connection()
 
-        redis_key = str(uuid.uuid4())
-        callback = redis_count.si(redis_key=redis_key)
+        callback = redis_count.si(redis_key=str(uuid.uuid4()))
 
         group_sig = group(add_replaced.si(42, 1337), identity.si(31337))
-        group_sig.link(callback)
+        with pytest.raises(TypeError, match='use a chord'):
+            group_sig.link(callback)
 
-        redis_connection.delete(redis_key)
         with subtests.test(msg="Chain executes as expected"):
             res_obj = group_sig()
             assert res_obj.get(timeout=TIMEOUT) == [42 + 1337, 31337]
-        with subtests.test(msg="Callback is called after group finishes"):
-            await_redis_count(1, redis_key=redis_key)
-        redis_connection.delete(redis_key)
 
     def test_group_with_errback_child_replaced(self, manager, subtests):
         if not manager.app.conf.result_backend.startswith("redis"):

@@ -12,6 +12,11 @@ an overview of what's new in Celery 5.7.0.
 Unreleased
 ==========
 
+- ``group.link()`` now raises ``TypeError`` asking for a chord, matching
+  ``group.apply_async(link=...)``.  ``group.link_error()`` still attaches
+  the errback to every child, and ``group.apply_async(link_error=...)``
+  now does the same instead of raising (#4281).
+
 - A worker no longer loses ``acks_late`` tasks during a short result backend
   outage. While a task runs, a pool process now retries storing its state
   (``STARTED``, the result or the failure) for up to 20 seconds, stopping a

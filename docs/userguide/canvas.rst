@@ -733,30 +733,26 @@ with other signatures.
 Group Callbacks and Error Handling
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-Groups can have callback and errback signatures linked to them as well, however
-the behaviour can be somewhat surprising due to the fact that groups are not
-real tasks and simply pass linked tasks down to their encapsulated signatures.
-This means that the return values of a group are not collected to be passed to
-a linked callback signature.
-Additionally, linking the task will *not* guarantee that it will activate only
-when all group tasks have finished.
-As an example, the following snippet using a simple `add(a, b)` task is faulty
-since the linked `add.s()` signature will not receive the finalised group
-result as one might expect.
+A group is not a task and has no single return value, so it cannot take a
+success callback.  Both :meth:`~celery.canvas.group.link` and
+``group.apply_async(link=...)`` raise :exc:`TypeError`; use a
+:class:`~celery.chord` when the callback must wait for every task in the
+group.
 
 .. code-block:: pycon
 
     >>> g = group(add.s(2, 2), add.s(4, 4))
     >>> g.link(add.s())
-    >>> res = g()
-    [4, 8]
+    Traceback (most recent call last):
+        ...
+    TypeError: Cannot add link to group: use a chord
+    >>> chord(g, add.s())
+    ...
 
-Note that the finalised results of the first two tasks are returned, but the
-callback signature will have run in the background and raised an exception
-since it did not receive the two arguments it expects.
-
-Group errbacks are passed down to encapsulated signatures as well which opens
-the possibility for an errback linked only once to be called more than once if
+Group errbacks are passed down to every encapsulated signature, whether they
+are attached with :meth:`~celery.canvas.group.link_error` or passed as
+``link_error`` to :meth:`~celery.canvas.group.apply_async`.  That opens the
+possibility for an errback linked only once to be called more than once if
 multiple tasks in a group were to fail.
 As an example, the following snippet using a `fail()` task which raises an
 exception can be expected to invoke the `log_error()` signature once for each

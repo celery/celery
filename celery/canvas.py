@@ -1203,7 +1203,11 @@ class _chain(Signature):
             # so it adds nothing when composed into another canvas.
             return tasks
         for sig in maybe_list(self.options.get('link')) or []:
-            tasks[-1].link(sig)
+            last = tasks[-1]
+            if isinstance(last, group):
+                _link_callback_to_group_body(last, sig)
+            else:
+                last.link(sig)
         for sig in maybe_list(self.options.get('link_error')) or []:
             for task in tasks:
                 task.link_error(sig)
@@ -1748,11 +1752,12 @@ class chunks(Signature):
         # are merged with the ones given to this call, as in Signature.apply_async
         call_options = {k: v for k, v in opts.items() if v is not None}
         _merged_args, _merged_kwargs, options = self._merge(options=call_options)
-        # A group cannot carry link/link_error (a chord is the group
-        # equivalent of a callback). A link stored on the signature was
-        # always ignored here, so keep ignoring it; one given to the call
-        # must still reach the group so that it raises as it always did,
-        # instead of being dropped and the callback never running.
+        # A group cannot carry a success callback (a chord is the group
+        # equivalent). A link stored on the signature was always ignored
+        # here, so keep ignoring it; one given to the call must still
+        # reach the group so that it raises instead of being dropped.
+        # link_error given to the call is forwarded so the group can
+        # attach it to every child, matching group.link_error().
         for name in ('link', 'link_error'):
             if name not in call_options:
                 options.pop(name, None)
@@ -1952,8 +1957,10 @@ class group(Signature):
         if link is not None:
             raise TypeError('Cannot add link to group: use a chord')
         if link_error is not None:
-            raise TypeError(
-                'Cannot add link to group: do that on individual tasks')
+            # Match group.link_error(): attach the errback to every child
+            # rather than rejecting the call (#4281).
+            for errback in maybe_list(link_error):
+                self.link_error(errback)
         app = self.app
         if app.conf.task_always_eager:
             return self.apply(args, kwargs, **options)
@@ -2026,17 +2033,24 @@ class group(Signature):
             visitor.on_group_end(self, **headers)
 
     def link(self, sig):
-        # Simply link to first task. Doing this is slightly misleading because
-        # the callback may be executed before all children in the group are
-        # completed and also if any children other than the first one fail.
-        #
-        # The callback signature is cloned and made immutable since it the
-        # first task isn't actually capable of passing the return values of its
-        # siblings to the callback task.
-        sig = sig.clone().set(immutable=True)
-        return self.tasks[0].link(sig)
+        """Refuse success callbacks on a group.
+
+        A group is not a task and has no single return value, so a
+        callback linked here used to be attached only to the first
+        child.  That disagreed with :meth:`apply_async`, which raises,
+        and could run before the rest of the group finished.  Use a
+        :class:`chord` when the callback must wait for every task.
+        """
+        raise TypeError('Cannot add link to group: use a chord')
 
     def link_error(self, sig):
+        """Link ``sig`` as an errback on every task in the group.
+
+        Any child may fail, so the errback is attached to each of them.
+        That can invoke it more than once, which is preferable to
+        missing a failure.  This matches :meth:`apply_async` when
+        ``link_error`` is passed as an option.
+        """
         # Any child task might error so we need to ensure that they are all
         # capable of calling the linked error signature. This opens the
         # possibility that the task is called more than once but that's better
@@ -2642,8 +2656,8 @@ class _chord(Signature):
             body = _clone_with_members(body)
         for callback in callbacks:
             callback = _clone_with_members(maybe_signature(callback, app=body._app))
-            if isinstance(body, group) and not body.tasks:
-                body.append_to_list_option('link', callback)
+            if isinstance(body, group):
+                _link_callback_to_group_body(body, callback)
             else:
                 body.link(callback)
         for errback in errbacks:
@@ -2770,7 +2784,13 @@ class _chord(Signature):
 
     def link(self, callback):
         """Links a callback to the chord body only."""
-        self.body.link(callback)
+        body = maybe_signature(self.body, app=self._app)
+        if isinstance(body, group):
+            # A group refuses callbacks of its own; a chord body that is a
+            # group still needs the historical first-task attachment.
+            _link_callback_to_group_body(body, callback)
+        else:
+            body.link(callback)
         return callback
 
     def link_error(self, errback):
@@ -2910,6 +2930,22 @@ def _clone_with_members(sig):
     elif isinstance(sig, _chord):
         sig.body = _clone_with_members(sig.body)
     return sig
+
+
+def _link_callback_to_group_body(body, callback):
+    """Attach ``callback`` to a group used as a chord body.
+
+    :meth:`group.link` raises, because a standalone group has no single
+    result.  A chord body that is a group still needs a place for the
+    callback, so keep the historical behaviour of linking it to the
+    first task, cloned and immutable.  An empty group stores the
+    callback on the group itself.
+    """
+    callback = maybe_signature(callback)
+    if not body.tasks:
+        body.append_to_list_option('link', callback)
+        return callback
+    return body.tasks[0].link(callback.clone().set(immutable=True))
 
 
 def _link_error_to_body_tasks(sig, errback, runs_as_group=True):

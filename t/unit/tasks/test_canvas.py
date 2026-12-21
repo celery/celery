@@ -596,9 +596,9 @@ class test_chunks(CanvasCase):
     def test_apply_async_stored_link_is_not_passed_to_group(self):
         """A link stored on the signature was always ignored; keep that.
 
-        A group cannot carry link/link_error (a chord is the group equivalent
-        of a callback), but silently ignoring a link *given to the call* would
-        change the error the caller gets on main, so only the stored one is
+        A group cannot carry a success callback (a chord is the group
+        equivalent), but silently ignoring a link *given to the call* would
+        change the error the caller gets, so only the stored one is
         dropped - see test_apply_async_call_link_raises.
         """
         s = self.add.chunks(zip(range(100), range(100)), 10)
@@ -629,15 +629,11 @@ class test_chunks(CanvasCase):
         _, call_kwargs = s.group.return_value.apply_async.call_args
         assert call_kwargs['link'] is not None
 
-    def test_apply_async_call_link_error_raises_as_on_group(self):
+    def test_apply_async_call_link_error_is_passed_to_group(self):
         s = self.add.chunks(zip(range(100), range(100)), 10)
         s.group = Mock(name='group')
-        s.group.return_value.apply_async.side_effect = TypeError(
-            'Cannot add link to group: do that on individual tasks'
-        )
 
-        with pytest.raises(TypeError):
-            s.apply_async(link_error=self.add.s(2))
+        s.apply_async(link_error=self.add.s(2))
         _, call_kwargs = s.group.return_value.apply_async.call_args
         assert call_kwargs['link_error'] is not None
 
@@ -2272,13 +2268,15 @@ class test_group(CanvasCase):
 
     def test_cannot_link_on_group(self):
         x = group([self.add.s(2, 2), self.add.s(4, 4)])
-        with pytest.raises(TypeError):
+        with pytest.raises(TypeError, match='use a chord'):
             x.apply_async(link=self.add.s(2, 2))
 
-    def test_cannot_link_error_on_group(self):
-        x = group([self.add.s(2, 2), self.add.s(4, 4)])
-        with pytest.raises(TypeError):
-            x.apply_async(link_error=self.add.s(2, 2))
+    def test_apply_async_link_error_links_every_child(self):
+        x = group([self.add.s(2, 2), self.add.s(4, 4)], app=self.app)
+        errback = self.add.s(2, 2)
+        x.apply_async(link_error=errback)
+        for child in x.tasks:
+            assert child.options['link_error'][0].task == errback.task
 
     def test_group_with_group_argument(self):
         g1 = group(self.add.s(2, 2), self.add.s(4, 4), app=self.app)
@@ -2354,11 +2352,33 @@ class test_group(CanvasCase):
     def test_link(self):
         g1 = group(Mock(name='t1'), Mock(name='t2'), app=self.app)
         sig = Mock(name='sig')
-        g1.link(sig)
-        # Only the first child signature of a group will be given the callback
-        # and it is cloned and made immutable to avoid passing results to it,
-        # since that first task can't pass along its siblings' return values
-        g1.tasks[0].link.assert_called_with(sig.clone().set(immutable=True))
+        # group.link() used to attach the callback only to the first child,
+        # while apply_async(link=) raised. Both now refuse the callback.
+        with pytest.raises(TypeError, match='use a chord'):
+            g1.link(sig)
+        g1.tasks[0].link.assert_not_called()
+        g1.tasks[1].link.assert_not_called()
+
+    def test_link_and_apply_async_link_agree(self):
+        g1 = group(self.add.s(2, 2), self.add.s(4, 4), app=self.app)
+        callback = self.add.s()
+        with pytest.raises(TypeError, match='use a chord'):
+            g1.link(callback)
+        with pytest.raises(TypeError, match='use a chord'):
+            g1.apply_async(link=callback)
+        assert not g1.tasks[0].options.get('link')
+        assert not g1.tasks[1].options.get('link')
+
+    def test_link_error_and_apply_async_link_error_agree(self):
+        errback = self.add.s()
+        via_method = group(self.add.s(2, 2), self.add.s(4, 4), app=self.app)
+        via_method.link_error(errback)
+        via_option = group(self.add.s(2, 2), self.add.s(4, 4), app=self.app)
+        via_option.apply_async(link_error=errback)
+        assert [child.options.get('link_error') for child in via_method.tasks] == [
+            child.options.get('link_error') for child in via_option.tasks
+        ]
+        assert all(child.options.get('link_error') for child in via_option.tasks)
 
     def test_link_error(self):
         g1 = group(Mock(name='t1'), Mock(name='t2'), app=self.app)
