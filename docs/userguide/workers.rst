@@ -885,9 +885,6 @@ Max tasks per child setting
 
 :pool support: *prefork*
 
-This setting applies only to the prefork pool. It has no effect with other
-pools, including the threads pool.
-
 With this option you can configure the maximum number of tasks
 a worker can execute before it's replaced by a new process.
 
@@ -907,9 +904,6 @@ Max memory per child setting
 
 :pool support: *prefork*
 
-This setting applies only to the prefork pool. It has no effect with other
-pools, including the threads pool.
-
 With this option you can configure the maximum amount of resident
 memory a worker can execute before it's replaced by a new process.
 
@@ -922,11 +916,12 @@ or using the :setting:`worker_max_memory_per_child` setting.
 
 .. note::
 
-    With the threads pool, tasks run in the worker process. Memory freed by a
-    task may remain in the Python or C library allocator, and reference cycles
-    may wait for garbage collection. As a result, resident memory can grow over
-    time even when live Python objects do not. The child-recycling settings
-    above do not apply to the threads pool.
+    With pools other than prefork (threads, solo, eventlet and gevent), tasks
+    run in the worker process. Memory freed by a task may remain in the Python
+    or C library allocator, and reference cycles may wait for garbage
+    collection, so resident memory can grow over time even when live Python
+    objects do not. The child-recycling settings above do nothing for these
+    pools; see :ref:`optimizing-non-prefork-memory` for what to do about it.
 
 .. _worker-autoscaling:
 

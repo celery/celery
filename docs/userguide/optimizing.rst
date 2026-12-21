@@ -391,6 +391,95 @@ PSS divides each shared page among the processes that share it.
     freeze time remain in the second.
 
 
+.. _optimizing-non-prefork-memory:
+
+Memory with pools other than prefork
+------------------------------------
+
+The threads, solo, eventlet and gevent pools run their tasks in the worker
+process itself, so there is no child process to replace:
+:setting:`worker_max_tasks_per_child` and
+:setting:`worker_max_memory_per_child` do nothing with these pools, and the
+memory a task used is released only if the worker process frees it.
+
+Two things keep memory that a finished task no longer uses:
+
+- The C library allocator. With glibc, threads that allocate at the same time
+  are given their own malloc arenas, and a freed block stays in the arena it
+  was allocated from for reuse by that thread. A worker with a few busy
+  threads therefore keeps a peak's worth of memory in each arena.
+- Reference cycles. Objects that refer to each other, such as the nodes of a
+  parsed document, are only reclaimed by a full collection, which runs when
+  the generational thresholds are crossed and may be a long way off.
+
+Neither is a leak: live Python objects stay flat while resident memory grows.
+
+Limit the malloc arenas
+~~~~~~~~~~~~~~~~~~~~~~~
+
+glibc allows up to ``8 * cores`` arenas by default, fewer on 32-bit platforms.
+Setting :envvar:`MALLOC_ARENA_MAX` low gives the process fewer arenas, so a
+freed block is more likely to be reused by the next allocation instead of the
+process asking the operating system for more::
+
+    MALLOC_ARENA_MAX=2 celery -A proj worker --pool=threads --concurrency=2
+
+The trade-off is contention on the arena locks, which shows up as slower
+allocation in a process with many allocating threads. Raise the value again if
+throughput drops. This variable is read by glibc; musl and macOS ignore it.
+
+Collect and trim
+~~~~~~~~~~~~~~~~
+
+``malloc_trim(0)`` asks glibc to return the free memory at the top of its
+arenas to the operating system. Run a full collection first so that cycles are
+freed before the trim, and freeze the objects that live for the whole worker so
+the collection does not walk them:
+
+.. code-block:: python
+
+    import ctypes
+    import gc
+
+    from celery.signals import task_postrun, worker_ready
+
+    try:
+        malloc_trim = ctypes.CDLL("libc.so.6").malloc_trim
+    except (OSError, AttributeError):  # not glibc
+        malloc_trim = None
+
+    @worker_ready.connect
+    def freeze_gc(**kwargs):
+        gc.collect()
+        gc.freeze()
+
+    @task_postrun.connect
+    def collect_and_trim(**kwargs):
+        gc.collect()
+        if malloc_trim is not None:
+            malloc_trim(0)
+
+:func:`gc.freeze` moves the objects that exist at the time of the call to a
+permanent generation that later collections skip, which keeps the collection
+in a long-running worker small. Those objects are then never collected, which
+is why :signal:`worker_ready` suits it: the modules and settings that exist by
+then are meant to live as long as the worker.
+
+Three caveats:
+
+- ``malloc_trim`` is glibc-only, like :envvar:`MALLOC_ARENA_MAX`. On another
+  platform, keep the collection and skip the trim.
+- :signal:`task_postrun` is sent for eager tasks too, so a module that a web
+  process also imports would collect there as well. Put the receiver in a
+  module only the worker imports, or check ``app.conf.task_always_eager``.
+- A full collection walks every tracked object, and its cost grows with the
+  heap. Every task can be too often for a fast task: collect every *n* tasks,
+  or only when resident memory has grown since the last trim.
+
+Unlike the prefork sharing described above, this memory is private to the
+worker process. Measure it with the process's RSS, or the container's memory
+usage, across a load you know the size of.
+
 .. rubric:: Footnotes
 
 .. [*] The chapter is available to read for free here:
