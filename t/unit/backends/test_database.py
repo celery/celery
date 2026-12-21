@@ -1,5 +1,6 @@
 import json
 import os
+import time
 from datetime import datetime, timedelta, timezone
 from pickle import dumps, loads
 from unittest.mock import Mock, patch
@@ -2050,6 +2051,21 @@ class test_DatabaseBackend_get_many:
         assert sorted(dict(self.b.get_many(ids, max_iterations=1))) == sorted(ids)
         assert len(selects) == 3
 
+    def test_cached_ready_results_are_not_read_again(self, selects):
+        ids = self.done(2)
+        self.b.get_task_meta(ids[0])
+        selects.clear()
+        assert sorted(dict(self.b.get_many(ids, max_iterations=1))) == sorted(ids)
+        assert len(selects) == 1
+
+    def test_ready_results_are_cached(self):
+        # ResultSet._failed_join_report relies on is_cached after a join
+        self.app.conf.result_cache_max = 100
+        self.b = DatabaseBackend(self.uri, app=self.app)
+        ids = self.done(2)
+        dict(self.b.get_many(ids, max_iterations=1))
+        assert all(self.b.is_cached(tid) for tid in ids)
+
     def test_times_out_while_a_result_is_pending(self):
         ids = self.done(1) + [uuid()]
         with pytest.raises(celery_exceptions.TimeoutError):
@@ -2071,6 +2087,21 @@ class test_DatabaseBackend_get_many:
         group = GroupResult(uuid(), [AsyncResult(t, app=self.app) for t in (ids[0], ids[1], ids[0])],
                             app=self.app)
         assert group.get(timeout=1, disable_sync_subtasks=False) == [0, 1, 0]
+
+    def test_retries_stop_at_the_timeout(self):
+        from celery.backends.database import DatabaseError
+        self.app.conf.result_backend_always_retry = True
+        self.app.conf.result_backend_max_retries = 100
+        self.b = DatabaseBackend(self.uri, app=self.app)
+        ids = self.done(1) + [uuid()]
+
+        def down(*args, **kwargs):
+            raise DatabaseError('stmt', {}, Exception('connection lost'))
+        with patch.object(self.b, '_get_ready_metas', side_effect=down):
+            started = time.monotonic()
+            with pytest.raises(DatabaseError):
+                list(self.b.get_many(ids, timeout=0.3, interval=0.01))
+            assert time.monotonic() - started < 2
 
     def test_database_errors_are_retried(self):
         from celery.backends.database import DatabaseError

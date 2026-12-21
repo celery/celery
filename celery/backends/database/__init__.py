@@ -303,11 +303,22 @@ class DatabaseBackend(BaseBackend):
         """
         interval = 0.5 if interval is None else interval
         ids = set(task_ids)
+        for task_id in list(ids):
+            cached = self._cache.get(task_id)
+            if cached is not None and cached['status'] in READY_STATES:
+                ids.discard(task_id)
+                yield task_id, cached
         started = time.monotonic()
+        # with a timeout, retry a failing query only until it runs out
+        deadline = None
+        if timeout is not None and self.always_retry:
+            deadline = started + timeout
         iterations = 0
         while ids:
             ready = self._ensure_retryable(
-                self._get_ready_metas, ids, READY_STATES)
+                self._get_ready_metas, ids, READY_STATES, deadline=deadline,
+                max_retries=None if deadline is None else 0)
+            self._cache.update(ready)
             ids.difference_update(ready)
             for task_id, meta in ready.items():
                 if on_message is not None:
