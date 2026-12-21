@@ -190,6 +190,40 @@ def add_unlock_chord_task(app):
     return unlock_chord
 
 
+def _apply_mapped_item(task, args):
+    """Execute one map/starmap/chunks item through the task trace.
+
+    ``chunks`` fans out through ``celery.starmap``, which used to invoke
+    each item with ``task(*args)``.  That marks the request as
+    ``called_directly``, so :meth:`~celery.app.task.Task.retry` re-raises
+    the original exception instead of retrying (issue #6755).  Running
+    the item with :meth:`~celery.app.task.Task.apply` gives it a real
+    request context, so ``retry()`` and ``autoretry_for`` work.
+
+    ``throw=False`` is required so that eager ``Retry`` is returned to
+    :meth:`~celery.app.task.Task.apply` and retried, rather than raised
+    out of the tracer.  Failures are then propagated by
+    ``EagerResult.get()``.
+
+    ``Ignore`` and ``Reject`` are recorded on the eager result rather
+    than raised, and ``EagerResult.get()`` does not propagate them, so
+    they are re-raised to keep the previous map/starmap behaviour of
+    stopping the whole batch.
+    """
+    from celery import states
+    from celery.exceptions import Ignore, Reject
+
+    result = task.apply(args=args, throw=False)
+    if result.state in (states.IGNORED, states.REJECTED):
+        exc = result.result
+        if isinstance(exc, Exception):
+            raise exc
+        if result.state == states.IGNORED:
+            raise Ignore()
+        raise Reject()
+    return result.get(disable_sync_subtasks=False)
+
+
 @connect_on_app_finalize
 def add_map_task(app):
     from celery.canvas import signature
@@ -197,7 +231,7 @@ def add_map_task(app):
     @app.task(name='celery.map', shared=False, lazy=False)
     def xmap(task, it):
         task = signature(task, app=app).type
-        return [task(item) for item in it]
+        return [_apply_mapped_item(task, (item,)) for item in it]
     return xmap
 
 
@@ -208,7 +242,7 @@ def add_starmap_task(app):
     @app.task(name='celery.starmap', shared=False, lazy=False)
     def xstarmap(task, it):
         task = signature(task, app=app).type
-        return [task(*item) for item in it]
+        return [_apply_mapped_item(task, item) for item in it]
     return xstarmap
 
 
