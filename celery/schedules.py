@@ -428,6 +428,9 @@ class crontab(BaseSchedule):
     is '1-7,15-21' means every first and third Monday of every month
     present in ``month_of_year``.
 
+    Unlike :manpage:`crontab(5)`, when both ``day_of_month`` and
+    ``day_of_week`` are restricted, a day must match both fields.
+
     :exc:`ValueError` is raised if none of the days in ``day_of_month``
     occur in any month in ``month_of_year`` (e.g., the 30th of February).
     """
@@ -467,6 +470,10 @@ class crontab(BaseSchedule):
             │ │ │ ┌───────────── month (1–12)
             │ │ │ │ ┌───────────── day of the week (0–6) (Sunday to Saturday)
             * * * * *
+
+        As with the :class:`crontab` constructor, the day-of-month and
+        day-of-week fields are combined with AND: a day must match both fields
+        when both are restricted, unlike :manpage:`crontab(5)`.
         """
         minute, hour, day_of_month, month_of_year, day_of_week = crontab.split(" ")
         return cls(minute, hour, day_of_week, day_of_month, month_of_year)
