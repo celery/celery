@@ -212,7 +212,6 @@ class RPCBackend(base.Backend, AsyncBackendMixin):
         # the child must not inherit the parent's buffered final
         # states or cached metas.
         self._pending_messages.clear()
-        self._pending_messages.total = 0
         self._cache.clear()
         self.result_consumer._after_fork()
 
@@ -264,12 +263,7 @@ class RPCBackend(base.Backend, AsyncBackendMixin):
 
     def forget(self, task_id):
         self._out_of_band.pop(task_id, None)
-        try:
-            buf = self._pending_messages.pop(task_id)
-        except KeyError:
-            pass
-        else:
-            self._pending_messages.total -= len(buf)
+        self._pending_messages.pop(task_id, None)
         super().forget(task_id)
 
     def _forget(self, task_id):

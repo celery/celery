@@ -1,4 +1,5 @@
 import pickle
+import threading
 from collections.abc import Mapping
 from copy import copy
 from itertools import count
@@ -738,6 +739,77 @@ class test_BufferMap:
         b = BufferMap(10)
         with pytest.raises(b.Empty):
             b.take(1)
+
+    def test_pop_and_clear_update_total(self):
+        b = BufferMap(100)
+        b.extend('a', [1, 2, 3])
+        b.put('b', 4)
+        assert b.total == 4
+        b.pop('a')
+        assert b.total == 1
+        assert b.pop('missing', None) is None
+        b.clear()
+        assert b.total == 0
+
+    def test_concurrent_put_take_keeps_total_exact(self):
+        b = BufferMap(10_000, bufmaxsize=10_000)
+        per_thread = 1500
+        n_threads = 4
+        barrier = threading.Barrier(n_threads)
+        errors = []
+
+        def producer(tid):
+            try:
+                barrier.wait(timeout=5)
+                for i in range(per_thread):
+                    b.put('shared-key', (tid, i))
+            except Exception as exc:  # pragma: no cover
+                errors.append(exc)
+
+        threads = [threading.Thread(target=producer, args=(t,)) for t in range(n_threads)]
+        for th in threads:
+            th.start()
+        for th in threads:
+            th.join(timeout=10)
+
+        assert errors == []
+        assert len(b['shared-key']) == n_threads * per_thread
+        assert b.total == sum(len(buf) for buf in b.values())
+
+        # Concurrent puts and takes keep total synchronized with actual buffer lengths.
+        done_taking = 0
+        take_lock = threading.Lock()
+        barrier2 = threading.Barrier(n_threads)
+
+        def worker(idx):
+            nonlocal done_taking
+            try:
+                barrier2.wait(timeout=5)
+                if idx % 2 == 0:
+                    for i in range(500):
+                        b.put('shared-key', i)
+                else:
+                    taken = 0
+                    for _ in range(500):
+                        try:
+                            b.take('shared-key')
+                            taken += 1
+                        except b.Empty:
+                            pass
+                    with take_lock:
+                        done_taking += taken
+            except Exception as exc:  # pragma: no cover
+                errors.append(exc)
+
+        threads2 = [threading.Thread(target=worker, args=(i,)) for i in range(n_threads)]
+        for th in threads2:
+            th.start()
+        for th in threads2:
+            th.join(timeout=10)
+
+        assert errors == []
+        assert b.total == sum(len(buf) for buf in b.values())
+        assert b.total == n_threads * per_thread + 1000 - done_taking
 
     def test_repr(self):
         assert repr(Messagebuffer(10, [1, 2, 3]))
