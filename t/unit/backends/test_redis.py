@@ -228,7 +228,9 @@ class Redis(conftest.MockCallbacks):
         if script == CHORD_PART_RETURN_LUA:
             def chord_part_return(keys, args, client=None):
                 jkey, tkey, skey, dkey, gkey, ckey = keys
-                tid, value, ordered, score, expires, group_expires, claim_expires, claim_token = args
+                (tid, value, ordered, score, expires, group_expires,
+                 claim_expires, claim_token) = args[:8]
+                steal = args[8] if len(args) > 8 else 0
 
                 current_ckey = self.get(ckey)
                 if current_ckey == b'done':
@@ -255,11 +257,15 @@ class Redis(conftest.MockCallbacks):
                 size = self.get(skey)
                 claimed = 0
                 if size and readycount == int(size) + int(totaldiff or 0):
-                    if ckey not in self.keyspace or self.get(ckey) is None:
-                        token_bytes = (
-                            claim_token.encode() if isinstance(claim_token, str)
-                            else claim_token
-                        )
+                    token_bytes = (
+                        claim_token.encode() if isinstance(claim_token, str)
+                        else claim_token
+                    )
+                    current = self.get(ckey)
+                    if ckey not in self.keyspace or current is None:
+                        self.set(ckey, token_bytes, ex=claim_expires)
+                        claimed = 1
+                    elif steal and current != b'done':
                         self.set(ckey, token_bytes, ex=claim_expires)
                         claimed = 1
 
@@ -2923,6 +2929,39 @@ class test_RedisBackend_chords_simple(basetest_RedisBackend):
             self.b.on_chord_part_return(request, states.SUCCESS, 20)
             callback.delay.assert_called_once_with([10, 20])
 
+    def test_on_chord_part_return__recover_takes_over_lost_claim(self):
+        with self.chord_context(2) as (tasks, _, callback):
+            self.b.on_chord_part_return(tasks[0].request, states.SUCCESS, 10)
+            request = tasks[1].request
+            keys = [self.b.get_key_for_group(request.group, suffix)
+                    for suffix in ('.j', '.t', '.s', '.d', '', '.c')]
+            encoded = self.b.encode([1, request.id, states.SUCCESS,
+                                     self.b.encode_result(20, states.SUCCESS)])
+            # The last header was counted and claimed, then the child died
+            # before the body was sent.
+            self.b._chord_part_return_script(
+                keys=keys,
+                args=[request.id, encoded, 1, request.group_index, 0, 0, 30,
+                      'dead-child'],
+            )
+            callback.delay.assert_not_called()
+            self.b.on_chord_part_return(request, states.SUCCESS, 20)
+            callback.delay.assert_not_called()
+            self.b.on_chord_part_return(
+                request, states.SUCCESS, 20, recover=True,
+            )
+            callback.delay.assert_called_once_with([10, 20])
+
+    def test_on_chord_part_return__recover_after_done_does_not_dispatch_again(self):
+        with self.chord_context(2) as (tasks, _, callback):
+            self.b.on_chord_part_return(tasks[0].request, states.SUCCESS, 10)
+            self.b.on_chord_part_return(tasks[1].request, states.SUCCESS, 20)
+            callback.delay.assert_called_once_with([10, 20])
+            self.b.on_chord_part_return(
+                tasks[1].request, states.SUCCESS, 20, recover=True,
+            )
+            callback.delay.assert_called_once_with([10, 20])
+
     @pytest.mark.parametrize('ordered', (True, False))
     def test_on_chord_part_return__same_task_id_at_two_indexes(self, ordered):
         # A header that reuses one frozen signature has its task id twice
@@ -3280,6 +3319,28 @@ class test_RedisBackend_chord_part_script(basetest_RedisBackend):
                 assert self.b.client.exists(
                     self.b.get_key_for_group(tasks[0].request.group, suffix),
                 ) == 0
+
+    def test_on_chord_part_return__recover_takes_over_lost_claim(self):
+        with self.chord_context(2) as (tasks, _, callback):
+            self.b.on_chord_part_return(tasks[0].request, states.SUCCESS, 10)
+            request = tasks[1].request
+            keys = [self.b.get_key_for_group(request.group, suffix)
+                    for suffix in ('.j', '.t', '.s', '.d', '', '.c')]
+            encoded = self.b.encode([1, request.id, states.SUCCESS,
+                                     self.b.encode_result(20, states.SUCCESS)])
+            self.b._chord_part_return_script(
+                keys=keys,
+                args=[request.id, encoded, 1, request.group_index or '+inf',
+                      0, 0, 30, 'dead-child', 0],
+                client=self.b.client,
+            )
+            callback.delay.assert_not_called()
+            self.b.on_chord_part_return(request, states.SUCCESS, 20)
+            callback.delay.assert_not_called()
+            self.b.on_chord_part_return(
+                request, states.SUCCESS, 20, recover=True,
+            )
+            callback.delay.assert_called_once_with([10, 20])
 
     def test_on_chord_part_return__same_task_id_at_two_indexes(self):
         with self.chord_context(2) as (tasks, _, callback):

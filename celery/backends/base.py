@@ -1826,6 +1826,15 @@ class BaseKeyValueStoreBackend(Backend):
         # completed, as the restored group does without the size.
         size = request.chord.get("chord_size")
         sized = size is not None and self.implements_add
+        if kwargs.get('recover') and self.implements_add:
+            # The child claimed the chord and was lost before publishing
+            # the body. The done key is still set and the group is still
+            # stored, so drop the claim and complete the chord here.
+            done_key = self._get_key_for_chord_done(gid)
+            if self._chord_keys_exist([done_key])[0]:
+                if GroupResult.restore(gid, backend=self) is None:
+                    return
+                self.delete(done_key)
         if sized:
             if self._chord_keys_exist([self._get_key_for_chord_done(gid)])[0]:
                 return

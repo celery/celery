@@ -12,6 +12,10 @@ an overview of what's new in Celery 5.7.0.
 Unreleased
 ==========
 
+- A chord no longer stays ``PENDING`` when a pool process is lost after a
+  header task stored ``SUCCESS`` and before that header was counted. The
+  worker now runs the chord part return for that header, and can take over
+  a dispatch claim the lost process still held (#11038).
 - A worker no longer loses ``acks_late`` tasks during a short result backend
   outage. While a task runs, a pool process now retries storing its state
   (``STARTED``, the result or the failure) for up to 20 seconds, stopping a

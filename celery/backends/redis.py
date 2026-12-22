@@ -100,6 +100,7 @@ local tid, value, ordered, score = ARGV[1], ARGV[2], ARGV[3], ARGV[4]
 local expires, group_expires = tonumber(ARGV[5]), tonumber(ARGV[6])
 local claim_expires = tonumber(ARGV[7])
 local claim_token = ARGV[8]
+local steal = ARGV[9]
 
 -- Prevent late duplicates from recreating chord state after successful cleanup.
 local done_marker = redis.call('GET', ckey)
@@ -139,6 +140,14 @@ local claimed = 0
 if size and readycount == tonumber(size) + tonumber(totaldiff or 0) then
     if redis.call('SET', ckey, claim_token, 'NX', 'EX', claim_expires) then
         claimed = 1
+    elseif steal == '1' then
+        -- The pool child that held the claim is gone, and this recover
+        -- run is taking over dispatch of the chord body (#11038).
+        local current = redis.call('GET', ckey)
+        if current and current ~= 'done' then
+            redis.call('SET', ckey, claim_token, 'EX', claim_expires)
+            claimed = 1
+        end
     end
 end
 
@@ -1004,7 +1013,8 @@ class RedisBackend(BaseKeyValueStoreBackend, AsyncBackendMixin):
             keys=[jkey, tkey, skey, dkey, self.get_key_for_group(gid), ckey],
             args=[tid, encoded, 1 if self._chord_zset else 0, group_index,
                   self.chord_expires or 0, self._chord_result_expires,
-                  claim_expires, claim_token],
+                  claim_expires, claim_token,
+                  1 if kwargs.get('recover') else 0],
             client=client,
         )
 

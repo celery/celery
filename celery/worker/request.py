@@ -805,14 +805,28 @@ class Request:
             # chord header twice, and requeueing would run the task again.
             warn('Task %s[%s] succeeded before the worker was lost: %r',
                  self.name, self.id, exc)
-            if self.task.acks_late:
-                self.acknowledge()
-
-            # Emit the success event so Flower/events.State do not stay STARTED.
             # Reuse the metadata we just fetched instead of hitting the backend
             # again from the worker's main process (which can be slow during
             # an outage).
             result = success_meta.get('result')
+            if self.chord:
+                # The child stores SUCCESS in mark_as_done() and only then
+                # counts the chord header. If it is lost in between, acking
+                # here without the part return leaves the chord PENDING
+                # forever (#11038). Count it from this process before the
+                # ack: Redis records each header once, and the incr backends
+                # complete a chord once, so a part the child already counted
+                # is harmless. recover=True lets this process take over a
+                # dispatch claim the dead child still holds. This runs in
+                # the consumer and may join the header before acking; if it
+                # raises, a late-ack message stays unacked for redelivery.
+                self.task.backend.on_chord_part_return(
+                    self._context, states.SUCCESS, result, recover=True,
+                )
+            if self.task.acks_late:
+                self.acknowledge()
+
+            # Emit the success event so Flower/events.State do not stay STARTED.
             self.send_event(
                 'task-succeeded',
                 result=saferepr(result, self.task.resultrepr_maxsize),

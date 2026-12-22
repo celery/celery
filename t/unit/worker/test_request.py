@@ -1619,6 +1619,112 @@ class test_Request(RequestCase):
 
         req.task.backend.mark_as_failure.assert_called_once()
 
+    def _chord_header_request(self, task, task_id, group_id, chord_body,
+                              group_index=0, on_ack=None):
+        chord = dict(chord_body)
+        message = Mock()
+        message.headers = {
+            'id': task_id,
+            'task': task.name,
+            'group': group_id,
+            'group_index': group_index,
+        }
+        message.properties = {'correlation_id': task_id, 'reply_to': ''}
+        message.delivery_info = {'routing_key': 'celery'}
+        return Request(
+            message,
+            on_ack=on_ack or Mock(name='on_ack'),
+            on_reject=Mock(name='on_reject'),
+            eventer=Mock(name='eventer'),
+            app=self.app,
+            connection_errors=(socket.error,),
+            task=task,
+            decoded=True,
+            body=((), {}, {
+                'callbacks': None, 'errbacks': None, 'chain': None,
+                'chord': chord,
+            }),
+        )
+
+    def _worker_lost_einfo(self):
+        try:
+            raise WorkerLostError('Worker exited prematurely: signal 9 (SIGKILL)')
+        except WorkerLostError:
+            return ExceptionInfo(internal=True)
+
+    def test_on_failure_WorkerLostError_after_success_counts_chord_header(self):
+        req = self._chord_header_request(
+            self.add, 'chord-header-1', 'chord-group-1',
+            {'task': 'proj.body', 'args': (), 'kwargs': {}},
+        )
+        req.task.acks_late = True
+        req.task.backend = Mock()
+        req.task.backend._ensure_retryable.return_value = {
+            'status': states.SUCCESS, 'result': 42,
+        }
+        req.task.backend.as_uri.return_value = 'redis://localhost'
+
+        req.on_failure(self._worker_lost_einfo())
+
+        req.task.backend.on_chord_part_return.assert_called_once_with(
+            req._context, states.SUCCESS, 42, recover=True,
+        )
+        req.task.backend.mark_as_failure.assert_not_called()
+        req.on_ack.assert_called_once()
+        req.on_reject.assert_not_called()
+
+    def test_on_failure_WorkerLostError_after_success_without_chord_skips_part_return(self):
+        req = self.get_request(self.add.s(2, 2))
+        req.task.acks_late = True
+        req.task.backend = Mock()
+        req.task.backend._ensure_retryable.return_value = {
+            'status': states.SUCCESS, 'result': 4,
+        }
+        req.task.backend.as_uri.return_value = 'redis://localhost'
+
+        req.on_failure(self._worker_lost_einfo())
+
+        req.task.backend.on_chord_part_return.assert_not_called()
+        req.task.backend.mark_as_failure.assert_not_called()
+        req.on_ack.assert_called_once()
+
+    def test_on_failure_WorkerLostError_counts_chord_header_before_ack(self):
+        # If the part return ran after the ack, a failure there would leave
+        # the chord PENDING with nothing to redeliver the header.
+        calls = Mock()
+        req = self._chord_header_request(
+            self.add, 'chord-header-2', 'chord-group-2',
+            {'task': 'proj.body', 'args': (), 'kwargs': {}},
+            on_ack=calls.ack,
+        )
+        req.task.acks_late = True
+        req.task.backend = Mock()
+        req.task.backend._ensure_retryable.return_value = {
+            'status': states.SUCCESS, 'result': 42,
+        }
+        req.task.backend.as_uri.return_value = 'redis://localhost'
+        req.task.backend.on_chord_part_return = calls.part_return
+
+        req.on_failure(self._worker_lost_einfo())
+
+        assert [call[0] for call in calls.mock_calls] == ['part_return', 'ack']
+
+    def test_on_failure_WorkerLostError_chord_header_without_success_still_fails(self):
+        req = self._chord_header_request(
+            self.add, 'chord-header-3', 'chord-group-3',
+            {'task': 'proj.body', 'args': (), 'kwargs': {}},
+        )
+        req.task.backend = Mock()
+        req.task.backend._ensure_retryable.return_value = {
+            'status': states.PENDING, 'result': None,
+        }
+        req.task.backend.as_uri.return_value = 'redis://localhost'
+
+        req.on_failure(self._worker_lost_einfo())
+
+        req.task.backend.on_chord_part_return.assert_not_called()
+        req.task.backend.mark_as_failure.assert_called_once()
+
     def test_on_failure_acks_late_reject_on_worker_lost_enabled(self):
         try:
             raise WorkerLostError()
