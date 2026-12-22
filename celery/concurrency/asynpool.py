@@ -776,6 +776,20 @@ class AsynPool(_pool.Pool):
         def on_process_down(proc):
             """Called when a worker process exits."""
             if getattr(proc, 'dead', None):
+                # Queues may no longer be mapped to this process, in which
+                # case on_partial_read could not call destroy_queues.
+                for index in (fileno_to_outq, fileno_to_synq):
+                    for fd, owner in list(index.items()):
+                        if owner is proc:
+                            index.pop(fd, None)
+                for fd, owner in list(fileno_to_inq.items()):
+                    if owner is proc:
+                        fileno_to_inq.pop(fd, None)
+                        all_inqueues.discard(fd)
+                        busy_workers.discard(fd)
+                        self._active_writes.discard(fd)
+                self._untrack_child_process(proc, hub)
+                waiting_to_start.discard(proc)
                 return
             process_flush_queues(proc)
             _remove_from_index(
@@ -1453,6 +1467,13 @@ class AsynPool(_pool.Pool):
             self.on_inqueue_close(queues[0]._writer.fileno(), proc)
         except OSError:
             pass
+        # on_partial_read marks the process dead, so on_process_down skips
+        # its index cleanup. Use the cached fds even if a queue is closed,
+        # but leave entries belonging to a replacement process intact.
+        for fd, index in ((proc.outqR_fd, self._fileno_to_outq),
+                          (proc.synqW_fd, self._fileno_to_synq)):
+            if index.get(fd) is proc:
+                index.pop(fd, None)
         for queue in queues:
             if queue:
                 for sock in (queue._reader, queue._writer):
