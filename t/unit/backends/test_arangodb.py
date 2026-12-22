@@ -1,9 +1,11 @@
 """Tests for the ArangoDb."""
 import datetime
+import json
 from unittest.mock import MagicMock, Mock, patch, sentinel
 
 import pytest
 
+from celery import states
 from celery.app import backends
 from celery.backends import arangodb as module
 from celery.backends.arangodb import ArangoDbBackend
@@ -231,8 +233,11 @@ class test_ArangoDbBackend:
         self.backend.cleanup()
         self.backend.db.AQLQuery.assert_called_once_with(
             """
+            LET checkpoint = DATE_TIMESTAMP(@checkpoint)
             FOR record IN @@collection
-                FILTER record.task.date_done < @checkpoint
+                LET task = IS_STRING(record.task) ? JSON_PARSE(record.task) : record.task
+                FILTER IS_OBJECT(task) AND IS_DATESTRING(task.date_done)
+                FILTER DATE_TIMESTAMP(task.date_done) < checkpoint
                 REMOVE record IN @@collection
             """,
             bindVars={
@@ -240,3 +245,22 @@ class test_ArangoDbBackend:
                 "checkpoint": expected_checkpoint,
             },
         )
+
+    def test_store_result_encodes_task_as_json_string(self):
+        self.backend._connection = MagicMock(spec=["__getitem__"])
+        self.backend.get = Mock(return_value=None)
+
+        self.backend.store_result('task-done', 42, states.SUCCESS)
+        done_call = self.backend.db.AQLQuery.call_args
+        done_payload = done_call.kwargs['bindVars']['value']
+        assert isinstance(done_payload, str)
+        done_meta = json.loads(done_payload)
+        assert done_meta['status'] == states.SUCCESS
+        assert isinstance(done_meta['date_done'], str)
+
+        self.backend.db.AQLQuery.reset_mock()
+        self.backend.store_result('task-started', None, states.STARTED)
+        started_call = self.backend.db.AQLQuery.call_args
+        started_payload = started_call.kwargs['bindVars']['value']
+        assert isinstance(started_payload, str)
+        assert json.loads(started_payload)['date_done'] is None
