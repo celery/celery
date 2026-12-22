@@ -46,6 +46,7 @@ class FilesystemBackend(KeyValueStoreBackend):
             path = path[1:]
 
         # We need the path and separator as bytes objects
+        self.encoding = encoding
         self.path = path.encode(encoding)
         self.sep = sep.encode(encoding)
 
@@ -77,7 +78,25 @@ class FilesystemBackend(KeyValueStoreBackend):
             raise ImproperlyConfigured(E_PATH_INVALID)
 
     def _filename(self, key):
-        return self.sep.join((self.path, key))
+        if isinstance(key, str):
+            key_bytes = key.encode(self.encoding)
+        else:
+            key_bytes = bytes(key) if isinstance(key, (bytearray, memoryview)) else ensure_bytes(key)
+        if not key_bytes or b'\x00' in key_bytes or key_bytes in (b'.', b'..'):
+            raise ValueError(f'Invalid filesystem backend key: {key!r}')
+        disallowed_seps = {b'/', b'\\', self.sep}
+        for sep in (os.sep, os.altsep):
+            if sep:
+                disallowed_seps.add(sep.encode(self.encoding))
+        if any(sep in key_bytes for sep in disallowed_seps):
+            raise ValueError(f'Invalid filesystem backend key: {key!r}')
+        if os.path.splitdrive(key_bytes)[0]:
+            raise ValueError(f'Invalid filesystem backend key: {key!r}')
+        base_dir = os.path.realpath(self.path)
+        candidate = os.path.realpath(self.sep.join((self.path, key_bytes)))
+        if os.path.commonpath([base_dir, candidate]) != base_dir or candidate == base_dir:
+            raise ValueError(f'Invalid filesystem backend key: {key!r}')
+        return candidate
 
     def get(self, key):
         try:

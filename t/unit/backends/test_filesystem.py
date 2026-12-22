@@ -212,3 +212,55 @@ class test_FilesystemBackend:
         filenames = set(os.listdir(tb.path))
         assert tb.get_key_for_task(fresh) in filenames
         assert tb.get_key_for_task(old) not in filenames
+
+
+class test_FilesystemBackendPathTraversal:
+
+    def setup_method(self):
+        self.directory = tempfile.mkdtemp()
+        self.url = 'file://' + self.directory
+
+    @pytest.mark.parametrize('malicious_key', [
+        b'',
+        b'.',
+        b'..',
+        b'../escape',
+        b'..\\escape',
+        b'a/b',
+        b'a\\b',
+        b'celery-task-meta-/../../../tmp/traversal_proof',
+        b'/abs/path',
+        b'key\x00null',
+        '../str_escape',
+    ])
+    def test_rejects_traversal_keys(self, malicious_key):
+        tb = FilesystemBackend(app=self.app, url=self.url)
+        with pytest.raises(ValueError, match='Invalid filesystem backend key'):
+            tb.get(malicious_key)
+        with pytest.raises(ValueError, match='Invalid filesystem backend key'):
+            tb.set(malicious_key, b'payload')
+        with pytest.raises(ValueError, match='Invalid filesystem backend key'):
+            tb.delete(malicious_key)
+
+    def test_task_id_traversal_rejected_before_writing_outside_base(self):
+        tb = FilesystemBackend(app=self.app, url=self.url)
+        os.makedirs(os.path.join(self.directory, 'celery-task-meta-'), exist_ok=True)
+        outside = os.path.join(os.path.dirname(self.directory), 'outside_pwn.txt')
+        if os.path.exists(outside):
+            os.remove(outside)
+
+        with pytest.raises(ValueError, match='Invalid filesystem backend key'):
+            tb.mark_as_done('../outside_pwn.txt', {'pwn': True})
+        assert not os.path.exists(outside)
+
+    @t.skip.if_win32
+    def test_rejects_symlink_escape_outside_base_dir(self):
+        tb = FilesystemBackend(app=self.app, url=self.url)
+        outside_dir = tempfile.mkdtemp()
+        outside_file = os.path.join(outside_dir, 'secret.txt')
+        link_path = os.path.join(self.directory, 'symlink-key')
+        os.symlink(outside_file, link_path)
+
+        with pytest.raises(ValueError, match='Invalid filesystem backend key'):
+            tb.set(b'symlink-key', b'pwn')
+        assert not os.path.exists(outside_file)
