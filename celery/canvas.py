@@ -2955,12 +2955,21 @@ def maybe_signature(d, app=None, clone=False):
     if d is not None:
         if isinstance(d, abstract.CallableSignature):
             if clone:
-                d = d.clone()
+                if app is not None and d._app is not app:
+                    orig, orig_app = d, d._app
+                    orig._app = app
+                    try:
+                        d = orig.clone()
+                    finally:
+                        orig._app = orig_app
+                else:
+                    d = d.clone()
+            elif app is not None:
+                d._app = app
         elif isinstance(d, dict):
-            d = signature(d)
-
-        if app is not None:
-            d._app = app
+            d = signature(d, app=app)
+            if app is not None:
+                d._app = app
     return d
 
 

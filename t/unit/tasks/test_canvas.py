@@ -4106,6 +4106,21 @@ class test_maybe_signature(CanvasCase):
         s = self.add.s()
         assert maybe_signature(s, app=self.app) is s
 
+    def test_clone_binds_app_before_cloning_nested_chords(self):
+        inner = chord([self.add.s(1, 2)], self.add.s(3, 4), app=None)
+        outer = chord([self.add.s(0, 1)], inner, app=None)
+        outer._app = None
+        outer.body._app = None
+        outer.body.body._app = None
+
+        cloned = maybe_signature(outer, app=self.app, clone=True)
+
+        assert cloned is not outer
+        assert cloned._app is self.app
+        assert cloned.body._app is self.app
+        assert cloned.body.body._app is self.app
+        assert outer._app is None
+
     def test_group_unroll_clones_signatures_without_redundant_dict_clone(self):
         sig = self.add.s(1, 2)
         dict_task = dict(self.add.s(3, 4))
