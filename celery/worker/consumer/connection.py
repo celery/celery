@@ -45,6 +45,17 @@ class Connection(bootsteps.StartStopStep):
         if c.connection:
             params = c.connection.info()
             params.pop('password', None)  # don't send password.
+            hostname = params.get('hostname')
+            if isinstance(hostname, str) and '://' in hostname:
+                # Transports that parse the URL themselves (MongoDB,
+                # SQLAlchemy...) keep the whole broker URL as the hostname,
+                # password included: mask it like the startup banner does.
+                try:
+                    params['hostname'] = c.connection.as_uri()
+                except Exception:  # pylint: disable=broad-except
+                    # Never let a URL the sanitizer can't parse leak, or
+                    # break the reply.
+                    params['hostname'] = hostname.split('://', 1)[0] + '://**'
             alternates = params.get('alternates')
             if isinstance(alternates, str):
                 params['alternates'] = maybe_sanitize_url(alternates)
