@@ -976,6 +976,14 @@ class Task:
             throw (bool): Re-raise task exceptions.
                 Defaults to the :setting:`task_eager_propagates` setting.
 
+                .. versionchanged:: 5.8
+
+                    When ``throw`` is true, a failing task now runs its
+                    failure handlers (``on_failure``, the ``task_failure``
+                    signal, ``after_return`` with the ``FAILURE`` state,
+                    and ``link_error`` errbacks) before the exception is
+                    re-raised to the caller.
+
         Returns:
             celery.result.EagerResult: pre-evaluated result.
         """
