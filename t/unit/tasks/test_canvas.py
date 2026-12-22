@@ -4106,6 +4106,46 @@ class test_maybe_signature(CanvasCase):
         s = self.add.s()
         assert maybe_signature(s, app=self.app) is s
 
+    def test_group_unroll_clones_signatures_without_redundant_dict_clone(self):
+        sig = self.add.s(1, 2)
+        dict_task = dict(self.add.s(3, 4))
+        g = group([sig, dict_task], app=self.app)
+
+        with patch.object(
+            Signature, 'clone', autospec=True, wraps=Signature.clone
+        ) as clone_spy:
+            unrolled = list(g._unroll_tasks(g.tasks))
+
+        assert len(unrolled) == 2
+        assert unrolled[0] == sig
+        assert unrolled[0] is not sig
+        assert isinstance(unrolled[1], Signature)
+        assert unrolled[1] == self.add.s(3, 4)
+        # Only the Signature instance should be cloned; the dict was already
+        # deserialized into a fresh Signature.
+        assert clone_spy.call_count == 1
+        assert clone_spy.call_args[0][0] is sig
+
+    def test_group_freeze_unroll_clones_signatures_without_redundant_dict_clone(self):
+        sig = self.add.s(1, 2)
+        dict_task = dict(self.add.s(3, 4))
+        g = group([sig, dict_task], app=self.app)
+
+        new_tasks = []
+        with patch.object(
+            Signature, 'clone', autospec=True, wraps=Signature.clone
+        ) as clone_spy:
+            results = list(g._freeze_unroll(new_tasks, 'gid', None, 'rid', None))
+
+        assert len(results) == 2
+        assert len(new_tasks) == 2
+        assert new_tasks[0] is not sig
+        assert new_tasks[1].task == self.add.name
+        assert new_tasks[1].args == (3, 4)
+        assert new_tasks[1].options['group_id'] == 'gid'
+        assert clone_spy.call_count == 1
+        assert clone_spy.call_args[0][0] is sig
+
 
 class test_merge_dictionaries(CanvasCase):
 
