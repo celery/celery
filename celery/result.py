@@ -200,11 +200,16 @@ class AsyncResult(ResultBase):
            Please read :ref:`task-synchronous-subtasks`.
 
         Warning:
-           Backends use resources to store and transmit results. To ensure
-           that resources are released, you must eventually call
-           :meth:`~@AsyncResult.get` or :meth:`~@AsyncResult.forget` on
-           EVERY :class:`~@AsyncResult` instance returned after calling
-           a task.
+           On backends such as Redis and SQLAlchemy, :meth:`~@AsyncResult.get`
+           reads the stored result and leaves it in the backend. Use
+           :meth:`~@AsyncResult.forget` to delete it when you no longer need
+           it, or let it expire according to the backend's retention policy
+           (see :setting:`result_expires`).
+
+           The RPC backend sends results as messages. With the default
+           ``no_ack=True``, :meth:`~@AsyncResult.get` consumes the reply.
+           :meth:`~@AsyncResult.forget` clears local result state and leaves
+           unread replies in the broker's queue.
 
         Arguments:
             timeout (float): How long to wait, in seconds, before the
