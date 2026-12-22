@@ -181,9 +181,12 @@ def revoke_by_stamped_headers(state, headers, terminate=False, signal=None, **kw
     if isinstance(headers, list):
         headers = {h.split('=')[0]: h.split('=')[1] for h in headers}
 
-    for header, stamps in headers.items():
-        updated_stamps = maybe_list(worker_state.revoked_stamps.get(header) or []) + list(maybe_list(stamps))
-        worker_state.revoked_stamps[header] = updated_stamps
+    with worker_state.revoked_stamps_lock:
+        for header, stamps in headers.items():
+            existing = maybe_list(worker_state.revoked_stamps.get(header) or [])
+            worker_state.revoked_stamps[header] = (
+                list(existing) + list(maybe_list(stamps))
+            )
 
     if not terminate:
         return ok(f'headers {headers} flagged as revoked, but not terminated')
