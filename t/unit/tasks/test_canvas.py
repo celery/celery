@@ -1097,6 +1097,21 @@ class test_chain(CanvasCase):
         tasks, _ = c.prepare_steps((), {}, c.tasks, last_task_id=last_task.id)
         assert c.id == last_task.id
 
+    def test_unfrozen_chain_gets_new_id_on_each_apply_async(self):
+        workflow = chain(self.add.s(1, 2), self.add.s(3))
+        single = chain(self.add.s(1, 2))
+        for wf in (workflow, single):
+            first = wf.apply_async()
+            second = wf.apply_async()
+            assert wf.id is None
+            assert 'task_id' not in wf.options
+            assert first.id != second.id
+
+        frozen_workflow = chain(self.add.s(1, 2), self.add.s(3))
+        frozen_res = frozen_workflow.freeze()
+        assert frozen_workflow.apply_async().id == frozen_res.id
+        assert frozen_workflow.apply_async().id == frozen_res.id
+
     def test_group_to_chord(self):
         c = (
             self.add.s(5) |
