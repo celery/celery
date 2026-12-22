@@ -757,6 +757,49 @@ class test_ElasticsearchBackend:
                 timeout=x.es_timeout,
             )
 
+    @pytest.mark.parametrize('host,url', [
+        ('[::1]', 'http://[::1]:9200'),
+        ('[2001:db8::1]', 'http://[2001:db8::1]:9200'),
+        ('127.0.0.1', 'http://127.0.0.1:9200'),
+        ('localhost', 'http://localhost:9200'),
+    ])
+    @patch('elasticsearch.Elasticsearch')
+    def test_get_server_host_brackets(self, mock_es_client, host, url):
+        backend_url = f'elasticsearch://{host}:9200/index/doc_type'
+        with self.Celery(backend=backend_url) as app:
+            x = app.backend
+            if ']' in host:
+                # Kombu strips the brackets from IPv6 hosts.
+                assert x.host == host[1:-1]
+            x._get_server()
+            mock_es_client.assert_called_once_with(
+                url,
+                http_auth=None,
+                max_retries=x.es_max_retries,
+                retry_on_timeout=x.es_retry_on_timeout,
+                timeout=x.es_timeout,
+            )
+
+    @patch('elasticsearch.Elasticsearch')
+    def test_get_server_ipv6_with_auth(self, mock_es_client):
+        url = 'elasticsearch+https://fake_user:fake_pass@[::1]:9200/index/doc_type'
+        with self.Celery(backend=url) as app:
+            x = app.backend
+
+            assert x.username == 'fake_user'
+            assert x.password == 'fake_pass'
+            assert x.scheme == 'https'
+            assert x.host == '::1'
+
+            x._get_server()
+            mock_es_client.assert_called_once_with(
+                'https://[::1]:9200',
+                http_auth=('fake_user', 'fake_pass'),
+                max_retries=x.es_max_retries,
+                retry_on_timeout=x.es_retry_on_timeout,
+                timeout=x.es_timeout,
+            )
+
     def test_index(self):
         x = ElasticsearchBackend(app=self.app)
         x._server = Mock()

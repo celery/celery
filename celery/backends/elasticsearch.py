@@ -1,4 +1,5 @@
 """Elasticsearch result store backend."""
+import ipaddress
 from datetime import datetime, timezone
 
 from kombu.utils.encoding import bytes_to_str
@@ -276,8 +277,14 @@ class ElasticsearchBackend(KeyValueStoreBackend):
         http_auth = None
         if self.username and self.password:
             http_auth = (self.username, self.password)
+        host = self.host
+        try:
+            if ipaddress.ip_address(host).version == 6:
+                host = f'[{host}]'
+        except ValueError:
+            pass
         return elasticsearch.Elasticsearch(
-            f'{self.scheme}://{self.host}:{self.port}',
+            f'{self.scheme}://{host}:{self.port}',
             retry_on_timeout=self.es_retry_on_timeout,
             max_retries=self.es_max_retries,
             timeout=self.es_timeout,
