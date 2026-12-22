@@ -1217,6 +1217,13 @@ Example:
 
     override_backends = {"db": "custom_module.backend.class"}
 
+.. versionchanged:: 5.7.1
+
+    The setting is now read from ``app.conf``, so it also works when set
+    with a namespace (for example ``CELERY_OVERRIDE_BACKENDS`` with
+    ``app.config_from_object('django.conf:settings', namespace='CELERY')``),
+    with ``app.conf.update()``, or as an argument to ``Celery()``.
+
 .. _conf-database-result-backend:
 
 Database backend settings
