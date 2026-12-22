@@ -17,11 +17,19 @@ ALIASES = {
 }
 
 try:
-    import concurrent.futures  # noqa
+    import concurrent.futures
 except ImportError:
     pass
 else:
     ALIASES['threads'] = 'celery.concurrency.thread:TaskPool'
+
+try:
+    import concurrent.interpreters  # noqa
+except ImportError:
+    pass
+else:
+    ALIASES['subinterpreter'] = 'celery.concurrency.subinterpreter:TaskPool'
+
 #
 # Allow for an out-of-tree worker pool implementation. This is used as follows:
 #
