@@ -1,3 +1,4 @@
+import logging
 import pickle
 from unittest.mock import ANY, Mock, PropertyMock, patch
 from uuid import uuid4
@@ -341,6 +342,34 @@ class test_trace(TraceCase):
 
         self.trace(add_with_after_return, (2, 2), {})
         add_with_after_return.after_return.assert_called()
+
+    @pytest.mark.parametrize('wrapper,args,kwargs,shadow,expected', [
+        ('celery.map', ('celery.accumulate', [1]), {}, None, 'celery.accumulate.map'),
+        ('celery.starmap', (), {'task': {'task': 'celery.accumulate'}, 'it': [(1,)]},
+         None, 'celery.accumulate.starmap'),
+        ('celery.map', ('celery.accumulate', [1]), {}, 'batch', 'batch'),
+    ])
+    def test_mapped_task_success_log(self, wrapper, args, kwargs, shadow, expected, caplog):
+        caplog.set_level(logging.INFO, logger='celery.app.trace')
+        _, info, _ = self.trace(self.app.tasks[wrapper], args, kwargs, request={'shadow': shadow})
+        assert info is None
+        assert any(msg.startswith(f'Task {expected}[id-1] succeeded') for msg in caplog.messages)
+
+    def test_mapped_task_failure_log(self, caplog):
+        _, info, _ = self.trace(self.app.tasks['celery.starmap'], (),
+                                {'task': self.raises.name, 'it': [(ValueError('oops'),)]},
+                                request={'id': 'id-1'})
+        assert info.state == states.FAILURE
+        assert any(msg.startswith(f'Task {self.raises.name}.starmap[id-1] raised')
+                   for msg in caplog.messages)
+
+    def test_mapped_task_name_from_task_object(self):
+        request = Context(kwargs={'task': self.add})
+        assert get_task_name(request, 'celery.starmap') == f'{self.add.name}.starmap'
+
+    @pytest.mark.parametrize('args,kwargs', [(None, None), ((), {}), ((), {'task': {}}), ((None,), {})])
+    def test_missing_mapped_task_name(self, args, kwargs):
+        assert get_task_name(Context(args=args, kwargs=kwargs), 'celery.map') == 'celery.map'
 
     def test_with_prerun_receivers(self):
         on_prerun = Mock()

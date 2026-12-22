@@ -161,10 +161,28 @@ def get_log_policy(task, einfo, exc):
 
 
 def get_task_name(request, default):
-    """Use 'shadow' in request for the task name if applicable."""
-    # request.shadow could be None or an empty string.
-    # If so, we should use default.
-    return getattr(request, 'shadow', None) or default
+    """Return the task name to use in worker log messages."""
+    return getattr(request, 'shadow', None) or _mapped_task_log_name(request, default)
+
+
+def _mapped_task_log_name(request, default):
+    if default not in ('celery.map', 'celery.starmap'):
+        return default
+    args = getattr(request, 'args', None)
+    kwargs = getattr(request, 'kwargs', None)
+    if isinstance(args, (list, tuple)) and args:
+        task = args[0]
+    elif isinstance(kwargs, dict):
+        task = kwargs.get('task')
+    else:
+        return default
+    if isinstance(task, dict):
+        task = task.get('task')
+    elif isinstance(task, BaseTask):
+        task = task.name
+    if isinstance(task, str) and task:
+        return f"{task}.{default.removeprefix('celery.')}"
+    return default
 
 
 class TraceInfo:
