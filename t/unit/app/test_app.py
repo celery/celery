@@ -2540,14 +2540,19 @@ class test_App:
 
     def test_thread_backend(self):
         # Test that app.backend returns the new backend for each thread
-        main_backend = self.app.backend
+        # for a backend that is not thread-safe.  The in-memory cache
+        # backend used by the fixture app is thread-safe by default
+        # now, so turn that off for this test.
         from concurrent.futures import ThreadPoolExecutor
-        with ThreadPoolExecutor(max_workers=1) as executor:
-            future = executor.submit(lambda: self.app.backend)
-        thread_backend = future.result()
-        assert isinstance(main_backend, Backend)
-        assert isinstance(thread_backend, Backend)
-        assert main_backend is not thread_backend
+        with self.Celery(backend='cache+memory://') as app:
+            app.conf.update(result_backend_thread_safe=False)
+            main_backend = app.backend
+            with ThreadPoolExecutor(max_workers=1) as executor:
+                future = executor.submit(lambda: app.backend)
+            thread_backend = future.result()
+            assert isinstance(main_backend, Backend)
+            assert isinstance(thread_backend, Backend)
+            assert main_backend is not thread_backend
 
     def test_thread_oid_is_local(self):
         # Test that thread_oid is local to thread.
@@ -2593,6 +2598,81 @@ class test_App:
             assert isinstance(main_backend, Backend)
             assert isinstance(thread_backend, Backend)
             assert main_backend is thread_backend
+
+    def test_backend_thread_safe_defaults(self):
+        # Backends whose client serves operations from a shared pool
+        # are thread-safe by default, so greenlet pools build one
+        # backend instead of one per greenlet (#7960).  An explicit
+        # result_backend_thread_safe setting always wins.
+        with self.Celery(backend='cache+memory://') as app:
+            assert app.backend.thread_safe
+
+        with self.Celery(backend='cache+memory://') as app:
+            app.conf.update(result_backend_thread_safe=False)
+            assert not app.backend.thread_safe
+
+        pytest.importorskip('redis')
+        with self.Celery(backend='redis://localhost/0') as app:
+            assert app.backend.thread_safe
+
+        pytest.importorskip('sqlalchemy')
+        with self.Celery(backend='db+sqlite://') as app:
+            assert app.backend.thread_safe
+
+    _GREENLET_POOLS = {
+        'gevent': dict(
+            patch='from gevent import monkey; monkey.patch_all(); import gevent',
+            spawn='gevent.spawn', join='gevent.joinall(jobs)'),
+        'eventlet': dict(
+            patch='import eventlet; eventlet.monkey_patch()',
+            spawn='eventlet.spawn', join='[j.wait() for j in jobs]'),
+    }
+
+    _GREENLET_SCRIPT = """
+{patch}
+from celery import Celery
+app = Celery(set_as_current=False, backend='cache+memory://')
+app.conf.update({config})
+built = []
+orig = app._get_backend
+app._get_backend = lambda: (built.append(1), orig())[1]
+seen = []
+jobs = [{spawn}(lambda: seen.append((app.backend, app.thread_oid))) for _ in range(20)]
+{join}
+assert len(seen) == 20, seen
+print(len(built), len({{id(b) for b, _ in seen}}), len({{o for _, o in seen}}))
+"""
+
+    def _run_greenlet_script(self, pool, config):
+        import subprocess
+        import sys
+        script = self._GREENLET_SCRIPT.format(
+            config=config, **self._GREENLET_POOLS[pool])
+        out = subprocess.run(
+            [sys.executable, '-c', script],
+            capture_output=True, text=True, timeout=120,
+        )
+        assert out.returncode == 0, out.stderr
+        return out.stdout.split()
+
+    @pytest.mark.parametrize('pool', ['gevent', 'eventlet'])
+    def test_backend_shared_across_real_greenlets(self, pool):
+        # The monkey patching has to happen in a child process.  The
+        # in-memory cache backend is thread-safe, so 20 greenlets
+        # build one backend between them, while thread_oid stays
+        # per-greenlet (the RPC backend names its reply queue by it).
+        pytest.importorskip(pool)
+        assert self._run_greenlet_script(pool, '') == ['1', '1', '20']
+
+    @pytest.mark.parametrize('pool', ['gevent', 'eventlet'])
+    def test_backend_not_shared_when_thread_safe_disabled(self, pool):
+        # With thread safety turned off, every greenlet must get its
+        # own backend again, like on the memcached and RPC backends
+        # whose clients cannot be shared between greenlets.
+        pytest.importorskip(pool)
+        result = self._run_greenlet_script(
+            pool, 'result_backend_thread_safe=False')
+        assert result == ['20', '20', '20']
 
     def test_send_task_expire_as_string(self):
         try:
