@@ -673,6 +673,31 @@ class test_ResultSet:
             third.assert_called_once()
         first.assert_called_once()
 
+    def test_barrier_counts_results_ready_when_the_set_is_built(self):
+        # Issue #11196: a member that is ready while the set is built (e.g.
+        # resolved from the result consumer's buffer) must count towards the
+        # barrier, and the set is ready once the remaining members are.
+        ready, pending = self.app.AsyncResult(uuid()), self.app.AsyncResult(uuid())
+        ready.on_ready(ready)
+        callback = Mock(name='callback')
+        with patch.object(type(self.app.backend), 'is_async', True):
+            x = self.app.ResultSet([ready])
+            x.then(callback)
+            callback.assert_called_once()
+
+            callback.reset_mock()
+            x = self.app.ResultSet([ready, pending])
+            x.then(callback)
+            callback.assert_not_called()
+            pending.on_ready(pending)
+            callback.assert_called_once()
+
+    def test_empty_set_waits_for_results_added_later(self):
+        x = self.app.ResultSet([])
+        assert not x._on_full.p.ready
+        x.add(self.app.AsyncResult(uuid()))
+        assert not x._on_full.p.ready
+
     def test_iter_native_finalizes_barrier_when_built_via_add(self):
         x = self.app.ResultSet([])
         for _ in range(3):
