@@ -61,6 +61,7 @@ class Timer(threading.Thread):
         self.__is_stopped = threading.Event()
         self.mutex = threading.Lock()
         self.not_empty = threading.Condition(self.mutex)
+        self._start_lock = threading.Lock()
         self.daemon = True
         self.name = f'Timer-{next(self._timer_count)}'
 
@@ -109,9 +110,11 @@ class Timer(threading.Thread):
 
     def ensure_started(self) -> None:
         if not self.running and not self.is_alive():
-            if self.on_start:
-                self.on_start(self)
-            self.start()
+            with self._start_lock:
+                if not self.running and not self.is_alive():
+                    if self.on_start:
+                        self.on_start(self)
+                    self.start()
 
     def _do_enter(self, meth: str, *args: Any, **kwargs: Any) -> Entry:
         self.ensure_started()

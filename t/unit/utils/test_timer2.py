@@ -1,4 +1,5 @@
 import sys
+import threading
 import time
 from unittest.mock import Mock, call, patch
 
@@ -124,3 +125,36 @@ class test_Timer:
         tref = Mock()
         t.cancel(tref)
         tref.cancel.assert_called_with()
+
+    def test_ensure_started_concurrent_starts_once(self):
+        t = timer2.Timer()
+        barrier = threading.Barrier(2)
+        starts = 0
+        start_lock = threading.Lock()
+
+        def record_start(_timer):
+            nonlocal starts
+            with start_lock:
+                starts += 1
+
+        t.on_start = record_start
+        errors = []
+
+        def worker():
+            try:
+                barrier.wait(timeout=2)
+                t.ensure_started()
+            except Exception as exc:  # pragma: no cover - regression assertion
+                errors.append(exc)
+
+        threads = [threading.Thread(target=worker) for _ in range(2)]
+        try:
+            for th in threads:
+                th.start()
+            for th in threads:
+                th.join(timeout=2)
+            assert errors == []
+            assert starts == 1
+            assert t.is_alive()
+        finally:
+            t.stop()
