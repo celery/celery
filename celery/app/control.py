@@ -153,6 +153,9 @@ class Inspect:
     def scheduled(self, safe=None):
         """Return list of scheduled tasks with details.
 
+        Arguments:
+            safe (Boolean): Set to True to disable deserialization.
+
         Returns:
             Dict: Dictionary ``{HOSTNAME: [TASK_SCHEDULED_INFO,...]}``.
 
@@ -165,10 +168,13 @@ class Inspect:
         See Also:
             For more details about ``TASK_INFO``  see :func:`query_task` return value.
         """
-        return self._request('scheduled')
+        return self._request('scheduled', safe=safe)
 
     def reserved(self, safe=None):
         """Return list of currently reserved tasks, not including scheduled/active.
+
+        Arguments:
+            safe (Boolean): Set to True to disable deserialization.
 
         Returns:
             Dict: Dictionary ``{HOSTNAME: [TASK_INFO,...]}``.
@@ -176,7 +182,7 @@ class Inspect:
         See Also:
             For ``TASK_INFO`` details see :func:`query_task` return value.
         """
-        return self._request('reserved')
+        return self._request('reserved', safe=safe)
 
     def stats(self):
         """Return statistics of worker.
