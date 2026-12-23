@@ -16,7 +16,6 @@ from billiard.exceptions import RestartFreqExceeded
 from kombu.asynchronous.semaphore import DummyLock
 from kombu.common import ignore_errors
 from kombu.exceptions import ContentDisallowed, DecodeError
-from kombu.utils.compat import _detect_environment
 from kombu.utils.encoding import safe_repr
 from kombu.utils.limits import TokenBucket
 from vine import ppartial, promise
@@ -30,7 +29,7 @@ from celery.utils.log import get_logger
 from celery.utils.nodenames import gethostname
 from celery.utils.objects import Bunch
 from celery.utils.text import truncate
-from celery.utils.threads import bound_open_broker_sockets
+from celery.utils.threads import COLLECT_SOCKET_TIMEOUT, bound_open_broker_sockets
 from celery.utils.time import humanize_seconds, rate
 from celery.worker import loops
 from celery.worker.state import (active_requests, maybe_shutdown, requests, reserved_requests, scheduled_requests,
@@ -62,11 +61,6 @@ consumer: Cannot connect to %s: %s.
 CONNECTION_FAILOVER = """\
 Will retry using next failover.\
 """
-
-#: Timeout (seconds) passed to ``connection.collect()`` when cleaning up
-#: a broken broker connection.  Prevents the cleanup path from blocking
-#: indefinitely on a dead socket (see :issue:`9705`).
-COLLECT_SOCKET_TIMEOUT = 5.0
 
 UNKNOWN_FORMAT = """\
 Received and deleted unknown message.  Wrong destination?!?
@@ -254,12 +248,6 @@ class Consumer:
 
         if not hasattr(self, 'loop'):
             self.loop = loops.asynloop if hub else loops.synloop
-
-        if _detect_environment() == 'gevent':
-            # there's a gevent bug that causes timeouts to not be reset,
-            # so if the connection timeout is exceeded once, it can NEVER
-            # connect again.
-            self.app.conf.broker_connection_timeout = None
 
         self._pending_operations = deque()
 

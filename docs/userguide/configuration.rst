@@ -3571,8 +3571,7 @@ previous behavior of blocking without a timeout is preserved.
 Default: 4.0.
 
 The default timeout in seconds before we give up establishing a connection
-to the AMQP server. This setting is disabled when using
-gevent.
+to the AMQP server.
 
 .. note::
 
