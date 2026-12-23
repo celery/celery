@@ -308,6 +308,7 @@ NAMESPACES = Namespace(
             type='dict', old={'celery_task_publish_retry_policy'},
         ),
         payload_offload_threshold=Option(None, type='int'),
+        payload_delete_on_completion=Option(False, type='bool'),
         payload_store=Option('backend', type='string'),
         payload_store_expires=Option(None, type='float'),
         queues=Option(type='dict'),

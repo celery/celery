@@ -485,9 +485,9 @@ callbacks, errbacks, chains and chords stay in the message.
 The ``argsrepr`` and ``kwargsrepr`` headers are still computed from the real
 arguments, so events and monitoring tools show them as before.
 
-A payload is deleted once the task succeeds or fails. When the task is
-retried, rejected or ignored, it's kept until it expires
-(:setting:`task_payload_store_expires`).
+A payload is kept until it expires (:setting:`task_payload_store_expires`),
+because a broker can deliver the same message more than once. See
+:setting:`task_payload_delete_on_completion` to delete it earlier.
 
 It can also be set for a task with the ``payload_offload_threshold`` task
 attribute, or for a single call with
@@ -503,6 +503,26 @@ worker refuses it if that isn't in :setting:`accept_content`. If the payload
 has expired or was deleted, the task fails with
 :exc:`~celery.exceptions.PayloadNotFoundError`; if the store can't be reached,
 it fails with the store's error.
+
+.. setting:: task_payload_delete_on_completion
+
+``task_payload_delete_on_completion``
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+.. versionadded:: 5.8
+
+Default: Disabled.
+
+Delete the offloaded arguments of a task as soon as it succeeds or fails,
+instead of leaving them to expire. When the task is retried, rejected or
+ignored, they're still kept until they expire.
+
+This frees space in the :setting:`task_payload_store` sooner, but if the
+message is delivered again after that, the second run fails with
+:exc:`~celery.exceptions.PayloadNotFoundError`. That can happen with
+:setting:`task_acks_late`, with brokers that use a visibility timeout, such
+as Redis and Amazon SQS, and with broadcast queues, where several workers
+run the same message.
 
 .. setting:: task_payload_store
 
@@ -542,6 +562,11 @@ Time (in seconds, or a :class:`~datetime.timedelta` object) to keep an
 offloaded payload. It should be longer than a task can wait in the queue,
 including retries and ETAs, or the task fails with
 :exc:`~celery.exceptions.PayloadNotFoundError` when it runs.
+
+Only the Redis and cache backends apply this setting. Other backends keep
+payloads for as long as they keep results, and some never remove them on
+their own: check that yours does, or that :program:`celery beat` runs the
+``celery.backend_cleanup`` task for it.
 
 .. _conf-task-execution:
 

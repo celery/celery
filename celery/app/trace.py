@@ -18,7 +18,7 @@ from kombu.utils.encoding import safe_repr, safe_str
 
 from celery import current_app, group, signals, states
 from celery._state import _task_stack
-from celery.app.payload import PAYLOAD_REF_HEADER, maybe_delete_payload, resolve_payload
+from celery.app.payload import PAYLOAD_ERROR_KEY, PAYLOAD_REF_HEADER, load_request_payload, maybe_delete_payload
 from celery.app.task import Context
 from celery.app.task import Task as BaseTask
 from celery.app.task import get_actual_ignore_result
@@ -479,6 +479,7 @@ def build_tracer(name, task, loader=None, hostname=None, store_errors=True,
         R = I = T = Rstr = retval = state = None
         task_request = None
         time_start = monotonic()
+        payload_error = request.pop(PAYLOAD_ERROR_KEY, None) if request else None
         try:
             try:
                 kwargs.items
@@ -588,6 +589,8 @@ def build_tracer(name, task, loader=None, hostname=None, store_errors=True,
                     # update_state(), fail fast as they did.
                     body_token = _store_retry.set(None)
                     try:
+                        if payload_error is not None:
+                            raise payload_error
                         if task_before_start:
                             task_before_start(uuid, args, kwargs)
 
@@ -818,8 +821,9 @@ def trace_task_ret(name, uuid, request, body, content_type,
         )
     else:
         args, kwargs, embed = body
+    payload_ref = None
     if request.get(PAYLOAD_REF_HEADER):
-        args, kwargs = resolve_payload(
+        args, kwargs, payload_ref = load_request_payload(
             app, request, args, kwargs,
             accept=prepare_accept_content(app.conf.accept_content))
     hostname = gethostname()
@@ -829,8 +833,7 @@ def trace_task_ret(name, uuid, request, body, content_type,
     }, **embed or {})
     R, I, T, Rstr = trace_task(app.tasks[name],
                                uuid, args, kwargs, request, app=app)
-    if request.get(PAYLOAD_REF_HEADER):
-        maybe_delete_payload(app, request, I)
+    maybe_delete_payload(app, payload_ref, I)
     return (1, R, T) if I else (0, Rstr, T)
 
 
@@ -858,9 +861,8 @@ def fast_trace_task(task, uuid, request, body, content_type,
         )
     else:
         args, kwargs, embed = body
-    if request.get(PAYLOAD_REF_HEADER):
-        args, kwargs = resolve_payload(
-            tasks[task].app, request, args, kwargs, accept=accept)
+    args, kwargs, payload_ref = load_request_payload(
+        tasks[task].app, request, args, kwargs, accept=accept)
     request.update({
         'args': args, 'kwargs': kwargs,
         'hostname': hostname, 'is_eager': False,
@@ -868,8 +870,7 @@ def fast_trace_task(task, uuid, request, body, content_type,
     R, I, T, Rstr = tasks[task].__trace__(
         uuid, args, kwargs, request,
     )
-    if request.get(PAYLOAD_REF_HEADER):
-        maybe_delete_payload(tasks[task].app, request, I)
+    maybe_delete_payload(tasks[task].app, payload_ref, I)
     return (1, R, T) if I else (0, Rstr, T)
 
 

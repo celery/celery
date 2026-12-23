@@ -19,15 +19,19 @@ from celery.utils.imports import symbol_by_name
 from celery.utils.log import get_logger
 
 __all__ = (
-    'PAYLOAD_REF_HEADER', 'PayloadStore', 'BackendPayloadStore',
+    'PAYLOAD_REF_HEADER', 'PAYLOAD_ERROR_KEY', 'PayloadStore', 'BackendPayloadStore',
     'get_payload_store', 'maybe_offload_payload', 'resolve_payload',
-    'maybe_delete_payload',
+    'load_request_payload', 'maybe_delete_payload',
 )
 
 logger = get_logger(__name__)
 
 #: Message header holding the reference to an offloaded payload.
 PAYLOAD_REF_HEADER = 'payload_ref'
+
+#: Request key holding the error raised while fetching a payload, for the
+#: tracer to raise as the task's own.
+PAYLOAD_ERROR_KEY = '_payload_error'
 
 STORE_ALIASES = {
     'backend': 'celery.app.payload:BackendPayloadStore',
@@ -189,15 +193,43 @@ def resolve_payload(app, request, args, kwargs, accept=None):
     return args, kwargs
 
 
-def maybe_delete_payload(app, request, info):
+def load_request_payload(app, request, args, kwargs, accept=None):
+    """Fetch the arguments of a request about to be traced.
+
+    Errors aren't raised here, outside the tracer, where they would stop
+    the solo pool's worker and go unnoticed in the threads pool.  They're
+    left in the request for the tracer, which fails the task with them.
+
+    Returns:
+        Tuple: ``(args, kwargs, ref)``, where ``ref`` is the reference the
+        arguments were fetched with, or :const:`None` if they weren't.
+    """
+    ref = request.get(PAYLOAD_REF_HEADER)
+    if not ref:
+        return args, kwargs, None
+    try:
+        args, kwargs = resolve_payload(app, request, args, kwargs, accept)
+    except Exception as exc:
+        request[PAYLOAD_ERROR_KEY] = exc
+        return args, kwargs, None
+    # The request has its arguments now.  Without the reference, a retry
+    # sends the arguments it's given, even if they're empty.
+    del request[PAYLOAD_REF_HEADER]
+    return args, kwargs, ref
+
+
+def maybe_delete_payload(app, ref, info):
     """Delete the task's offloaded arguments once the task has finished.
+
+    Does nothing unless :setting:`task_payload_delete_on_completion` is
+    enabled: the same message can be delivered more than once, and each
+    delivery needs the payload.
 
     The payload is only deleted when the task succeeded or failed for
     good.  When it is retried, rejected or ignored, the message may run
     again, and the payload is left to expire.
     """
-    ref = request.get(PAYLOAD_REF_HEADER) if request else None
-    if not ref:
+    if not ref or not app.conf.task_payload_delete_on_completion:
         return
     if info is not None and info.state != states.FAILURE:
         return

@@ -212,3 +212,16 @@ class test_FilesystemBackend:
         filenames = set(os.listdir(tb.path))
         assert tb.get_key_for_task(fresh) in filenames
         assert tb.get_key_for_task(old) not in filenames
+
+    def test_cleanup_deletes_offloaded_arguments(self):
+        tb = FilesystemBackend(app=self.app, url=self.url)
+        fresh, old = (tb.get_key_for_payload(uuid()) for _ in range(2))
+        tb.set_payload(fresh, b'data')
+        tb.set_payload(old, b'data')
+        two_hours_ago = time.time() - 2 * 3600
+        os.utime(os.path.join(tb.path, old), (two_hours_ago, two_hours_ago))
+        with patch.object(tb, 'expires', 3600):
+            tb.cleanup()
+        filenames = set(os.listdir(tb.path))
+        assert fresh in filenames
+        assert old not in filenames

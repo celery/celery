@@ -124,6 +124,7 @@ class Context:
     loglevel = None
     origin = None
     parent_id = None
+    payload_ref = None
     properties = None
     retries = 0
     reply_to = None
@@ -215,9 +216,8 @@ class Context:
         # Arguments offloaded to the payload store: a copy of this request
         # sent from the worker's main process (which never fetches them)
         # points to the same payload.
-        payload_ref = getattr(self, 'payload_ref', None)
-        if payload_ref:
-            execution_options['payload_ref'] = payload_ref
+        if self.payload_ref:
+            execution_options['payload_ref'] = self.payload_ref
         if hasattr(self, 'stamps') and hasattr(self, 'stamped_headers'):
             if self.stamps is not None and self.stamped_headers is not None:
                 execution_options['stamped_headers'] = self.stamped_headers

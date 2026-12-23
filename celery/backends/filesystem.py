@@ -106,7 +106,7 @@ class FilesystemBackend(KeyValueStoreBackend):
         cutoff_ts = self.app.now().timestamp() - self.expires
         for filename in os.listdir(self.path):
             for prefix in (self.task_keyprefix, self.group_keyprefix,
-                           self.chord_keyprefix):
+                           self.chord_keyprefix, self.payload_keyprefix):
                 if filename.startswith(prefix):
                     path = os.path.join(self.path, filename)
                     if os.stat(path).st_mtime < cutoff_ts:

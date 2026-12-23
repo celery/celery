@@ -199,6 +199,16 @@ class test_resolve(PayloadCase):
         request = dict(kw['headers'], delivery_info={})
         return request, body
 
+    def trace(self, task, request, body, fast):
+        if not fast:
+            return trace_task_ret(
+                task.name, 'id1', request, body, None, None, app=self.app)
+        self.app.tasks[task.name].__trace__ = build_tracer(
+            task.name, task, app=self.app)
+        return fast_trace_task(
+            task.name, 'id1', request, body, None, None,
+            _loc=[self.app.tasks, {'application/json'}, 'hostname'])
+
     def test_trace_task_ret_runs_with_offloaded_args(self):
         request, body = self.offloaded_request(self.measure, (BIG,))
         key = request[PAYLOAD_REF_HEADER]['key']
@@ -207,7 +217,7 @@ class test_resolve(PayloadCase):
         assert ok == 0
         assert retval == '(5000, None)'
         assert request['args'] == [BIG]
-        assert self.store().get(key) is None  # deleted after success
+        assert self.store().get(key) is not None  # may be delivered again
 
     def test_trace_task_ret_decodes_serialized_body(self):
         request, body = self.offloaded_request(
@@ -227,9 +237,27 @@ class test_resolve(PayloadCase):
             self.measure.name, 'id1', request, body, None, None,
             _loc=[self.app.tasks, {'application/json'}, 'hostname'])
         assert retval == '(5000, None)'
+        assert self.store().get(key) is not None
+
+    def test_message_delivered_twice_runs_twice(self):
+        request, body = self.offloaded_request(self.measure, (BIG,))
+        for _ in range(2):
+            ok, retval, _ = trace_task_ret(
+                self.measure.name, 'id1', dict(request), body, None, None,
+                app=self.app)
+            assert (ok, retval) == (0, '(5000, None)')
+
+    @pytest.mark.parametrize('fast', [False, True])
+    def test_payload_deleted_on_completion_if_enabled(self, fast):
+        self.app.conf.task_payload_delete_on_completion = True
+        request, body = self.offloaded_request(self.measure, (BIG,))
+        key = request[PAYLOAD_REF_HEADER]['key']
+        ok, _, _ = self.trace(self.measure, request, body, fast)
+        assert ok == 0
         assert self.store().get(key) is None
 
-    def test_payload_deleted_after_failure(self):
+    def test_payload_deleted_after_failure_if_enabled(self):
+        self.app.conf.task_payload_delete_on_completion = True
         request, body = self.offloaded_request(self.fails, (BIG,))
         key = request[PAYLOAD_REF_HEADER]['key']
         ok, _, _ = trace_task_ret(
@@ -238,28 +266,72 @@ class test_resolve(PayloadCase):
         assert self.store().get(key) is None
 
     def test_payload_kept_after_retry(self):
+        self.app.conf.task_payload_delete_on_completion = True
         request, body = self.offloaded_request(self.retries, (BIG,))
         key = request[PAYLOAD_REF_HEADER]['key']
         trace_task_ret(
             self.retries.name, 'id1', request, body, None, None, app=self.app)
         assert self.store().get(key) is not None
 
-    def test_missing_payload_raises(self):
-        request, body = self.offloaded_request(self.measure, (BIG,))
+    @pytest.mark.parametrize('fast', [False, True])
+    def test_missing_payload_fails_the_task(self, fast):
+        ran = Mock(name='ran')
+        on_failure = Mock(name='on_failure')
+
+        @self.app.task(shared=False, on_failure=on_failure)
+        def task(data=None):
+            ran()
+
+        self.app.backend.forget('id1')  # the cache is shared between tests
+        request, body = self.offloaded_request(task, (BIG,))
         self.store().delete(request[PAYLOAD_REF_HEADER]['key'])
-        with pytest.raises(PayloadNotFoundError):
+        ok, _, _ = self.trace(task, request, body, fast)
+        assert ok == 1
+        ran.assert_not_called()
+        on_failure.assert_called_once()
+        result = self.app.AsyncResult('id1')
+        assert result.state == states.FAILURE
+        assert isinstance(result.result, PayloadNotFoundError)
+
+    def test_payload_kept_when_it_could_not_be_fetched(self):
+        self.app.conf.task_payload_delete_on_completion = True
+        request, body = self.offloaded_request(self.measure, (BIG,))
+        store = self.app._payload_store = Mock(name='store')
+        store.get.side_effect = OSError('down')
+        ok, _, _ = self.trace(self.measure, request, body, False)
+        assert ok == 1
+        store.delete.assert_not_called()
+
+    @pytest.mark.parametrize('new_args', [(), ('small',), ('y' * 900,)])
+    def test_retry_sends_its_own_args(self, new_args):
+        @self.app.task(shared=False, bind=True)
+        def task(self, *args):
+            raise self.retry(args=new_args, kwargs={}, countdown=0)
+
+        request, body = self.offloaded_request(task, (BIG,))
+        sent = []
+        with patch.object(self.app.amqp, 'send_task_message',
+                          side_effect=lambda *a, **kw: sent.append((a, kw))):
             trace_task_ret(
-                self.measure.name, 'id1', request, body, None, None,
-                app=self.app)
+                task.name, 'id1', request, body, None, None, app=self.app)
+        (_, name, message), options = sent[0]
+        for key in ('exchange', 'routing_key', 'queue'):
+            options.pop(key, None)
+        producer = Mock(name='producer')
+        self.app.amqp.send_task_message(producer, name, message, **options)
+        publish = producer.publish.call_args
+        args, kwargs = resolve_payload(
+            self.app, publish[1]['headers'], *publish[0][0][:2])
+        assert (tuple(args), kwargs) == (new_args, {})
 
     def test_payload_content_type_must_be_accepted(self):
         request, body = self.offloaded_request(
             self.measure, (BIG,), serializer='pickle')
         self.app.conf.accept_content = ['json']
-        with pytest.raises(ContentDisallowed):
-            trace_task_ret(
-                self.measure.name, 'id1', request, body, None, None,
-                app=self.app)
+        ok, retval, _ = trace_task_ret(
+            self.measure.name, 'id1', request, body, None, None, app=self.app)
+        assert ok == 1
+        assert isinstance(retval.exception, ContentDisallowed)
 
     def test_resolve_payload_without_ref(self):
         assert resolve_payload(self.app, {}, (1,), {'a': 1}) == ((1,), {'a': 1})
@@ -267,24 +339,25 @@ class test_resolve(PayloadCase):
 
     def test_maybe_delete_payload_without_ref(self):
         store = self.app._payload_store = Mock(name='store')
-        maybe_delete_payload(self.app, {}, None)
+        self.app.conf.task_payload_delete_on_completion = True
+        maybe_delete_payload(self.app, None, None)
         store.delete.assert_not_called()
 
     @pytest.mark.parametrize('state', [
         states.RETRY, states.REJECTED, states.IGNORED,
     ])
     def test_maybe_delete_payload_keeps_payload_that_may_run_again(self, state):
+        self.app.conf.task_payload_delete_on_completion = True
         store = self.app._payload_store = Mock(name='store')
-        maybe_delete_payload(
-            self.app, {PAYLOAD_REF_HEADER: {'key': 'k'}}, TraceInfo(state))
+        maybe_delete_payload(self.app, {'key': 'k'}, TraceInfo(state))
         store.delete.assert_not_called()
 
     def test_maybe_delete_payload_logs_errors(self):
+        self.app.conf.task_payload_delete_on_completion = True
         store = self.app._payload_store = Mock(name='store')
         store.delete.side_effect = OSError('down')
         with patch('celery.app.payload.logger') as logger:
-            maybe_delete_payload(
-                self.app, {PAYLOAD_REF_HEADER: {'key': 'k'}}, None)
+            maybe_delete_payload(self.app, {'key': 'k'}, None)
         logger.warning.assert_called_once()
 
 
@@ -313,6 +386,7 @@ class test_worker_request(PayloadCase):
                           delivery_info={})
         sig = self.measure.signature_from_request(request)
         assert sig.options['payload_ref'] == ref
+        assert not sig.options['headers']  # not a custom header
 
     def test_signature_from_request_without_payload_ref(self):
         request = Context(id='id1', args=(1,), kwargs={}, delivery_info={})
