@@ -2838,6 +2838,33 @@ class test_create_request_class(RequestCase):
     def test_on_success(self):
         self.zRequest(id=uuid()).on_success((False, 'hey', 3.1222))
 
+    def test_execute_using_pool_reads_updated_task_time_limits(self):
+        self.task.time_limit = None
+        self.task.soft_time_limit = None
+        req_cls = self.create_request_cls()
+
+        self.task.time_limit = 3
+        self.task.soft_time_limit = 1
+        job = self.zRequest(Request=req_cls, id=uuid())
+        job.execute_using_pool(self.pool)
+        assert self.pool.apply_async.call_args[1]['timeout'] == 3
+        assert self.pool.apply_async.call_args[1]['soft_timeout'] == 1
+
+        # Explicit per-request limits still override task defaults.
+        override_job = self.zRequest(Request=req_cls, id=uuid())
+        override_job.time_limits = (10, 5)
+        override_job.execute_using_pool(self.pool)
+        assert self.pool.apply_async.call_args[1]['timeout'] == 10
+        assert self.pool.apply_async.call_args[1]['soft_timeout'] == 5
+
+        # Clearing task limits back to None also takes effect.
+        self.task.time_limit = None
+        self.task.soft_time_limit = None
+        cleared_job = self.zRequest(Request=req_cls, id=uuid())
+        cleared_job.execute_using_pool(self.pool)
+        assert self.pool.apply_async.call_args[1]['timeout'] is None
+        assert self.pool.apply_async.call_args[1]['soft_timeout'] is None
+
     def test_on_success__SystemExit(self,
                                     errors=(SystemExit, KeyboardInterrupt)):
         for exc in errors:
