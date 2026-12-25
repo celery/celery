@@ -742,6 +742,26 @@ class test_AsynPool:
         finally:
             hub.close()
 
+    @pytest.mark.parametrize('soft,hard,expected_delay,expected_handler', [
+        (15, 5, 5, '_on_hard_timeout'),
+        (5, 10, 5, '_on_soft_timeout'),
+        (5, 5, 5, '_on_soft_timeout'),
+        (5, None, 5, '_on_soft_timeout'),
+        (None, 5, 5, '_on_hard_timeout'),
+    ])
+    def test_on_timeout_set_schedules_hard_first_when_lower_than_soft(
+            self, soft, hard, expected_delay, expected_handler):
+        pool = Mock(spec=asynpool.AsynPool)
+        hub = Mock(name='hub')
+        asynpool.AsynPool._create_timelimit_handlers(pool, hub)
+
+        pool.on_timeout_set(Mock(_job='job-1'), soft, hard)
+
+        hub.call_later.assert_called_once()
+        delay, callback = hub.call_later.call_args.args[:2]
+        assert delay == expected_delay
+        assert callback is getattr(pool, expected_handler)
+
     @t.skip.if_pypy
     @patch('billiard.pool.Pool._create_worker_process')
     def test_before_create_process_signal(self, create_process):
