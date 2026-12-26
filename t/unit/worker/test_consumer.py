@@ -1851,6 +1851,24 @@ class test_Tasks:
         tasks = Tasks(c)
         tasks.stop(c)
 
+    def test_start_primes_qos_prev_to_initial_prefetch(self):
+        c = self.c
+        c.initial_prefetch_count = 16
+        c.app.conf.worker_eta_task_limit = 100
+        c.app.conf.worker_disable_prefetch = False
+        c.connection.transport.driver_type = 'amqp'
+        c.app.amqp.queues = {"celery": Mock(queue_arguments=None)}
+        tasks = Tasks(c)
+        tasks.start(c)
+        # basic_qos(initial_prefetch_count) was already applied synchronously
+        # above, so the kombu QoS state must start primed: the event loop's
+        # first update() should not redundantly re-send basic_qos and block
+        # on QosOk during startup, before heartbeats are serviced.
+        assert c.qos.prev == c.qos.value == 16
+        c.task_consumer.qos.reset_mock()
+        c.qos.update()
+        c.task_consumer.qos.assert_not_called()
+
     def test_detect_quorum_queues_positive(self):
         c = self.c
         self.c.connection.transport.driver_type = 'amqp'
