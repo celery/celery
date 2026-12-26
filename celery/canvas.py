@@ -2257,8 +2257,10 @@ class group(Signature):
 
     def _unroll_tasks(self, tasks):
         """Creates a generator for the cloned tasks of the tasks argument."""
-        # should be refactored to: (maybe_signature(task, app=self._app, clone=True) for task in tasks)
-        yield from (maybe_signature(task, app=self._app).clone() for task in tasks)
+        yield from (
+            maybe_signature(task, app=self._app, clone=True)
+            for task in tasks
+        )
 
     def _freeze_unroll(self, new_tasks, group_id, chord, root_id, parent_id):
         """Generator for the frozen flattened group tasks.
@@ -2284,7 +2286,7 @@ class group(Signature):
         stack = deque(self.tasks)
         group_index = 0
         while stack:
-            task = maybe_signature(stack.popleft(), app=self._app).clone()
+            task = maybe_signature(stack.popleft(), app=self._app, clone=True)
             # if this is a group, flatten it by adding all of the group's tasks to the stack
             if isinstance(task, group):
                 stack.extendleft(reversed(task.tasks))
@@ -2953,12 +2955,21 @@ def maybe_signature(d, app=None, clone=False):
     if d is not None:
         if isinstance(d, abstract.CallableSignature):
             if clone:
-                d = d.clone()
+                if app is not None and d._app is not app:
+                    orig, orig_app = d, d._app
+                    orig._app = app
+                    try:
+                        d = orig.clone()
+                    finally:
+                        orig._app = orig_app
+                else:
+                    d = d.clone()
+            elif app is not None:
+                d._app = app
         elif isinstance(d, dict):
-            d = signature(d)
-
-        if app is not None:
-            d._app = app
+            d = signature(d, app=app)
+            if app is not None:
+                d._app = app
     return d
 
 
