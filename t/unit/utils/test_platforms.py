@@ -855,6 +855,12 @@ class test_Pidfile:
         assert p.remove_if_stale()
         p.remove.assert_called_with()
 
+    @patch('builtins.open')
+    def test_read_pid_explicit_encoding(self, open_):
+        p = Pidfile('/var/pid')
+        p.read_pid()
+        open_.assert_called_with('/var/pid', encoding='utf-8')
+
     @patch('os.fsync')
     @patch('os.getpid')
     @patch('os.open')
@@ -878,9 +884,9 @@ class test_Pidfile:
         osopen.assert_called_with(
             p.path, platforms.PIDFILE_FLAGS, platforms.PIDFILE_MODE,
         )
-        fdopen.assert_called_with(13, 'w')
+        fdopen.assert_called_with(13, 'w', encoding='utf-8')
         fsync.assert_called_with(13)
-        open_.assert_called_with(p.path)
+        open_.assert_called_with(p.path, encoding='utf-8')
 
     @patch('os.fsync')
     @patch('os.getpid')
