@@ -12,6 +12,11 @@ an overview of what's new in Celery 5.7.0.
 Unreleased
 ==========
 
+- Tasks executed through ``chunks``, ``starmap`` or ``map`` can retry.
+  Those canvas primitives used to invoke each item directly, so
+  ``Task.retry()`` saw ``called_directly`` and re-raised instead of
+  retrying. Each item now runs through the task trace (#6755).
+
 - A worker no longer loses ``acks_late`` tasks during a short result backend
   outage. While a task runs, a pool process now retries storing its state
   (``STARTED``, the result or the failure) for up to 20 seconds, stopping a

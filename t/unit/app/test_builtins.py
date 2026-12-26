@@ -5,6 +5,7 @@ import pytest
 from celery import chord, group
 from celery.app import builtins
 from celery.contrib.testing.mocks import ContextMock
+from celery.exceptions import Ignore, Reject, Retry
 from celery.utils.functional import pass1
 
 
@@ -72,6 +73,147 @@ class test_starmap(BuiltinsCase):
         assert res, [4, 16 == 64]
 
 
+class test_mapped_item_retry(BuiltinsCase):
+    """Retry must work for tasks executed via map/starmap/chunks (#6755)."""
+
+    def _retry_once_task(self):
+        attempts = []
+
+        @self.app.task(bind=True, shared=False, max_retries=3)
+        def flaky(self_, value):
+            attempts.append((value, self_.request.retries,
+                             self_.request.called_directly))
+            if self_.request.retries < 1:
+                raise self_.retry(countdown=0)
+            return value * 2
+
+        return flaky, attempts
+
+    def test_starmap_retries_item_instead_of_raising(self):
+        flaky, attempts = self._retry_once_task()
+
+        res = self.app.tasks['celery.starmap'](flaky, [(1,), (2,)])
+
+        assert res == [2, 4]
+        assert attempts == [
+            (1, 0, False),
+            (1, 1, False),
+            (2, 0, False),
+            (2, 1, False),
+        ]
+
+    def test_map_retries_item_instead_of_raising(self):
+        flaky, attempts = self._retry_once_task()
+
+        res = self.app.tasks['celery.map'](flaky, [3, 4])
+
+        assert res == [6, 8]
+        assert [value for value, _, _ in attempts] == [3, 3, 4, 4]
+        assert all(called_directly is False for _, _, called_directly in attempts)
+
+    def test_starmap_autoretry_for_retries_item(self):
+        attempts = []
+
+        @self.app.task(bind=True, shared=False, autoretry_for=(ValueError,),
+                       max_retries=2, default_retry_delay=0)
+        def flaky(self_, value):
+            attempts.append(self_.request.retries)
+            if self_.request.retries < 1:
+                raise ValueError('transient')
+            return value + 1
+
+        res = self.app.tasks['celery.starmap'](flaky, [(10,), (20,)])
+        assert res == [11, 21]
+        assert attempts == [0, 1, 0, 1]
+
+    def test_starmap_retry_does_not_skip_later_items(self):
+        seen = []
+
+        @self.app.task(bind=True, shared=False, max_retries=2)
+        def maybe_retry(self_, value):
+            seen.append(value)
+            if value == 1 and self_.request.retries < 1:
+                raise self_.retry(countdown=0)
+            return value
+
+        res = self.app.tasks['celery.starmap'](
+            maybe_retry, [(1,), (2,), (3,)],
+        )
+        assert res == [1, 2, 3]
+        assert seen == [1, 1, 2, 3]
+
+    def test_starmap_max_retries_exceeded_still_fails(self):
+        @self.app.task(bind=True, shared=False, max_retries=1)
+        def always_retry(self_, value):
+            raise self_.retry(countdown=0)
+
+        with pytest.raises(always_retry.MaxRetriesExceededError):
+            self.app.tasks['celery.starmap'](always_retry, [(1,)])
+
+    def test_starmap_item_ignore_stops_batch(self):
+        seen = []
+
+        @self.app.task(shared=False)
+        def maybe_ignore(value):
+            seen.append(value)
+            if value == 2:
+                raise Ignore()
+            return value
+
+        with pytest.raises(Ignore):
+            self.app.tasks['celery.starmap'](
+                maybe_ignore, [(1,), (2,), (3,)],
+            )
+        assert seen == [1, 2]
+
+    def test_starmap_item_reject_stops_batch(self):
+        seen = []
+
+        @self.app.task(shared=False)
+        def maybe_reject(value):
+            seen.append(value)
+            if value == 2:
+                raise Reject('nope', requeue=False)
+            return value
+
+        with pytest.raises(Reject):
+            self.app.tasks['celery.starmap'](
+                maybe_reject, [(1,), (2,), (3,)],
+            )
+        assert seen == [1, 2]
+
+    def test_called_directly_retry_still_raises_outside_map(self):
+        # Direct invocation remains non-retryable; only mapped execution
+        # goes through the trace.
+        flaky, _ = self._retry_once_task()
+        with pytest.raises(Retry):
+            flaky(1)
+
+    def test_starmap_retries_when_eager_propagates(self):
+        # apply(throw=True) re-raises Retry, so mapped items must keep
+        # throw=False even if the app propagates eager exceptions.
+        flaky, _ = self._retry_once_task()
+        self.app.conf.task_eager_propagates = True
+        try:
+            res = self.app.tasks['celery.starmap'](flaky, [(5,)])
+        finally:
+            self.app.conf.task_eager_propagates = False
+        assert res == [10]
+
+    def test_starmap_retries_inside_worker_request(self):
+        # Reproduce the original worker path: the starmap task itself is
+        # not called_directly, but each item used to be.
+        flaky, attempts = self._retry_once_task()
+        starmap = self.app.tasks['celery.starmap']
+        starmap.push_request(called_directly=False)
+        try:
+            res = starmap(flaky, [(9,)])
+        finally:
+            starmap.pop_request()
+        assert res == [18]
+        assert attempts == [(9, 0, False), (9, 1, False)]
+
+
 class test_chunks(BuiltinsCase):
 
     @patch('celery.canvas.chunks.apply_chunks')
@@ -85,6 +227,46 @@ class test_chunks(BuiltinsCase):
             chunks_mul, [(2, 2), (4, 4), (8, 8)], 1,
         )
         apply_chunks.assert_called()
+
+    def test_chunks_retries_task_items(self):
+        # chunks() executes each partition as celery.starmap, so a retrying
+        # item must succeed the same way it would when queued on its own.
+        attempts = []
+
+        @self.app.task(bind=True, shared=False, max_retries=3)
+        def flaky(self_, value):
+            attempts.append((value, self_.request.retries))
+            if self_.request.retries < 1:
+                raise self_.retry(countdown=0)
+            return value * 2
+
+        self.app.conf.task_always_eager = True
+        try:
+            result = flaky.chunks([(1,), (2,), (3,)], 2).apply_async()
+            assert result.get() == [[2, 4], [6]]
+        finally:
+            self.app.conf.task_always_eager = False
+
+        assert attempts == [
+            (1, 0), (1, 1),
+            (2, 0), (2, 1),
+            (3, 0), (3, 1),
+        ]
+
+    def test_chunks_autoretry_for_succeeds_after_retry(self):
+        @self.app.task(bind=True, shared=False, autoretry_for=(RuntimeError,),
+                       max_retries=2, default_retry_delay=0)
+        def flaky(self_, value):
+            if self_.request.retries < 1:
+                raise RuntimeError('transient')
+            return value
+
+        self.app.conf.task_always_eager = True
+        try:
+            result = flaky.chunks([(7,), (8,)], 1).apply_async()
+            assert result.get() == [[7], [8]]
+        finally:
+            self.app.conf.task_always_eager = False
 
 
 class test_group(BuiltinsCase):
