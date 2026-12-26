@@ -117,6 +117,13 @@ class test_LoaderBase:
             ['worker.prefetch_multiplier=(int)7']) == {
                 'worker_prefetch_multiplier': 7}
 
+    @pytest.mark.parametrize('args,expected', [
+        (['beat.cron_starting_deadline=60'], {'beat_cron_starting_deadline': 60}),
+        (['result.compression=gzip'], {'result_compression': 'gzip'}),
+    ])
+    def test_cmdline_config_option_types(self, args, expected):
+        assert self.loader.cmdline_config_parser(args) == expected
+
 
 class test_DefaultLoader:
 
