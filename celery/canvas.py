@@ -1961,9 +1961,23 @@ class group(Signature):
             return self.freeze()
 
         options, group_id, root_id = self._freeze_gid(options)
+        # Extract track_progress after _freeze_gid merges self.options so it
+        # is also honored when set on the signature itself, and so it never
+        # leaks into the child task options.
+        track_progress = options.pop('track_progress', False)
         tasks = self._prepared(self.tasks, [], group_id, root_id, app)
+
+        if track_progress and app.backend.supports_group_progress:
+            # Materialize the generator to determine the group size.  The
+            # progress state must be initialized before any task can
+            # complete, so this has to happen before task submission.
+            tasks_list = list(tasks)
+            app.backend.set_group_progress_size(group_id, len(tasks_list))
+        else:
+            tasks_list = tasks
+
         p = barrier()
-        results = list(self._apply_tasks(tasks, producer, app, p,
+        results = list(self._apply_tasks(iter(tasks_list), producer, app, p,
                                          args=args, kwargs=kwargs, **options))
         result = self.app.GroupResult(group_id, results, ready_barrier=p)
         p.finalize()
@@ -1988,14 +2002,29 @@ class group(Signature):
         app = self.app
         if not self.tasks:
             return self.freeze()  # empty group returns GroupResult
+
         options, group_id, root_id = self._freeze_gid(options)
+        # Extract track_progress after _freeze_gid merges self.options so it
+        # is also honored when set on the signature itself, and so it never
+        # leaks into the child task options.
+        track_progress = options.pop('track_progress', False)
         # Freezing a chain that ends in a group builds a GroupResult that
         # subscribes to the result backend, which eager apply never uses.
         tasks = self._prepared(
             self.tasks, [], group_id, root_id, app, freeze=False,
         )
+
+        # Convert generator to list for size determination and task application
+        tasks_list = list(tasks)
+
+        # Initialize group progress tracking BEFORE task submission to prevent race
+        # where tasks complete before progress state is initialized
+        if track_progress and app.backend.supports_group_progress:
+            group_size = len(tasks_list)
+            app.backend.set_group_progress_size(group_id, group_size)
+
         return app.GroupResult(group_id, [
-            sig.apply(args=args, kwargs=kwargs, **options) for sig, _, _ in tasks
+            sig.apply(args=args, kwargs=kwargs, **options) for sig, _, _ in tasks_list
         ])
 
     def set_immutable(self, immutable):

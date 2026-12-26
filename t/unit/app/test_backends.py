@@ -103,6 +103,13 @@ class test_backends:
         assert backend is RedisBackend
         assert url_ == url
 
+    def test_group_progress_defaults(self, app):
+        backend = CacheBackend(app=app, url='memory://')
+        assert backend.supports_group_progress is False
+        assert backend.get_group_progress('group-id') == (None, None)
+        backend.set_group_progress_size('group-id', 1)
+        backend.increment_group_progress('group-id', 'task-id')
+
     def test_sym_raises_ValuError(self, app):
         with patch('celery.app.backends.symbol_by_name') as sbn:
             sbn.side_effect = ValueError()
