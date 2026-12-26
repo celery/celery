@@ -44,10 +44,14 @@ class CouchBackend(KeyValueStoreBackend):
 
         uscheme = uhost = uport = uname = upass = ucontainer = None
         if url:
-            _, uhost, uport, uname, upass, ucontainer, _ = _parse_url(url)
+            uscheme, uhost, uport, uname, upass, ucontainer, _ = \
+                _parse_url(url)
             ucontainer = ucontainer.strip('/') if ucontainer else None
 
-        self.scheme = uscheme or self.scheme
+        # pycouchdb only speaks http(s); couchdb/couchdbs select between them
+        self.scheme = {'couchdb': 'http', 'couchdbs': 'https',
+                       'http': 'http', 'https': 'https'}.get(
+                           uscheme, self.scheme)
         self.host = uhost or self.host
         self.port = int(uport or self.port)
         self.container = ucontainer or self.container

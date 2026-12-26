@@ -2889,6 +2889,14 @@ set to a CouchDB URL::
 
     result_backend = 'couchdb://username:password@host:port/container'
 
+Use ``couchdbs://`` instead of ``couchdb://`` to connect over HTTPS.
+The port does not change with the scheme: it still defaults to 5984, so
+set it explicitly when your server listens for TLS elsewhere (CouchDB
+uses 6984 by default), for example
+``couchdbs://username:password@host:6984/container``.
+
+.. versionadded:: 5.7.1
+
 The URL is formed out of the following parts:
 
 * ``username``
