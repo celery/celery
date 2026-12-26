@@ -39,6 +39,16 @@ def old_ns(ns):
     return {f'{ns}_{{0}}'}
 
 
+def _to_bytes(value):
+    return value.encode() if isinstance(value, str) else bytes(value)
+
+
+def _to_list(value):
+    if isinstance(value, str):
+        return [item.strip() for item in value.split(',') if item.strip()]
+    return list(value)
+
+
 class Option:
     """Describes a Celery configuration option."""
 
@@ -47,7 +57,8 @@ class Option:
     remove_by = None
     old = set()
     typemap = {'string': str, 'int': int, 'float': float, 'any': lambda v: v,
-               'bool': strtobool, 'dict': dict, 'tuple': tuple}
+               'bool': strtobool, 'dict': dict, 'tuple': tuple,
+               'list': _to_list, 'bytes': _to_bytes}
 
     def __init__(self, default=None, *args, **kwargs):
         self.default = default

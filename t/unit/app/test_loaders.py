@@ -117,6 +117,15 @@ class test_LoaderBase:
             ['worker.prefetch_multiplier=(int)7']) == {
                 'worker_prefetch_multiplier': 7}
 
+    def test_cmdline_config_list_and_bytes_options(self):
+        assert self.loader.cmdline_config_parser([
+            'cassandra.servers=host1,host2',
+            'security.key_password=secret',
+        ]) == {
+            'cassandra_servers': ['host1', 'host2'],
+            'security_key_password': b'secret',
+        }
+
 
 class test_DefaultLoader:
 
