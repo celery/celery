@@ -1104,9 +1104,17 @@ class RedisBackend(BaseKeyValueStoreBackend, AsyncBackendMixin):
                     client.delete(skey)
 
     def _create_client(self, **params):
-        return self._get_client()(
-            connection_pool=self._get_pool(**params),
-        )
+        pool = self._get_pool(**params)
+        client_kwargs = {'connection_pool': pool}
+        # redis-py only registers its re-auth listener for a
+        # StreamingCredentialProvider when the client itself receives it,
+        # so pass the provider along when the pool carries one. Without
+        # this, renewed tokens never reach the backend's connections.
+        credential_provider = getattr(
+            pool, 'connection_kwargs', {}).get('credential_provider')
+        if credential_provider is not None:
+            client_kwargs['credential_provider'] = credential_provider
+        return self._get_client()(**client_kwargs)
 
     def _get_client(self):
         return self.redis.StrictRedis
