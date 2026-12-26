@@ -797,6 +797,29 @@ class test_ControlPanel:
             revoked.discard(tid)
 
     @pytest.mark.parametrize(
+        "headers, expected",
+        [
+            (['header=value'], {'header': ['value']}),
+            (['header=value1', 'header=value2'], {'header': ['value1', 'value2']}),
+            (
+                ['header_A=value1', 'header_A=value2', 'header_B=value3'],
+                {'header_A': ['value1', 'value2'], 'header_B': ['value3']},
+            ),
+            (['header=a=b=c'], {'header': ['a=b=c']}),
+        ],
+    )
+    def test_revoke_by_stamped_headers_list_argument(self, headers, expected):
+        # The CLI passes the variadic ``headers`` argument as a list of
+        # key=value strings.  Several stamps for the same header and values
+        # containing '=' must all reach the revoked-stamps mapping.
+        revoked_stamps.clear()
+        try:
+            control.revoke_by_stamped_headers(None, headers)
+            assert revoked_stamps == expected
+        finally:
+            revoked_stamps.clear()
+
+    @pytest.mark.parametrize(
         "terminate", [True, False],
     )
     def test_revoke_by_stamped_headers_terminate(self, terminate):
