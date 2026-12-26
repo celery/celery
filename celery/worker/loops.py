@@ -8,6 +8,7 @@ from kombu.exceptions import OperationalError
 from celery import bootsteps
 from celery.exceptions import WorkerLostError
 from celery.utils.log import get_logger
+from celery.utils.threads import COLLECT_SOCKET_TIMEOUT, bound_open_broker_sockets
 
 from . import state
 
@@ -85,6 +86,7 @@ def _enable_event_heartbeats(timer, dispatcher, rate=2.0):
             except connection.connection_errors + (OperationalError,) as exc:
                 logger.warning('Event dispatcher connection lost: %r', exc)
                 needs_revive = True
+                bound_open_broker_sockets(connection, COLLECT_SOCKET_TIMEOUT)
                 ignore_errors(connection, connection.collect)
                 return
             except connection.channel_errors as exc:

@@ -8,6 +8,7 @@ from kombu.utils.encoding import safe_str
 from celery.utils.collections import AttributeDict
 from celery.utils.functional import pass1
 from celery.utils.log import get_logger
+from celery.utils.threads import COLLECT_SOCKET_TIMEOUT, bound_open_broker_sockets
 
 from . import control
 
@@ -113,14 +114,19 @@ class gPidbox(Pidbox):
         try:
             with c.connection_for_read() as connection:
                 info('pidbox: Connected to %s.', connection.as_uri())
-                self._do_reset(c, connection)
-                while not shutdown.is_set() and c.connection:
-                    if resets[0] < self._resets:
-                        resets[0] += 1
-                        self._do_reset(c, connection)
-                    try:
-                        connection.drain_events(timeout=1.0)
-                    except socket.timeout:
-                        pass
+                try:
+                    self._do_reset(c, connection)
+                    while not shutdown.is_set() and c.connection:
+                        if resets[0] < self._resets:
+                            resets[0] += 1
+                            self._do_reset(c, connection)
+                        try:
+                            connection.drain_events(timeout=1.0)
+                        except socket.timeout:
+                            pass
+                finally:
+                    # on_stop() waits for this close, which must not wait
+                    # forever for a broker that stopped answering.
+                    bound_open_broker_sockets(connection, COLLECT_SOCKET_TIMEOUT)
         finally:
             stopped.set()

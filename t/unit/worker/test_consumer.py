@@ -13,6 +13,7 @@ from billiard.exceptions import RestartFreqExceeded
 from kombu import Queue
 from kombu.asynchronous import Hub
 from kombu.asynchronous.timer import Timer
+from kombu.utils.compat import _detect_environment
 from kombu.utils.limits import TokenBucket
 
 from celery import bootsteps
@@ -116,12 +117,14 @@ class test_Consumer(ConsumerTestCase):
         c = self.get_consumer(amqheartbeat=None)
         assert c.amqheartbeat == 20
 
-    def test_gevent_bug_disables_connection_timeout(self):
-        with patch('celery.worker.consumer.consumer._detect_environment') as d:
-            d.return_value = 'gevent'
-            self.app.conf.broker_connection_timeout = 33.33
-            self.get_consumer()
-            assert self.app.conf.broker_connection_timeout is None
+    def test_gevent_keeps_connection_timeout(self, monkeypatch):
+        gevent_socket = pytest.importorskip('gevent.socket')
+        # Make kombu detect a gevent-patched process.
+        monkeypatch.setattr(gevent_socket, 'socket', socket.socket)
+        assert _detect_environment() == 'gevent'
+        self.app.conf.broker_connection_timeout = 33.33
+        c = self.get_consumer()
+        assert c.connection_for_read().connect_timeout == 33.33
 
     def test_limit_moved_to_pool(self):
         with patch('celery.worker.consumer.consumer.task_reserved') as task_reserved:

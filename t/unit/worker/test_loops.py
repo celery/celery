@@ -12,6 +12,7 @@ from kombu.exceptions import ChannelError, DecodeError, OperationalError
 from celery.bootsteps import CLOSE, RUN
 from celery.exceptions import InvalidTaskError, WorkerLostError, WorkerShutdown, WorkerTerminate
 from celery.platforms import EX_FAILURE, EX_OK
+from celery.utils.threads import COLLECT_SOCKET_TIMEOUT
 from celery.worker import state
 from celery.worker.consumer import Consumer
 from celery.worker.loops import _enable_event_heartbeats, _quick_drain, asynloop, synloop
@@ -167,6 +168,14 @@ class test_event_heartbeats:
             self.connection.channel.return_value)
         self.dispatcher.flush.assert_called_once_with()
         assert self.timer.call_repeatedly.call_count == 1
+
+    def test_bounds_socket_before_collect(self):
+        sock = self.connection._connection._transport.sock
+        self.connection.heartbeat_check.side_effect = OSError('reset')
+        self.connection.collect.side_effect = (
+            lambda: sock.settimeout.assert_called_once_with(COLLECT_SOCKET_TIMEOUT))
+        self.tick()()
+        self.connection.collect.assert_called_once_with()
 
     def test_channel_closed_during_drain(self):
         self.connection.drain_events.side_effect = [ChannelError(), None, None]
