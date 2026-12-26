@@ -203,6 +203,52 @@ class test_Signature(CanvasCase):
 
         assert sig() == 11
 
+    def test_init_from_dict_defaults_missing_fields(self):
+        sig = Signature({'task': 'tasks.add'})
+
+        assert sig.args == ()
+        assert sig.kwargs == {}
+        assert sig.options == {}
+
+    def test_init_from_dict_defaults_missing_kwargs_and_options(self):
+        sig = Signature({'task': 'tasks.add', 'args': (2, 2)})
+
+        assert sig.args == (2, 2)
+        assert sig.kwargs == {}
+        assert sig.options == {}
+
+    def test_init_from_dict_normalizes_none_fields(self):
+        sig = Signature({'task': 'tasks.add', 'args': None,
+                         'kwargs': None, 'options': None})
+
+        assert sig.args == ()
+        assert sig.kwargs == {}
+        assert sig.options == {}
+
+    def test_init_from_dict_preserves_supplied_fields(self):
+        sig = Signature({'task': 'tasks.add', 'args': (2, 2),
+                         'kwargs': {'foo': 'bar'},
+                         'options': {'task_id': 'task_id'}})
+
+        assert sig.args == (2, 2)
+        assert sig.kwargs == {'foo': 'bar'}
+        assert sig.options == {'task_id': 'task_id'}
+
+    def test_init_from_dict_signature_supports_canvas_operations(self):
+        sig = Signature({'task': self.add.name, 'args': (2, 2)},
+                        app=self.app)
+
+        assert 'add' in repr(sig)
+        assert sig.clone().args == (2, 2)
+        assert sig.set(countdown=5).options['countdown'] == 5
+        assert sig.apply().result == 4
+
+    def test_init_from_dict_signature_nested_in_group(self):
+        g = group({'task': self.add.name, 'args': (2, 2)},
+                  self.mul.s(3, 4), app=self.app)
+
+        assert g.apply().get() == [4, 12]
+
     def test_call(self):
         x = Signature('foo', (1, 2), {'arg1': 33}, app=self.app)
         x.type = Mock(name='type')

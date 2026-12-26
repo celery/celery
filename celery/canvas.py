@@ -480,6 +480,14 @@ class Signature(dict):
 
         if isinstance(task, dict):
             super().__init__(task)  # works like dict(d)
+            # Dicts may omit the optional sections or set them to None;
+            # give them the same defaults as the keyword form above.
+            if self.get('args') is None:
+                self['args'] = ()
+            if self.get('kwargs') is None:
+                self['kwargs'] = {}
+            if self.get('options') is None:
+                self['options'] = {}
         else:
             # Also supports using task class/instance instead of string name.
             try:
