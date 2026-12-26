@@ -1097,6 +1097,61 @@ class test_chain(CanvasCase):
         tasks, _ = c.prepare_steps((), {}, c.tasks, last_task_id=last_task.id)
         assert c.id == last_task.id
 
+    def test_unfrozen_chain_gets_new_id_on_each_apply_async(self):
+        workflow = chain(self.add.s(1, 2), self.add.s(3))
+        single = chain(self.add.s(1, 2))
+        for wf in (workflow, single):
+            first = wf.apply_async()
+            second = wf.apply_async()
+            assert wf.id is None
+            assert 'task_id' not in wf.options
+            assert first.id != second.id
+
+        frozen_workflow = chain(self.add.s(1, 2), self.add.s(3))
+        frozen_res = frozen_workflow.freeze()
+        assert frozen_workflow.apply_async().id == frozen_res.id
+        assert frozen_workflow.apply_async().id == frozen_res.id
+
+    def test_explicit_task_id_preserved_without_leaking_onto_unfrozen_chain(self):
+        for explicit in (
+            chain(self.add.s(1, 2), self.add.s(3), task_id='explicit-chain-id'),
+            chain(self.add.s(1, 2), task_id='explicit-chain-id'),
+        ):
+            assert explicit.apply_async().id == 'explicit-chain-id'
+            assert explicit.apply_async().id == 'explicit-chain-id'
+            assert explicit.id == 'explicit-chain-id'
+
+        last_task_explicit = self.add.s(1, 2) | self.add.s(3).set(task_id='last-task-id')
+        assert last_task_explicit.apply_async().id == 'last-task-id'
+        assert last_task_explicit.id is None
+        assert 'task_id' not in last_task_explicit.options
+
+        for wf in (
+            chain(self.add.s(1, 2), self.add.s(3)),
+            chain(self.add.s(1, 2)),
+        ):
+            custom = wf.apply_async(task_id='call-specific-id')
+            following = wf.apply_async()
+            assert custom.id == 'call-specific-id'
+            assert following.id != 'call-specific-id'
+            assert wf.id is None
+            assert 'task_id' not in wf.options
+
+    def test_unfrozen_chain_apply_does_not_mutate_task_id(self):
+        for wf in (
+            chain(self.add.s(1, 2), self.add.s(3)),
+            chain(self.add.s(1, 2)),
+        ):
+            first = wf.apply()
+            second = wf.apply()
+            custom = wf.apply(task_id='eager-call-id')
+            third = wf.apply()
+            assert wf.id is None
+            assert 'task_id' not in wf.options
+            assert first.id != second.id
+            assert custom.id == 'eager-call-id'
+            assert third.id != 'eager-call-id'
+
     def test_group_to_chord(self):
         c = (
             self.add.s(5) |

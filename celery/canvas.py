@@ -1269,6 +1269,7 @@ class _chain(Signature):
         tasks, results_from_prepare = self.prepare_steps(
             args, kwargs, self.tasks, root_id, parent_id, link_error, app,
             task_id, group_id, chord, group_index=group_index,
+            _update_self_id=False,
         )
 
         # For a chain of single task, execute the task directly and return the result for that task
@@ -1320,7 +1321,7 @@ class _chain(Signature):
                       root_id=None, parent_id=None, link_error=None, app=None,
                       last_task_id=None, group_id=None, chord_body=None,
                       clone=True, from_dict=Signature.from_dict,
-                      group_index=None):
+                      group_index=None, _update_self_id=True):
         """Prepare the chain for execution.
 
         To execute a chain, we first need to unpack it correctly.
@@ -1533,8 +1534,10 @@ class _chain(Signature):
                 while node.parent:
                     node = node.parent
                 prev_res = node
-        # Use the last task's actual ID, not the input parameter.
-        self.id = results[0].id if results else last_task_id
+        # Use the last task's actual ID, not the input parameter, when preparing
+        # in-place/directly (e.g. freeze()), not on transient run() dispatches.
+        if _update_self_id:
+            self.id = results[0].id if results else last_task_id
         if clone:
             for task in tasks:
                 _strip_chord_header_links(task)
