@@ -6,6 +6,7 @@ from unittest.mock import Mock, patch
 
 import pytest
 from freezegun import freeze_time
+from kombu.exceptions import DecodeError
 from kombu.utils.encoding import ensure_bytes
 
 from celery import states, uuid
@@ -30,6 +31,20 @@ class SomeClass:
 
     def __eq__(self, cmp):
         return self.data == cmp.data
+
+
+class _PickleMarker:
+    """Unpickling an instance runs ``open(path, 'w')``.
+
+    Used to prove a pickle blob is really executed on read, not just
+    decoded, in the #11248 regression test below.
+    """
+
+    def __init__(self, path):
+        self.path = path
+
+    def __reduce__(self):
+        return (open, (self.path, 'w'))
 
 
 class test_session_cleanup:
@@ -697,6 +712,7 @@ class test_DatabaseBackend:
         back after upgrading must still work.
         """
         self.app.conf.result_serializer = 'json'
+        self.app.conf.result_accept_content = ['json', 'pickle']
         tb = DatabaseBackend(self.uri, app=self.app)
         tid = uuid()
 
@@ -713,6 +729,35 @@ class test_DatabaseBackend:
 
         assert meta['result'] == {'legacy': 'pickle-data'}
         warning.assert_called_once()
+
+    def test_result_decode_does_not_unpickle_legacy_rows_when_pickle_not_accepted(
+        self, tmp_path,
+    ):
+        """Regression test for celery/celery#11248.
+
+        With a JSON-only accept list the legacy pickle fallback must
+        not run: a pickle blob in the result column is rejected with
+        the decode error instead of being unpickled, so a crafted row
+        cannot execute code when the result is read.
+        """
+        self.app.conf.result_serializer = 'json'
+        self.app.conf.result_accept_content = ['application/json']
+        tb = DatabaseBackend(self.uri, app=self.app)
+        tid = uuid()
+
+        marker = tmp_path / 'pickle-executed.txt'
+
+        session = tb.ResultSession()
+        task = Task(tid)
+        task.status = states.SUCCESS
+        task.result = dumps({'result': _PickleMarker(str(marker))})
+        session.add(task)
+        session.commit()
+        session.close()
+
+        with pytest.raises(DecodeError):
+            tb.get_task_meta(tid)
+        assert not marker.exists()
 
     def test_result_decode_does_not_unpickle_non_pickle_garbage(self):
         """The pickle fallback must not fire on arbitrary bytes that
