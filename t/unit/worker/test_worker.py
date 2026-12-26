@@ -750,6 +750,23 @@ class test_WorkController(ConsumerCase):
 
     def test_pool_start_method_invalid(self):
         with pytest.raises(ImproperlyConfigured):
+            self.create_worker(pool_start_method='invalid')
+
+    def test_forkserver_start_method_reaches_the_pool(self):
+        with patch.object(worker_module, 'get_all_start_methods', return_value=['forkserver']), \
+                patch.object(worker_module.sys, 'platform', 'linux'):
+            self.app.conf.worker_pool_start_method = 'forkserver'
+            worker = self.create_worker()
+        assert worker.pool.start_method == 'forkserver'
+
+    @pytest.mark.parametrize('platform, methods', [
+        ('win32', ['spawn']),
+        ('linux', ['fork', 'spawn']),
+    ])
+    def test_forkserver_unavailable(self, platform, methods):
+        with patch.object(worker_module, 'get_all_start_methods', return_value=methods), \
+                patch.object(worker_module.sys, 'platform', platform), \
+                pytest.raises(ImproperlyConfigured, match='unavailable on this platform'):
             self.create_worker(pool_start_method='forkserver')
 
     def test_setup_queues_worker_direct(self):

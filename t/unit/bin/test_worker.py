@@ -86,6 +86,17 @@ def test_cli_disable_prefetch_flag(isolated_cli_runner: CliRunner):
         assert kwargs['disable_prefetch'] is True
 
 
+def test_cli_forkserver_start_method(isolated_cli_runner: CliRunner):
+    with patch('celery.bin.worker.worker.callback') as worker_callback:
+        res = isolated_cli_runner.invoke(
+            celery,
+            ['-A', 't.unit.bin.proj.app', 'worker', '--pool-start-method=forkserver'],
+            catch_exceptions=False,
+        )
+    assert res.exit_code == 0, res.output
+    assert worker_callback.call_args.kwargs['pool_start_method'] == 'forkserver'
+
+
 def test_disable_prefetch_affects_qos_behavior(mock_app, mock_consumer):
     mock_app.conf.worker_disable_prefetch = True
     original_can_consume = mock_consumer.task_consumer.channel.qos.can_consume

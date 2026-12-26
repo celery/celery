@@ -6,7 +6,7 @@ import os
 import threading
 import time
 
-from billiard import forking_enable, get_start_method, set_start_method
+from billiard import forking_enable, get_start_method, set_forkserver_preload, set_start_method
 from billiard.common import REMAP_SIGTERM, TERM_SIGNAME
 from billiard.pool import CLOSE, RUN
 from billiard.pool import Pool as BlockingPool
@@ -155,8 +155,16 @@ class TaskPool(BasePool):
     uses_semaphore = True
     write_stats = None
 
+    def __init__(self, *args, start_method=None, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.start_method = start_method
+
     def on_start(self):
-        if self.forking_enable:
+        if self.start_method == 'forkserver':
+            os.environ['FORKED_BY_MULTIPROCESSING'] = '1'
+            set_forkserver_preload([])
+            set_start_method('forkserver', force=True)
+        elif self.forking_enable:
             forking_enable(True)
         else:
             # billiard's forking_enable(False) maps to the legacy execv
