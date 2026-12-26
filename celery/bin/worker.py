@@ -260,7 +260,8 @@ def detach(path, argv, logfile=None, pidfile=None, uid=None,
               cls=CeleryOption,
               help_group="Pool Options",
               help="Maximum number of tasks a pool worker can execute before "
-                   "it's terminated and replaced by a new worker.")
+                   "it's terminated and replaced by a new worker "
+                   "(prefork pool only).")
 @click.option('--pool-start-method',
               type=click.Choice(['fork', 'spawn']),
               cls=CeleryOption,
@@ -275,9 +276,10 @@ def detach(path, argv, logfile=None, pidfile=None, uid=None,
               help_group="Pool Options",
               help="Maximum amount of resident memory, in KiB, that may be "
                    "consumed by a child process before it will be replaced "
-                   "by a new one.  If a single task causes a child process "
-                   "to exceed this limit, the task will be completed and "
-                   "the child process will be replaced afterwards.\n"
+                   "by a new one (prefork pool only).  If a single task "
+                   "causes a child process to exceed this limit, the task "
+                   "will be completed and the child process will be replaced "
+                   "afterwards.\n"
                    "Default: no limit.")
 @click.option('--purge',
               '--discard',

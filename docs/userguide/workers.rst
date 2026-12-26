@@ -914,6 +914,15 @@ The option can be set using the workers
 :option:`--max-memory-per-child <celery worker --max-memory-per-child>` argument
 or using the :setting:`worker_max_memory_per_child` setting.
 
+.. note::
+
+    With pools other than prefork (threads, solo, eventlet and gevent), tasks
+    run in the worker process. Memory freed by a task may remain in the Python
+    or C library allocator, and reference cycles may wait for garbage
+    collection, so resident memory can grow over time even when live Python
+    objects do not. The child-recycling settings above do nothing for these
+    pools; see :ref:`optimizing-non-prefork-memory` for what to do about it.
+
 .. _worker-autoscaling:
 
 Autoscaling

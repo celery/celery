@@ -3961,6 +3961,9 @@ raising a :exc:`@WorkerLostError` exception.
 Maximum number of tasks a pool worker process can execute before
 it's replaced with a new one. Default is no limit.
 
+Only meaningful for the prefork pool; ignored by the threads, eventlet, gevent
+and solo pools.
+
 .. setting:: worker_max_memory_per_child
 
 ``worker_max_memory_per_child``
@@ -3973,6 +3976,9 @@ Maximum amount of resident memory, in kilobytes (1024 bytes), that may be
 consumed by a worker before it will be replaced by a new worker. If a single
 task causes a worker to exceed this limit, the task will be completed, and the
 worker will be replaced afterwards.
+
+Only meaningful for the prefork pool; ignored by the threads, eventlet, gevent
+and solo pools.
 
 Example:
 
