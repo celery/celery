@@ -535,7 +535,7 @@ class LimitedSet:
             # import items from data
             self.update(data)
 
-        if not self.maxlen >= self.minlen >= 0:
+        if self.minlen < 0 or (self.maxlen and self.minlen > self.maxlen):
             raise ValueError(
                 'minlen must be a positive number, less or equal to maxlen.')
         if self.expires < 0:

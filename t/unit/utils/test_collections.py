@@ -309,6 +309,25 @@ class test_LimitedSet:
         assert len(s._heap) < len(s) * (
             100. + s.max_heap_percent_overload) / 100
 
+    def test_minlen_without_maxlen(self):
+        s = LimitedSet(expires=1, minlen=2)
+        s.add('a', now=0)
+        s.add('b', now=1)
+        s.add('c', now=2)
+        s.purge(now=100)
+        assert len(s) == 2
+        assert 'a' not in s
+        assert 'b' in s
+        assert 'c' in s
+
+    @pytest.mark.parametrize(
+        ('maxlen', 'minlen'),
+        [(1, 2), (0, -1), (-1, 0), (10, -1)],
+    )
+    def test_invalid_minlen(self, maxlen, minlen):
+        with pytest.raises(ValueError, match='minlen must be'):
+            LimitedSet(maxlen=maxlen, minlen=minlen)
+
     def test_purge(self):
         # purge now enforces rules
         # can't purge(1) now. but .purge(now=...) still works
