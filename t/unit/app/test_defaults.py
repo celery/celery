@@ -21,6 +21,14 @@ class test_defaults:
         val = object()
         assert self.defaults.Option.typemap['any'](val) is val
 
+    def test_list_and_bytes_options_to_python(self):
+        ns = self.defaults.NAMESPACES
+        assert ns['accept_content'].to_python('json,msgpack') == ['json', 'msgpack']
+        assert ns['result_accept_content'].to_python('json') == ['json']
+        assert ns['cassandra']['servers'].to_python('host1, host2') == ['host1', 'host2']
+        assert ns['security']['key_password'].to_python('secret') == b'secret'
+        assert ns['security']['key_password'].to_python(b'secret') == b'secret'
+
     def test_compat_indices(self):
         assert not any(key.isupper() for key in DEFAULTS)
         assert not any(key.islower() for key in _OLD_DEFAULTS)
