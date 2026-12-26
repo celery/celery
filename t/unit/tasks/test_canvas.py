@@ -2240,6 +2240,119 @@ class test_chain(CanvasCase):
         # real task of the spliced inner chain carries the partial args.
         assert inner.tasks[1].args == (5, 10)
 
+    @pytest.mark.parametrize('task_protocol,use_link', [(1, None), (2, True)])
+    def test_frozen_chain_link_error_protocol_v1_no_duplicate_callbacks(
+        self, task_protocol, use_link,
+    ):
+        """Regression for #6737: freezing a link-based chain with link_error
+        must not duplicate linked callbacks on dispatch.
+        """
+        self.app.conf.task_protocol = task_protocol
+        t1 = self.add.s(1, 1)
+        t2 = self.add.s(2)
+        t3 = self.add.s(3)
+        err = self.add.s(99)
+        c = _chain(t1, t2, t3, app=self.app, use_link=use_link)
+        c.link_error(err)
+
+        frozen = c.freeze()
+        assert 'link' not in t1.options
+        assert 'link' not in t2.options
+
+        with patch.object(self.app.amqp, 'send_task_message') as send:
+            res = c.apply_async()
+
+        assert res.id == frozen.id
+        assert res.parent.id == frozen.parent.id
+        assert res.parent.parent.id == frozen.parent.parent.id
+
+        payload = send.call_args.args[2].body
+        meta = payload if task_protocol == 1 else payload[2]
+        assert meta['errbacks'] == [err]
+        assert len(meta['callbacks']) == 1
+
+        cb2 = meta['callbacks'][0]
+        assert cb2['options']['task_id'] == t2.id
+        assert cb2['options']['link_error'] == [err]
+        assert len(cb2['options']['link']) == 1
+
+        cb3 = cb2['options']['link'][0]
+        assert cb3['options']['task_id'] == t3.id
+        assert cb3['options']['link_error'] == [err]
+
+    def test_frozen_chain_apply_async_link_and_link_error_protocol_v1(self):
+        """Freezing under protocol 1 must not drop runtime link or duplicate
+        callbacks when link/link_error are passed to apply_async().
+        """
+        self.app.conf.task_protocol = 1
+        t1 = self.add.s(1, 1)
+        t2 = self.add.s(2)
+        after = self.add.s(10)
+        err = self.add.s(99)
+        c = chain(t1, t2, app=self.app)
+        c.freeze()
+
+        with patch.object(self.app.amqp, 'send_task_message') as send:
+            c.apply_async(link=after, link_error=err)
+
+        payload = send.call_args.args[2].body
+        assert payload['errbacks'] == [err]
+        assert len(payload['callbacks']) == 1
+        cb2 = payload['callbacks'][0]
+        assert cb2['options']['task_id'] == t2.id
+        assert cb2['options']['link'] == [after]
+        assert cb2['options']['link_error'] == [err]
+
+    def test_frozen_chain_preserves_existing_task_link_protocol_v1(self):
+        """Existing per-task links are preserved alongside the chain link
+        when a frozen chain is dispatched under protocol 1.
+        """
+        self.app.conf.task_protocol = 1
+        side_cb = self.add.s(50)
+        t1 = self.add.s(1, 1)
+        t1.link(side_cb)
+        t2 = self.add.s(2)
+        err = self.add.s(99)
+        c = chain(t1, t2, app=self.app)
+        c.link_error(err)
+
+        c.freeze()
+        assert t1.options['link'] == [side_cb]
+
+        with patch.object(self.app.amqp, 'send_task_message') as send:
+            c.apply_async()
+
+        payload = send.call_args.args[2].body
+        assert len(payload['callbacks']) == 2
+        assert payload['callbacks'][0] == side_cb
+        assert payload['callbacks'][1]['options']['task_id'] == t2.id
+        assert payload['callbacks'][1]['options']['link_error'] == [err]
+
+    def test_chord_with_chain_body_and_link_error_protocol_v1(self):
+        """chord.run() freezes its chain body before publishing; dispatching
+        that body under protocol 1 must not duplicate its callbacks (#6737).
+        """
+        self.app.conf.task_protocol = 1
+        err = self.add.s(99)
+        body = chain(self.add.s(1), self.add.s(2), app=self.app)
+        ch = chord(
+            [self.add.si(1, 1), self.add.si(2, 2)],
+            body,
+            app=self.app,
+        )
+        ch.link_error(err)
+
+        with patch.object(self.app.amqp, 'send_task_message') as send:
+            ch.apply_async()
+
+        frozen_body = send.call_args.args[2].body['chord']
+        with patch.object(self.app.amqp, 'send_task_message') as send_body:
+            frozen_body.apply_async(([2, 4],))
+
+        body_payload = send_body.call_args.args[2].body
+        assert len(body_payload['callbacks']) == 1
+        assert body_payload['callbacks'][0]['options']['link_error'] == [err]
+
 
 class test_group(CanvasCase):
     def test_repr(self):

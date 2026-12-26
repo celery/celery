@@ -1503,8 +1503,10 @@ class _chain(Signature):
             i += 1
 
             if prev_task:
-                if use_link:
-                    # link previous task to this task.
+                if use_link and clone:
+                    # Only link execution copies; freezing (clone=False) must
+                    # not mutate the chain's tasks with stale links that would
+                    # be duplicated or miss options added at dispatch (#6737).
                     task.link(prev_task)
 
                 if prev_res and not prev_res.parent:
