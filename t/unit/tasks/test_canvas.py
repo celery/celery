@@ -875,6 +875,14 @@ class test_chain(CanvasCase):
         assert result.parent.parent
         assert result.parent.parent.parent is None
 
+    def test_unfrozen_chain_gets_a_new_result_id_on_reuse(self):
+        workflow = chain(self.add.s(0), self.add.s(0))
+
+        first = workflow.delay(1)
+        second = workflow.delay(2)
+
+        assert first.id != second.id
+
     @pytest.mark.parametrize("chain_type", (_chain, chain_subclass))
     def test_splices_chains(self, chain_type):
         c = chain_type(
@@ -1090,11 +1098,13 @@ class test_chain(CanvasCase):
         assert isinstance(leading, _chain)
         assert [t.task for t in leading.tasks] == [self.add.name]
 
-    def test_prepare_steps_set_last_task_id_to_chain(self):
+    def test_freeze_set_last_task_id_to_chain(self):
         last_task = self.add.s(2).set(task_id='42')
         c = self.add.s(4) | last_task
         assert c.id is None
         tasks, _ = c.prepare_steps((), {}, c.tasks, last_task_id=last_task.id)
+        assert c.id is None
+        c.freeze()
         assert c.id == last_task.id
 
     def test_group_to_chord(self):
