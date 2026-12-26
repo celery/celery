@@ -124,13 +124,16 @@ class test_Consumer(ConsumerTestCase):
             assert self.app.conf.broker_connection_timeout is None
 
     def test_limit_moved_to_pool(self):
-        with patch('celery.worker.consumer.consumer.task_reserved') as task_reserved:
-            c = self.get_consumer()
-            c.on_task_request = Mock(name='on_task_request')
-            request = Mock(name='request')
-            c._limit_move_to_pool(request)
-            task_reserved.assert_called_with(request)
-            c.on_task_request.assert_called_with(request)
+        c = self.get_consumer()
+        c.on_task_request = Mock(name='on_task_request')
+        request = Mock(name='request')
+        # Waiting rate-limited tasks are reserved in _limit_task; moving
+        # to the pool only clears the waiting marker and runs the request.
+        from celery.worker import state as worker_state
+        worker_state.rate_limit_waiting_requests.add(request)
+        c._limit_move_to_pool(request)
+        assert request not in worker_state.rate_limit_waiting_requests
+        c.on_task_request.assert_called_with(request)
 
     def test_update_prefetch_count(self):
         c = self.get_consumer()
@@ -460,10 +463,16 @@ class test_Consumer(ConsumerTestCase):
 
         with patch(
             'celery.worker.consumer.consumer.Consumer._schedule_bucket_request'
-        ) as task_reserved:
+        ) as schedule_bucket, patch(
+            'celery.worker.consumer.consumer.task_reserved'
+        ) as task_reserved, patch(
+            'celery.worker.consumer.consumer.rate_limit_waiting_requests'
+        ) as waiting:
             c._limit_task(request, bucket, 1)
+            task_reserved.assert_called_with(request)
+            waiting.add.assert_called_with(request)
             bucket.add.assert_called_with((request, 1))
-            task_reserved.assert_called_with(bucket)
+            schedule_bucket.assert_called_with(bucket)
 
     def test_post_eta(self):
         c = self.get_consumer()
@@ -473,11 +482,17 @@ class test_Consumer(ConsumerTestCase):
 
         with patch(
             'celery.worker.consumer.consumer.Consumer._schedule_bucket_request'
-        ) as task_reserved:
+        ) as schedule_bucket, patch(
+            'celery.worker.consumer.consumer.task_reserved'
+        ) as task_reserved, patch(
+            'celery.worker.consumer.consumer.rate_limit_waiting_requests'
+        ) as waiting:
             c._limit_post_eta(request, bucket, 1)
             c.qos.decrement_eventually.assert_called_with()
+            task_reserved.assert_called_with(request)
+            waiting.add.assert_called_with(request)
             bucket.add.assert_called_with((request, 1))
-            task_reserved.assert_called_with(bucket)
+            schedule_bucket.assert_called_with(bucket)
 
     def waiting_bucket(self):
         bucket = Mock(name='bucket')

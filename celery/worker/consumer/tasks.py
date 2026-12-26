@@ -76,7 +76,14 @@ class Tasks(bootsteps.StartStopStep):
             def can_consume(self):
                 # Prefer autoscaler's max_concurrency if set; otherwise fall back to pool size
                 limit = getattr(c.controller, "max_concurrency", None) or c.pool.num_processes
-                if len(state.reserved_requests) >= limit:
+                # Rate-limited waiting tasks are reserved for inspect, but they
+                # are not occupying a pool slot yet so they must not block
+                # prefetch of unlimited work.
+                # waiting ⊆ reserved while connection is healthy; on_close clears both.
+                occupying = (
+                    len(state.reserved_requests) - len(state.rate_limit_waiting_requests)
+                )
+                if occupying >= limit:
                     return False
                 return original_can_consume()
 
