@@ -1217,6 +1217,11 @@ They differ from :class:`~celery.group` in that:
 
 - the operation is sequential.
 
+In worker logs, the mapped task's name is followed by ``.map`` or
+``.starmap``, for example ``proj.tasks.add.starmap``. Chunks use the
+``.starmap`` suffix. This display name is specific to worker logs.
+Task events and ``celery inspect`` keep their usual names.
+
 For example using ``map``:
 
 .. code-block:: pycon
