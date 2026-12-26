@@ -389,7 +389,7 @@ def run_benchmarks():
     print("=" * 80)
     print()
     print("This benchmark measures backend operation counts, not wall-clock time.")
-    print("Operation counts are portable and prove the O(N) → O(1) complexity claim.")
+    print("Operation counts are portable and prove the O(N) -> O(1) complexity claim.")
     print()
 
     # Test group sizes
