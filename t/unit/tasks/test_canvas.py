@@ -4190,6 +4190,20 @@ class test_group_progress_tracking(CanvasCase):
         mock_set_size.assert_called_once()
         assert mock_set_size.call_args[0][1] == 3
 
+    def test_track_progress_eager_apply(self):
+        """track_progress also initializes progress for eager apply()."""
+        from unittest.mock import MagicMock, PropertyMock, patch
+
+        g = group([self.add.s(i, i) for i in range(3)], track_progress=True)
+        mock_set_size = MagicMock()
+
+        with patch.object(type(self.app.backend), 'supports_group_progress', PropertyMock(return_value=True)):
+            with patch.object(self.app.backend, 'set_group_progress_size', mock_set_size):
+                g.apply()
+
+        mock_set_size.assert_called_once()
+        assert mock_set_size.call_args[0][1] == 3
+
 
 class test_merge_dictionaries_parametrized(CanvasCase):
     @pytest.mark.parametrize('d1,d2,expected_result', [

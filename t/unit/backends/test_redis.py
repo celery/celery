@@ -4540,3 +4540,19 @@ class test_Redis_GroupProgress(basetest_RedisBackend):
 
         # The key verification is that they match, ensuring seen set doesn't have infinite TTL
         assert pkey_ttl == seen_ttl, f"TTL should match: pkey={pkey_ttl}, seen={seen_ttl}"
+
+    def test_delete_group_removes_progress_keys(self):
+        """Deleting a group removes its progress tracking keys."""
+        group_id = 'test-group-delete'
+        self.b.set_group_progress_size(group_id, 3)
+        self.b.increment_group_progress(group_id, 'task-1')
+
+        pkey = self.b.get_key_for_group(group_id, '.p')
+        seen_key = self.b.get_key_for_group(group_id, '.p.seen')
+        assert self.b.client.type(pkey) == b'hash'
+        assert self.b.client.type(seen_key) == b'set'
+
+        self.b.delete_group(group_id)
+
+        assert self.b.client.type(pkey) == b'none'
+        assert self.b.client.type(seen_key) == b'none'
