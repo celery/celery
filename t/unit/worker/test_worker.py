@@ -19,6 +19,7 @@ from kombu.transport.memory import Transport
 from kombu.utils.uuid import uuid
 
 import t.skip
+from celery import signals
 from celery.apps.worker import safe_say
 from celery.bootsteps import CLOSE, RUN, TERMINATE, StartStopStep
 from celery.concurrency.base import BasePool
@@ -27,6 +28,7 @@ from celery.exceptions import (ImproperlyConfigured, InvalidTaskError, TaskRevok
 from celery.platforms import EX_FAILURE
 from celery.utils.nodenames import worker_direct
 from celery.utils.serialization import pickle
+from celery.utils.sysinfo import CpuBudget
 from celery.utils.timer2 import Timer
 from celery.worker import autoscale, components, consumer, state
 from celery.worker import worker as worker_module
@@ -903,6 +905,87 @@ class test_WorkController(ConsumerCase):
         self.worker.terminate()
         self.worker.blueprint.stop.assert_called_once()
 
+    def test_terminate_sends_worker_shutdown(self):
+        # Issue 11092: a cold shutdown (SIGQUIT) never sent worker_shutdown,
+        # so handlers that flush metrics or close connections there never ran.
+        with patch('celery.signals.worker_shutdown') as ws:
+            self.worker.blueprint = Mock(name='blueprint')
+            self.worker.blueprint.state = RUN
+            self.worker.terminate()
+            ws.send.assert_called_once_with(sender=self.worker)
+
+    def test_terminate_sends_worker_shutdown_once(self):
+        # terminate() is a no-op once the blueprint is already terminating,
+        # so a second cold shutdown must not re-fire the signal.
+        with patch('celery.signals.worker_shutdown') as ws:
+            self.worker.blueprint = Mock(name='blueprint')
+            self.worker.blueprint.state = RUN
+            self.worker.terminate()
+            self.worker.blueprint.state = TERMINATE
+            self.worker.terminate()
+            ws.send.assert_called_once_with(sender=self.worker)
+
+    def test_stop_then_terminate_sends_worker_shutdown_once(self):
+        # A warm stop() leaves the blueprint in TERMINATE, so a later
+        # terminate() must not re-fire the signal.  This guards against a
+        # future Blueprint.stop() change that stops setting the state.
+        with patch('celery.signals.worker_shutdown') as ws:
+            self.worker.blueprint = Mock(name='blueprint')
+            self.worker.blueprint.state = RUN
+
+            def stop(*args, **kwargs):
+                self.worker.blueprint.state = TERMINATE
+            self.worker.blueprint.stop.side_effect = stop
+
+            self.worker.stop()
+            self.worker.terminate()
+            ws.send.assert_called_once_with(sender=self.worker)
+
+    def test_terminate_sends_worker_shutdown_after_the_teardown(self):
+        # As stop() does: a handler runs once the pool and consumer are down.
+        calls = []
+        self.worker.blueprint = Mock(name='blueprint')
+        self.worker.blueprint.state = RUN
+        with patch.object(self.worker, '_shutdown',
+                          side_effect=lambda **kw: calls.append('teardown')), \
+                patch('celery.signals.worker_shutdown') as ws:
+            ws.send.side_effect = lambda **kw: calls.append('worker_shutdown')
+            self.worker.terminate()
+        assert calls == ['teardown', 'worker_shutdown']
+
+    def test_terminate_in_sighandler_sends_worker_shutdown(self):
+        # A pool that is not signal safe is not torn down from a signal
+        # handler.  The signal is still sent, as stop() sends it.
+        self.worker.blueprint = Mock(name='blueprint')
+        self.worker.blueprint.state = RUN
+        self.worker.pool = Mock(name='pool', signal_safe=False)
+        with patch.object(self.worker, '_shutdown') as shutdown, \
+                patch('celery.signals.worker_shutdown') as ws:
+            self.worker.terminate(in_sighandler=True)
+        shutdown.assert_not_called()
+        ws.send.assert_called_once_with(sender=self.worker)
+
+    @pytest.mark.parametrize('calls', [
+        ('stop',), ('terminate',),
+        ('stop', 'stop'), ('stop', 'terminate'),
+        ('terminate', 'terminate'), ('terminate', 'stop'),
+        ('stop', 'terminate', 'stop'), ('terminate', 'stop', 'terminate'),
+    ])
+    def test_worker_shutdown_is_sent_once_for_any_order_of_stops(self, calls):
+        # Whatever order the warm and cold paths run in, with the blueprint
+        # moving to TERMINATE as the real one does.
+        self.worker.blueprint = Mock(name='blueprint')
+        self.worker.blueprint.state = RUN
+
+        def teardown(*args, **kwargs):
+            self.worker.blueprint.state = TERMINATE
+        self.worker.blueprint.stop.side_effect = teardown
+
+        with patch('celery.signals.worker_shutdown') as ws:
+            for call in calls:
+                getattr(self.worker, call)()
+        ws.send.assert_called_once_with(sender=self.worker)
+
     def test_terminate_bounds_open_broker_sockets(self):
         # Cold paths that never run on_cold_shutdown (WorkerTerminate raised
         # by the consumer, embedded callers) all land in terminate().
@@ -964,6 +1047,288 @@ class test_WorkController(ConsumerCase):
             timer_cls='celery.utils.timer2.Timer',
         )
         assert worker.autoscaler
+
+    def test_concurrency_explicit_int_unchanged(self):
+        worker = self.app.WorkController(
+            concurrency=4, pool_cls='prefork', loglevel=0,
+        )
+        assert worker.concurrency == 4
+
+    def test_concurrency_string_int_is_coerced(self):
+        # Env vars and direct ``app.conf.worker_concurrency = "4"`` set
+        # the value as a string; worker.setup_instance must coerce it.
+        worker = self.app.WorkController(
+            concurrency='4', pool_cls='prefork', loglevel=0,
+        )
+        assert worker.concurrency == 4
+
+    def test_concurrency_string_garbage_falls_back_to_cpu_count(self):
+        # Invalid strings are treated as unset and fall through to cpu_count,
+        # with a warning so the operator sees their config was rejected.
+        # self.logger is worker_module.logger, mocked in setup_method.
+        with patch('celery.worker.worker.cpu_count', return_value=7):
+            worker = self.app.WorkController(
+                concurrency='not-a-number',
+                pool_cls='prefork',
+                loglevel=0,
+            )
+        assert worker.concurrency == 7
+        # The message is deferred to on_start() because setup_instance()
+        # runs before logging is configured.
+        worker.on_start()
+        warning_calls = [
+            call for call in self.logger.warning.call_args_list
+            if any('not-a-number' in str(a) for a in call.args)
+        ]
+        assert warning_calls, (
+            f"expected warning mentioning 'not-a-number'; "
+            f"got: {self.logger.warning.call_args_list}"
+        )
+
+    @patch('celery.worker.worker.cpu_budget')
+    def test_concurrency_auto_resolution_logged_on_start(
+        self, mock_budget,
+    ):
+        # setup_instance() runs before logging handlers exist, so the
+        # resolution message must be deferred to on_start() or it is
+        # silently dropped in a real worker (caught by the smoke tests).
+        mock_budget.return_value = CpuBudget(2, 8, 2.0)
+        worker = self.app.WorkController(
+            concurrency='auto', pool_cls='prefork', loglevel=0,
+        )
+        assert not self.logger.info.called
+        assert worker._pending_concurrency_log is not None
+        worker.on_start()
+        info_calls = [
+            call for call in self.logger.info.call_args_list
+            if "worker_concurrency='auto' resolved to" in str(call.args)
+        ]
+        assert info_calls
+        assert worker._pending_concurrency_log is None
+
+    @patch('celery.worker.worker.cpu_budget')
+    def test_concurrency_auto_prefork_caps_to_cgroup(
+        self, mock_budget,
+    ):
+        mock_budget.return_value = CpuBudget(2, 8, 2.0)
+        worker = self.app.WorkController(
+            concurrency='auto', pool_cls='prefork', loglevel=0,
+        )
+        mock_budget.assert_called_once_with(use_cgroup_quota=True)
+        assert worker.concurrency == 2
+
+    @patch('celery.worker.worker.cpu_budget')
+    def test_concurrency_auto_solo_no_cap(self, mock_budget):
+        # solo.TaskPool hard-codes ``limit = 1``; ``concurrency`` only feeds
+        # prefetch there, so the cgroup quota is not consulted.
+        mock_budget.return_value = CpuBudget(8, 8, None)
+        worker = self.app.WorkController(
+            concurrency='auto', pool_cls='solo', loglevel=0,
+        )
+        mock_budget.assert_called_once_with(use_cgroup_quota=False)
+        assert worker.concurrency == 8
+        worker.on_start()
+        assert any(
+            "only sizes the prefork pool" in call.args[0]
+            and 'solo' in call.args
+            for call in self.logger.info.call_args_list
+        )
+
+    @patch('celery.worker.worker.cpu_budget')
+    def test_concurrency_auto_prefork_subclass_caps_to_cgroup(
+        self, mock_budget,
+    ):
+        # Classification is by ``issubclass``, so a user subclass living in
+        # an arbitrary module is still treated as CPU-bound.
+        from celery.concurrency.prefork import TaskPool as PreforkPool
+
+        class MyPool(PreforkPool):
+            pass
+        MyPool.__module__ = 'myproj.pools'
+
+        mock_budget.return_value = CpuBudget(2, 8, 2.0)
+        worker = self.app.WorkController(
+            concurrency='auto', pool_cls=MyPool, loglevel=0,
+        )
+        mock_budget.assert_called_once_with(use_cgroup_quota=True)
+        assert worker.concurrency == 2
+        assert worker.pool_cls is MyPool
+        assert worker._pending_concurrency_log[2][1].startswith('myproj.pools:')
+
+    @patch('celery.worker.worker.cpu_budget')
+    def test_concurrency_auto_no_quota_logged(self, mock_budget):
+        # No cgroup quota anywhere in the chain: the INFO line says so
+        # instead of silently reporting the host count.
+        mock_budget.return_value = CpuBudget(8, 8, None)
+        worker = self.app.WorkController(
+            concurrency='auto', pool_cls='prefork', loglevel=0,
+        )
+        assert worker.concurrency == 8
+        worker.on_start()
+        assert any(
+            'no cgroup cpu quota found' in str(call.args)
+            for call in self.logger.info.call_args_list
+        )
+
+    @patch('celery.worker.worker.cpu_budget')
+    def test_concurrency_auto_resolved_after_worker_init(self, mock_budget):
+        # worker_init handlers may monkey-patch (gevent/eventlet), so the pool
+        # class must not be imported before the signal is sent.
+        mock_budget.return_value = CpuBudget(2, 8, 2.0)
+        from celery.concurrency.prefork import TaskPool as PreforkPool
+        seen = []
+
+        def on_worker_init(sender, **kwargs):
+            seen.append((sender.pool_cls, sender.concurrency))
+
+        signals.worker_init.connect(on_worker_init, weak=False)
+        try:
+            with patch(
+                'celery.worker.worker._concurrency.get_implementation',
+                wraps=worker_module._concurrency.get_implementation,
+            ) as gi:
+                worker = self.app.WorkController(
+                    concurrency='auto', pool_cls='prefork', loglevel=0,
+                )
+        finally:
+            signals.worker_init.disconnect(on_worker_init)
+        assert seen == [('prefork', 'auto')]
+        gi.assert_called_once_with('prefork')
+        assert worker.pool_cls is PreforkPool
+        assert worker.concurrency == 2
+
+    @patch('celery.worker.worker.cpu_budget')
+    def test_concurrency_auto_gevent_no_cap(self, mock_budget):
+        # gevent is an optional extra; skip if not installed in this env.
+        pytest.importorskip('gevent')
+        mock_budget.return_value = CpuBudget(8, 8, None)
+        worker = self.app.WorkController(
+            concurrency='auto', pool_cls='gevent', loglevel=0,
+        )
+        mock_budget.assert_called_once_with(use_cgroup_quota=False)
+        assert worker.concurrency == 8
+
+    @patch('celery.worker.worker.cpu_budget')
+    def test_concurrency_auto_eventlet_no_cap(self, mock_budget):
+        # eventlet is an optional extra; skip if not installed in this env.
+        pytest.importorskip('eventlet')
+        mock_budget.return_value = CpuBudget(8, 8, None)
+        worker = self.app.WorkController(
+            concurrency='auto', pool_cls='eventlet', loglevel=0,
+        )
+        mock_budget.assert_called_once_with(use_cgroup_quota=False)
+        assert worker.concurrency == 8
+
+    @patch('celery.worker.worker.cpu_budget')
+    def test_concurrency_auto_threads_no_cap(self, mock_budget):
+        mock_budget.return_value = CpuBudget(8, 8, None)
+        worker = self.app.WorkController(
+            concurrency='auto', pool_cls='threads', loglevel=0,
+        )
+        mock_budget.assert_called_once_with(use_cgroup_quota=False)
+        assert worker.concurrency == 8
+
+    @patch('celery.worker.worker.cpu_budget')
+    def test_concurrency_auto_case_insensitive(self, mock_budget):
+        mock_budget.return_value = CpuBudget(2, 8, 2.0)
+        worker = self.app.WorkController(
+            concurrency='AUTO', pool_cls='prefork', loglevel=0,
+        )
+        mock_budget.assert_called_once_with(use_cgroup_quota=True)
+        assert worker.concurrency == 2
+
+    @patch('celery.worker.worker.cpu_budget')
+    def test_concurrency_auto_processes_alias_caps_to_cgroup(
+        self, mock_budget,
+    ):
+        # ``processes`` is the legacy alias for prefork; treat as CPU-bound.
+        mock_budget.return_value = CpuBudget(2, 8, 2.0)
+        worker = self.app.WorkController(
+            concurrency='auto', pool_cls='processes', loglevel=0,
+        )
+        mock_budget.assert_called_once_with(use_cgroup_quota=True)
+        assert worker.concurrency == 2
+
+    @patch('celery.worker.worker.cpu_budget')
+    def test_concurrency_auto_dotted_import_path_caps_to_cgroup(
+        self, mock_budget,
+    ):
+        # Celery docs use the dotted-path form for custom pool registration:
+        # ``worker_pool = 'celery.concurrency.prefork:TaskPool'``.
+        # It resolves to the prefork class, so ``auto`` must cap to cgroup.
+        mock_budget.return_value = CpuBudget(2, 8, 2.0)
+        worker = self.app.WorkController(
+            concurrency='auto',
+            pool_cls='celery.concurrency.prefork:TaskPool',
+            loglevel=0,
+        )
+        mock_budget.assert_called_once_with(use_cgroup_quota=True)
+        assert worker.concurrency == 2
+
+    @patch('celery.worker.worker.cpu_budget')
+    def test_concurrency_auto_class_object_caps_to_cgroup(
+        self, mock_budget,
+    ):
+        # If a caller passes the resolved class directly (instead of a name),
+        # branching must still recognize it as CPU-bound.
+        from celery.concurrency.prefork import TaskPool as PreforkPool
+        mock_budget.return_value = CpuBudget(2, 8, 2.0)
+        worker = self.app.WorkController(
+            concurrency='auto', pool_cls=PreforkPool, loglevel=0,
+        )
+        mock_budget.assert_called_once_with(use_cgroup_quota=True)
+        assert worker.concurrency == 2
+        # The CLI passes a class; the log must still name the alias.
+        assert worker._pending_concurrency_log[2][1] == 'prefork'
+
+    @patch('celery.worker.worker.cpu_budget')
+    def test_concurrency_auto_cli_overrides_config(self, mock_budget):
+        # The explicit ``concurrency`` arg (CLI ``-c``) wins over
+        # ``worker_concurrency`` in config via ``either``; ``auto`` rides
+        # through that precedence like any other value.
+        mock_budget.return_value = CpuBudget(2, 8, 2.0)
+        self.app.conf.worker_concurrency = 4
+        worker = self.app.WorkController(
+            concurrency='auto', pool_cls='prefork', loglevel=0,
+        )
+        mock_budget.assert_called_once_with(use_cgroup_quota=True)
+        assert worker.concurrency == 2  # auto-resolved, not the config 4
+
+    @patch('celery.worker.worker.cpu_budget')
+    def test_concurrency_auto_from_config(self, mock_budget):
+        # ``worker_concurrency = "auto"`` set in config (no CLI override)
+        # resolves the same way.
+        mock_budget.return_value = CpuBudget(2, 8, 2.0)
+        self.app.conf.worker_concurrency = 'auto'
+        worker = self.app.WorkController(pool_cls='prefork', loglevel=0)
+        mock_budget.assert_called_once_with(use_cgroup_quota=True)
+        assert worker.concurrency == 2
+
+    @patch('celery.worker.worker.cpu_budget')
+    def test_concurrency_int_cli_overrides_config_auto(self, mock_budget):
+        # The reverse: an explicit integer on the CLI wins over
+        # ``worker_concurrency = "auto"`` in config, and the cgroup read is
+        # never attempted.
+        self.app.conf.worker_concurrency = 'auto'
+        worker = self.app.WorkController(
+            concurrency=8, pool_cls='prefork', loglevel=0,
+        )
+        mock_budget.assert_not_called()
+        assert worker.concurrency == 8
+
+    @patch('celery.worker.worker.cpu_budget')
+    def test_concurrency_auto_with_autoscale(self, mock_budget):
+        # ``auto`` resolves without crashing when ``--autoscale`` is also
+        # given; the autoscale bounds take over sizing (max/min), while the
+        # resolved value is what min falls back to when autoscale is absent.
+        mock_budget.return_value = CpuBudget(2, 8, 2.0)
+        worker = self.app.WorkController(
+            concurrency='auto', autoscale=[10, 3], pool_cls='prefork',
+            loglevel=0,
+        )
+        assert worker.concurrency == 2
+        assert worker.max_concurrency == 10
+        assert worker.min_concurrency == 3
 
     @t.skip.if_win32
     @pytest.mark.sleepdeprived_patched_module(autoscale)

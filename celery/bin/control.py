@@ -144,8 +144,10 @@ def status(ctx, timeout, destination, json, **kwargs):
 
     if json:
         ctx.obj.echo(dumps(replies))
+        return
+
     nodecount = len(replies)
-    if not kwargs.get('quiet', False):
+    if not ctx.obj.quiet:
         ctx.obj.echo('\n{} {} online.'.format(
             nodecount, text.pluralize(nodecount, 'node')))
 

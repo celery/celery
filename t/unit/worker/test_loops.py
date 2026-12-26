@@ -1,18 +1,20 @@
 import errno
 import socket
+import threading
 from queue import Empty
 from unittest.mock import Mock
 
 import pytest
 from kombu.asynchronous import ERR, READ, WRITE, Hub
-from kombu.exceptions import DecodeError
+from kombu.asynchronous.timer import Timer
+from kombu.exceptions import ChannelError, DecodeError, OperationalError
 
 from celery.bootsteps import CLOSE, RUN
 from celery.exceptions import InvalidTaskError, WorkerLostError, WorkerShutdown, WorkerTerminate
 from celery.platforms import EX_FAILURE, EX_OK
 from celery.worker import state
 from celery.worker.consumer import Consumer
-from celery.worker.loops import _quick_drain, asynloop, synloop
+from celery.worker.loops import _enable_event_heartbeats, _quick_drain, asynloop, synloop
 
 
 class PromiseEqual:
@@ -66,6 +68,8 @@ class X:
         self.hub.readers = {}
         self.hub.timer = Mock(name='hub.timer')
         self.hub.timer._queue = [Mock()]
+        self.hub.timer.queue = []
+        self.obj.timer_entries_before_start = None
         self.hub.fire_timers = Mock(name='hub.fire_timers')
         self.hub.fire_timers.return_value = 1.7
         self.hub.poller = Mock(name='hub.poller')
@@ -130,6 +134,155 @@ def get_task_callback(*args, **kwargs):
     x.blueprint.state = CLOSE
     asynloop(*x.args)
     return x, x.consumer.on_message
+
+
+class test_event_heartbeats:
+
+    def setup_method(self):
+        self.connection = Mock(connection_errors=(OSError,),
+                               channel_errors=(ChannelError,))
+        self.connection.get_heartbeat_interval.return_value = 20
+        self.dispatcher = Mock(connection=self.connection,
+                               mutex=threading.Lock())
+        self.timer = Mock()
+
+    def tick(self):
+        _enable_event_heartbeats(self.timer, self.dispatcher)
+        _, callback, args = self.timer.call_repeatedly.call_args.args
+        return lambda: callback(*args)
+
+    @pytest.mark.parametrize('stage', ['drain_events', 'heartbeat_check'])
+    def test_reconnect_after_connection_error(self, stage):
+        tick = self.tick()
+        getattr(self.connection, stage).side_effect = OSError('reset')
+        tick()
+        self.connection.collect.assert_called_once_with()
+        self.dispatcher.flush.assert_not_called()
+
+        self.connection.connected = False
+        getattr(self.connection, stage).side_effect = None
+        tick()
+        self.connection.ensure_connection.assert_called_once_with(max_retries=0)
+        self.dispatcher.producer.revive.assert_called_once_with(
+            self.connection.channel.return_value)
+        self.dispatcher.flush.assert_called_once_with()
+        assert self.timer.call_repeatedly.call_count == 1
+
+    def test_channel_closed_during_drain(self):
+        self.connection.drain_events.side_effect = [ChannelError(), None, None]
+        tick = self.tick()
+        tick()
+        self.dispatcher.flush.assert_not_called()
+
+        tick()
+        tick()
+        self.connection.collect.assert_not_called()
+        self.connection.ensure_connection.assert_not_called()
+        self.connection.channel.assert_called_once_with()
+        self.dispatcher.producer.revive.assert_called_once_with(
+            self.connection.channel.return_value)
+        assert self.dispatcher.flush.call_count == 2
+
+    def test_channel_open_fails_after_reconnect(self):
+        self.connection.connected = False
+        channel = Mock()
+        self.connection.channel.side_effect = [ChannelError(), channel]
+        tick = self.tick()
+        tick()
+        self.connection.drain_events.assert_not_called()
+        self.dispatcher.flush.assert_not_called()
+
+        self.connection.connected = True
+        tick()
+        self.connection.ensure_connection.assert_called_once_with(max_retries=0)
+        self.connection.collect.assert_not_called()
+        self.dispatcher.producer.revive.assert_called_once_with(channel)
+        self.dispatcher.flush.assert_called_once_with()
+
+    @pytest.mark.parametrize('stage', ['ensure_connection', 'channel'])
+    def test_failed_reconnect_waits_for_next_tick(self, stage):
+        self.connection.connected = False
+        getattr(self.connection, stage).side_effect = OperationalError('offline')
+        tick = self.tick()
+        tick()
+        tick()
+        assert self.connection.ensure_connection.call_count == 2
+        assert self.connection.collect.call_count == 2
+        self.connection.ensure_connection.assert_called_with(max_retries=0)
+        self.connection.drain_events.assert_not_called()
+        self.dispatcher.flush.assert_not_called()
+        assert self.timer.call_repeatedly.call_count == 1
+
+    @pytest.mark.parametrize('error', [
+        socket.timeout(), OSError(errno.EAGAIN, 'again'),
+        OSError(errno.EINTR, 'interrupted'),
+    ])
+    def test_empty_drain_still_checks_heartbeat(self, error):
+        self.connection.drain_events.side_effect = error
+        self.tick()()
+        self.connection.drain_events.assert_called_once_with(timeout=0.001)
+        self.connection.heartbeat_check.assert_called_once_with(2.0)
+        self.connection.collect.assert_not_called()
+        self.dispatcher.flush.assert_called_once_with()
+
+    def test_closed_dispatcher_does_not_reconnect(self):
+        self.dispatcher.producer = None
+        self.tick()()
+        self.connection.ensure_connection.assert_not_called()
+        self.connection.drain_events.assert_not_called()
+
+    @pytest.mark.parametrize('enabled', ['no_connection', 'no_support', 'zero'])
+    def test_no_heartbeat(self, enabled):
+        if enabled == 'no_connection':
+            self.dispatcher.connection = None
+        elif enabled == 'no_support':
+            self.connection.supports_heartbeats = False
+        else:
+            self.connection.get_heartbeat_interval.return_value = 0
+        _enable_event_heartbeats(self.timer, self.dispatcher)
+        self.timer.call_repeatedly.assert_not_called()
+
+    def test_unexpected_error_is_not_connection_recovery(self):
+        self.connection.heartbeat_check.side_effect = ValueError('invalid')
+        with pytest.raises(ValueError, match='invalid'):
+            self.tick()()
+        self.connection.collect.assert_not_called()
+
+    def test_collect_connection_error_is_ignored(self):
+        self.connection.heartbeat_check.side_effect = OSError('reset')
+        self.connection.collect.side_effect = OSError('already closed')
+        self.tick()()
+        self.dispatcher.flush.assert_not_called()
+
+    def test_serializes_connection_access_with_publish(self):
+        def heartbeat_check(rate):
+            assert self.dispatcher.mutex.locked()
+
+        def flush():
+            assert not self.dispatcher.mutex.locked()
+
+        self.connection.heartbeat_check.side_effect = heartbeat_check
+        self.dispatcher.flush.side_effect = flush
+        self.tick()()
+
+    def test_recovery_retains_and_flushes_both_event_buffers(self):
+        dispatcher = self.app.events.Dispatcher(self.connection, enabled=False)
+        dispatcher.producer = self.dispatcher.producer
+        dispatcher._outbound_buffer.append(({'type': 'worker-heartbeat'}, 'worker.heartbeat'))
+        dispatcher._group_buffer['task'].append({'type': 'task-succeeded'})
+        self.dispatcher = dispatcher
+        tick = self.tick()
+        self.connection.heartbeat_check.side_effect = OSError('reset')
+        tick()
+        assert len(dispatcher._outbound_buffer) == 1
+        assert len(dispatcher._group_buffer['task']) == 1
+
+        self.connection.connected = False
+        self.connection.heartbeat_check.side_effect = None
+        tick()
+        assert not dispatcher._outbound_buffer
+        assert not dispatcher._group_buffer['task']
+        assert dispatcher.producer.publish.call_count == 2
 
 
 class test_asynloop:
@@ -467,18 +620,30 @@ class test_asynloop:
     def test_dispatcher_heartbeat_error(self):
         x = X(self.app, heartbeat=10)
         x.obj.event_dispatcher = Mock(name='event_dispatcher')
+        x.obj.event_dispatcher.mutex = threading.Lock()
         dispatcher_connection = x.obj.event_dispatcher.connection
+        dispatcher_connection.connection_errors = (OSError,)
         dispatcher_connection.get_heartbeat_interval.return_value = 20
         dispatcher_connection.heartbeat_check = Mock(
-            side_effect=RuntimeError('Dispatcher heartbeat error')
+            side_effect=OSError('Dispatcher heartbeat error')
         )
 
         def call_repeatedly(rate, fn, args):
             fn(*args)
 
         x.hub.timer.call_repeatedly = call_repeatedly
-        with pytest.raises(RuntimeError):
-            asynloop(*x.args)
+
+        def loop():
+            x.close()
+            yield
+
+        x.hub.create_loop = loop
+        x.hub.reset = Mock()
+        asynloop(*x.args)
+        dispatcher_connection.collect.assert_called_once_with()
+        x.connection.close.assert_not_called()
+        x.hub.reset.assert_not_called()
+        x.consumer.consume.assert_called_once_with()
 
     def test_no_heartbeat_support(self):
         x = X(self.app)
@@ -504,34 +669,96 @@ class test_asynloop:
             asynloop(*x.args)
         x.hub.reset.assert_called_once()
 
-    def test_hub_timer_cleared_on_connection_error(self):
-        # Stale timer entries (e.g. maybe_restore_messages) must be cleared
-        # when the event loop exits due to a connection error.  Without this,
-        # entries accumulated across reconnects can fire against the broken
-        # connection and crash the loop again before the new connection is
-        # fully established, causing a rapid restart loop.
-        x = X(self.app)
+    def _with_real_timer(self, x):
+        # Use a real timer, and register a periodic entry with the event loop
+        # the way the transport does (e.g. maybe_restore_messages).
+        x.hub.timer = Timer()
+        x.loop_entries = []
+
+        def register_with_event_loop(hub):
+            x.loop_entries.append(hub.timer.call_repeatedly(10, Mock()))
+        x.obj.register_with_event_loop.side_effect = register_with_event_loop
+        return x
+
+    def _error_after_first_poll(self, x):
         x.hub.readers = {6: Mock()}
-        x.hub.timer._queue = [1]
         x.hub.reset = Mock(name='hub.reset()')
         x.close_then_error(x.hub.poller.poll)
         x.hub.fire_timers.return_value = 33.37
         x.hub.poller.poll.return_value = []
+        return x
+
+    def _queued(self, timer):
+        return [scheduled.entry for scheduled in timer.queue]
+
+    def test_hub_timer_entries_cancelled_on_connection_error(self):
+        # Stale timer entries (e.g. maybe_restore_messages) must be cancelled
+        # when the event loop exits due to a connection error.  Without this,
+        # entries accumulated across reconnects can fire against the broken
+        # connection and crash the loop again before the new connection is
+        # fully established, causing a rapid restart loop.
+        x = self._error_after_first_poll(self._with_real_timer(X(self.app)))
         with pytest.raises(socket.error):
             asynloop(*x.args)
-        x.hub.timer.clear.assert_called_once()
+        assert x.loop_entries
+        assert all(entry.canceled for entry in x.loop_entries)
 
-    def test_hub_timer_not_cleared_on_graceful_shutdown(self):
-        # On graceful shutdown the timer queue must be left intact so that
+    def test_hub_timer_entries_cancelled_across_reconnects(self):
+        x = self._error_after_first_poll(self._with_real_timer(X(self.app)))
+        for _ in range(3):
+            x.blueprint.state = RUN
+            with pytest.raises(socket.error):
+                asynloop(*x.args)
+        assert len(x.loop_entries) == 3
+        assert all(entry.canceled for entry in x.loop_entries)
+
+    def test_hub_timer_entries_registered_when_connecting_cancelled(self):
+        # The transport registers its periodic entries when the consumer
+        # connects, before asynloop is called.  The consumer records the
+        # timer entries before it starts connecting, so these are cancelled
+        # as well.
+        x = self._error_after_first_poll(self._with_real_timer(X(self.app)))
+        worker_entry = x.hub.timer.call_repeatedly(5, Mock())
+        x.obj.timer_entries_before_start = {worker_entry}
+        transport_entry = x.hub.timer.call_repeatedly(10, Mock())
+        with pytest.raises(socket.error):
+            asynloop(*x.args)
+        assert transport_entry.canceled
+        assert not worker_entry.canceled
+
+    def test_hub_timer_keeps_other_entries_on_connection_error(self):
+        # The timer is shared with the rest of the worker: e.g. the
+        # soft/hard time limits of tasks that keep running across the
+        # reconnect are not registered again, so they must survive (#10888).
+        x = self._error_after_first_poll(self._with_real_timer(X(self.app)))
+        existing = x.hub.timer.call_after(60, Mock())
+        added_while_running = []
+
+        def fire_timers(propagate=()):
+            if not added_while_running:
+                added_while_running.append(
+                    x.hub.timer.call_after(60, Mock()))
+            return 33.37
+        x.hub.fire_timers.side_effect = fire_timers
+        with pytest.raises(socket.error):
+            asynloop(*x.args)
+        assert added_while_running
+        for entry in (existing, *added_while_running):
+            assert not entry.canceled
+            assert entry in self._queued(x.hub.timer)
+
+    def test_hub_timer_entries_kept_on_graceful_shutdown(self):
+        # On graceful shutdown the timer entries must be left intact so that
         # periodic timers (e.g. heartbeat) keep firing while the pool drains.
-        x = X(self.app)
+        x = self._with_real_timer(X(self.app))
         x.hub.reset = Mock(name='hub.reset()')
         x.hub.on_tick.add(x.closer(mod=2))
         asynloop(*x.args)
-        x.hub.timer.clear.assert_not_called()
+        assert x.loop_entries
+        assert not any(entry.canceled for entry in x.loop_entries)
 
-    def test_hub_timer_not_cleared_on_worker_shutdown(self):
-        x = X(self.app)
+    def test_hub_timer_entries_kept_on_worker_shutdown(self):
+        x = self._with_real_timer(X(self.app))
         x.hub.reset = Mock(name='hub.reset()')
         state.should_stop = 303
         try:
@@ -539,10 +766,10 @@ class test_asynloop:
                 asynloop(*x.args)
         finally:
             state.should_stop = None
-        x.hub.timer.clear.assert_not_called()
+        assert not any(entry.canceled for entry in x.loop_entries)
 
-    def test_hub_timer_not_cleared_on_worker_terminate(self):
-        x = X(self.app)
+    def test_hub_timer_entries_kept_on_worker_terminate(self):
+        x = self._with_real_timer(X(self.app))
         x.hub.reset = Mock(name='hub.reset()')
         state.should_terminate = True
         try:
@@ -550,40 +777,59 @@ class test_asynloop:
                 asynloop(*x.args)
         finally:
             state.should_terminate = None
-        x.hub.timer.clear.assert_not_called()
+        assert not any(entry.canceled for entry in x.loop_entries)
 
-    def test_hub_timer_clear_error_still_reraises_original(self):
-        # If hub.timer.clear() itself raises, the original connection error
-        # must still be propagated, not the cleanup error.
-        x = X(self.app)
-        x.hub.readers = {6: Mock()}
-        x.hub.timer._queue = [1]
-        x.hub.reset = Mock(name='hub.reset()')
-        x.hub.timer.clear = Mock(
-            name='hub.timer.clear()', side_effect=RuntimeError('clear failed')
+    def test_hub_timer_cancel_error_still_reraises_original(self):
+        # If cancelling the timer entries raises, the original connection
+        # error must still be propagated, not the cleanup error.
+        x = self._error_after_first_poll(self._with_real_timer(X(self.app)))
+        x.hub.timer.cancel = Mock(
+            name='hub.timer.cancel()', side_effect=RuntimeError('cancel failed')
         )
-        x.close_then_error(x.hub.poller.poll)
-        x.hub.fire_timers.return_value = 33.37
-        x.hub.poller.poll.return_value = []
         with pytest.raises(socket.error):
             asynloop(*x.args)
-        x.hub.timer.clear.assert_called_once()
+        x.hub.timer.cancel.assert_called_once()
 
-    def test_hub_timer_cleared_even_when_reset_raises(self):
-        # hub.timer.clear() must still be called even if hub.reset() raises.
-        # The two cleanup calls are in separate try/except blocks so that a
-        # failure in hub.reset() does not prevent stale timer entries from
-        # being discarded, avoiding stale timers persisting after a reset error.
-        x = X(self.app)
-        x.hub.readers = {6: Mock()}
-        x.hub.timer._queue = [1]
-        x.hub.reset = Mock(name='hub.reset()', side_effect=RuntimeError('reset failed'))
-        x.close_then_error(x.hub.poller.poll)
-        x.hub.fire_timers.return_value = 33.37
-        x.hub.poller.poll.return_value = []
+    def test_hub_timer_cancel_error_does_not_skip_other_entries(self):
+        # A failure to cancel one entry must not leave the connection's
+        # other entries live.
+        x = self._error_after_first_poll(self._with_real_timer(X(self.app)))
+
+        def register_with_event_loop(hub):
+            x.loop_entries.append(hub.timer.call_repeatedly(10, Mock()))
+            x.loop_entries.append(hub.timer.call_repeatedly(20, Mock()))
+        x.obj.register_with_event_loop.side_effect = register_with_event_loop
+        cancel, attempted = x.hub.timer.cancel, []
+
+        def cancel_failing_once(entry):
+            attempted.append(entry)
+            if len(attempted) == 1:
+                raise RuntimeError('cancel failed')
+            return cancel(entry)
+        x.hub.timer.cancel = cancel_failing_once
         with pytest.raises(socket.error):
             asynloop(*x.args)
-        x.hub.timer.clear.assert_called_once()
+        assert sorted(attempted, key=id) == sorted(x.loop_entries, key=id)
+        assert sum(entry.canceled for entry in x.loop_entries) == 1
+
+    def test_registered_timer_entries_recorded_on_consumer(self):
+        # The consumer cancels these if the connection fails before the
+        # loop is running (see Consumer._cancel_connection_timer_entries).
+        x = self._with_real_timer(X(self.app))
+        x.hub.on_tick.add(x.closer(mod=2))
+        asynloop(*x.args)
+        assert x.obj.timer_entries_registered == set(x.loop_entries)
+
+    def test_hub_timer_entries_cancelled_even_when_reset_raises(self):
+        # The timer entries must still be cancelled even if hub.reset()
+        # raises.  The two cleanup steps are in separate try/except blocks so
+        # that a failure in hub.reset() does not prevent stale timer entries
+        # from being discarded.
+        x = self._error_after_first_poll(self._with_real_timer(X(self.app)))
+        x.hub.reset.side_effect = RuntimeError('reset failed')
+        with pytest.raises(socket.error):
+            asynloop(*x.args)
+        assert all(entry.canceled for entry in x.loop_entries)
 
     def test_hub_not_reset_on_graceful_shutdown(self):
         x = X(self.app)
@@ -703,36 +949,53 @@ class test_synloop:
         assert x.obj.timer.call_repeatedly.call_count == 2
         last_call_args, _ = x.obj.timer.call_repeatedly.call_args
         assert last_call_args[0] == 20 / 2.0
-        x.obj.event_dispatcher.connection.drain_events.assert_called_once_with(timeout=0.1)
+        x.obj.event_dispatcher.mutex = threading.Lock()
+        x.obj.event_dispatcher.connection.connection_errors = (OSError,)
+        x.obj.event_dispatcher.connection.drain_events.assert_not_called()
+        last_call_args[1](*last_call_args[2])
+        x.obj.event_dispatcher.connection.drain_events.assert_called_once_with(timeout=0.001)
 
     def test_dispatcher_heartbeat_error(self):
         x = X(self.app, heartbeat=10)
         x.obj.pool.is_green = True
         x.obj.event_dispatcher = Mock(name='event_dispatcher')
+        x.obj.event_dispatcher.mutex = threading.Lock()
         dispatcher_connection = x.obj.event_dispatcher.connection
+        dispatcher_connection.connection_errors = (OSError,)
         dispatcher_connection.get_heartbeat_interval.return_value = 20
         dispatcher_connection.heartbeat_check = Mock(
             name='heartbeat_check',
-            side_effect=RuntimeError('Dispatcher heartbeat error')
+            side_effect=OSError('Dispatcher heartbeat error')
         )
 
         def call_repeatedly(rate, fn, args):
             fn(*args)
 
         x.obj.timer.call_repeatedly = call_repeatedly
-        with pytest.raises(RuntimeError):
-            synloop(*x.args)
+        x.connection.drain_events.side_effect = x.close
+        x.hub.reset = Mock()
+        synloop(*x.args)
+        dispatcher_connection.collect.assert_called_once_with()
+        x.connection.drain_events.assert_called_once_with(timeout=2.0)
+        x.connection.close.assert_not_called()
+        x.hub.reset.assert_not_called()
+        x.consumer.consume.assert_called_once_with()
 
     def test_dispatcher_drain_error_when_running(self):
         x = X(self.app, heartbeat=10)
         x.obj.pool.is_green = True
         x.obj.event_dispatcher = Mock(name='event_dispatcher')
+        x.obj.event_dispatcher.mutex = threading.Lock()
+        x.obj.event_dispatcher.connection.connection_errors = (OSError,)
         x.obj.event_dispatcher.connection.get_heartbeat_interval.return_value = 20
         x.obj.event_dispatcher.connection.drain_events.side_effect = (
             socket.error(errno.ECONNRESET, 'reset')
         )
-        with pytest.raises(socket.error):
-            synloop(*x.args)
+        x.obj.timer.call_repeatedly.side_effect = lambda rate, fn, args: fn(*args)
+        x.connection.drain_events.side_effect = x.close
+        synloop(*x.args)
+        x.obj.event_dispatcher.connection.collect.assert_called_once_with()
+        x.connection.drain_events.assert_called_once_with(timeout=2.0)
 
     def test_dispatcher_drain_error_ignored_when_closed(self):
         x = X(self.app, heartbeat=10)
@@ -747,7 +1010,7 @@ class test_synloop:
             x.blueprint.state = CLOSE
         x.connection.drain_events.side_effect = drain_events
         synloop(*x.args)
-        x.obj.event_dispatcher.connection.drain_events.assert_called_once()
+        x.obj.event_dispatcher.connection.drain_events.assert_not_called()
 
     def test_no_dispatcher_drain_without_heartbeat_support(self):
         x = X(self.app, heartbeat=10)

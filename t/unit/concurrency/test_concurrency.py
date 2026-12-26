@@ -5,10 +5,11 @@ from itertools import count
 from unittest.mock import Mock, patch
 
 import pytest
+from billiard.einfo import ExceptionInfo
 
 from celery import concurrency
 from celery.concurrency.base import BasePool, apply_target
-from celery.exceptions import WorkerShutdown, WorkerTerminate
+from celery.exceptions import TaskRevokedError, WorkerShutdown, WorkerTerminate
 
 
 class test_BasePool:
@@ -49,6 +50,39 @@ class test_BasePool:
             'callback': (4, (42,)),
         }
 
+    def test_apply_target__revoked_in_accept_callback(self):
+        target = Mock(name='target')
+        callback = Mock(name='callback')
+        accept_callback = Mock(
+            name='accept_callback',
+            side_effect=TaskRevokedError('revoked-task'),
+        )
+
+        assert apply_target(
+            target,
+            args=(1, 2),
+            callback=callback,
+            accept_callback=accept_callback,
+        ) is None
+
+        accept_callback.assert_called_once()
+        target.assert_not_called()
+        callback.assert_not_called()
+
+    def test_apply_target__other_error_in_accept_callback_is_raised(self):
+        target = Mock(name='target')
+        callback = Mock(name='callback')
+        accept_callback = Mock(
+            name='accept_callback',
+            side_effect=KeyError('other'),
+        )
+
+        with pytest.raises(KeyError):
+            apply_target(target, callback=callback, accept_callback=accept_callback)
+
+        target.assert_not_called()
+        callback.assert_not_called()
+
     def test_apply_target__propagate(self):
         target = Mock(name='target')
         target.side_effect = KeyError()
@@ -78,7 +112,11 @@ class test_BasePool:
         callback = Mock(name='callback')
         target.side_effect = BaseException()
         apply_target(target, callback=callback)
-        callback.assert_called()
+        callback.assert_called_once()
+        (failed, retval, runtime), = callback.call_args.args
+        assert failed
+        assert isinstance(retval, ExceptionInfo)
+        assert isinstance(runtime, float)
 
     @patch('celery.concurrency.base.reraise')
     def test_apply_target__raises_BaseException_raises_else(self, reraise):
