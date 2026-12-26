@@ -4175,6 +4175,21 @@ class test_group_progress_tracking(CanvasCase):
         # Verify set_group_progress_size was called before any task submission
         assert call_order == ['set_size', 'apply_async', 'apply_async', 'apply_async']
 
+    def test_track_progress_set_on_signature(self):
+        """track_progress passed to the group constructor is honored."""
+        from unittest.mock import MagicMock, PropertyMock, patch
+
+        g = group([self.add.s(i, i) for i in range(3)], track_progress=True)
+        mock_set_size = MagicMock()
+
+        with patch.object(type(self.app.backend), 'supports_group_progress', PropertyMock(return_value=True)):
+            with patch.object(self.app.backend, 'set_group_progress_size', mock_set_size):
+                with patch.object(self.app, 'send_task', return_value=self.app.AsyncResult('test-id')):
+                    g.apply_async()
+
+        mock_set_size.assert_called_once()
+        assert mock_set_size.call_args[0][1] == 3
+
 
 class test_merge_dictionaries_parametrized(CanvasCase):
     @pytest.mark.parametrize('d1,d2,expected_result', [
