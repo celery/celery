@@ -234,13 +234,13 @@ You can find more about Connection pool at `Django docs. <https://docs.djangopro
 
     When using Django's native PostgreSQL connection pooling
     (``OPTIONS["pool"]``) with the :ref:`prefork pool <concurrency>`,
-    Celery closes the connection pool after each task, and again when a
-    worker process starts, so the pool is not reused between tasks.
-    Pooling remains safe to use with prefork workers, but you will not
-    benefit from connection reuse. The ``CELERY_DB_REUSE_MAX`` setting
-    reduces how often Celery closes connections. See
-    `issue 10554 <https://github.com/celery/celery/issues/10554>`_
-    for discussion.
+    Celery closes database connections after each task, which releases
+    them back to Django's connection pool for reuse by later tasks.
+    The pool itself is closed only when a worker process starts, to
+    discard the pool inherited across the fork, since connections
+    cannot be shared between processes. The ``CELERY_DB_REUSE_MAX``
+    setting reduces how often Celery closes connections. See
+    `issue 10554 <https://github.com/celery/celery/issues/10554>`_.
 
 Extensions
 ==========

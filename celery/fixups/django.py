@@ -219,7 +219,10 @@ class DjangoWorkerFixup:
                 self._maybe_close_db_fd(c)
 
         # use the _ version to avoid DB_REUSE preventing the conn.close() call
-        self._close_database()
+        # close_pool=True: this process just forked and inherited the
+        # parent's connection pool, which must never be shared across
+        # processes, so discard it once here instead of per task.
+        self._close_database(close_pool=True)
         self.close_cache()
 
     def _maybe_close_db_fd(self, c: "BaseDatabaseWrapper") -> None:
@@ -254,22 +257,28 @@ class DjangoWorkerFixup:
         pool = self.worker.pool_cls if isinstance(self.worker.pool_cls, str) else self.worker.pool_cls.__module__
         return "prefork" in pool
 
-    def _close_database(self) -> None:
+    def _close_database(self, close_pool: bool = False) -> None:
         try:
             connections = self._db.connections.all(initialized_only=True)
         except TypeError:
             # Support Django < 4.1
             connections = self._db.connections.all()
 
-        is_prefork = self._is_prefork()
+        # Closing the pool is a process-lifecycle operation, not
+        # per-task cleanup: conn.close() already releases the
+        # connection back to Django's pool for reuse.  Only close
+        # the pool where the caller asks for it (worker process
+        # init, after forking) -- see #10554.
+        should_close_pool = close_pool and self._is_prefork()
 
         for conn in connections:
             try:
                 conn.close()
-                pool_enabled = self._settings.DATABASES.get(conn.alias, {}).get("OPTIONS", {}).get("pool")
-                if pool_enabled and is_prefork and hasattr(conn, "close_pool"):
-                    with contextlib.suppress(KeyError):
-                        conn.close_pool()
+                if should_close_pool and hasattr(conn, "close_pool"):
+                    pool_enabled = self._settings.DATABASES.get(conn.alias, {}).get("OPTIONS", {}).get("pool")
+                    if pool_enabled:
+                        with contextlib.suppress(KeyError):
+                            conn.close_pool()
             except self.interface_errors:
                 pass
             except self.DatabaseError as exc:
