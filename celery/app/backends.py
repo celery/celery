@@ -12,6 +12,11 @@ UNKNOWN_BACKEND = """
 Unknown result backend: {0!r}.  Did you spell that correctly? ({1!r})
 """
 
+# URL schemes where the '+' is part of the driver's own scheme rather
+# than a backend-alias separator, so the URL must not be split in
+# by_url().  Matched exactly against the full scheme.
+DRIVER_SCHEMES = ('mongodb+srv',)
+
 BACKEND_ALIASES = {
     'rpc': 'celery.backends.rpc.RPCBackend',
     'cache': 'celery.backends.cache:CacheBackend',
@@ -63,7 +68,16 @@ def by_url(backend=None, loader=None):
         url = backend
         scheme, _, _ = url.partition('://')
         if '+' in scheme:
-            backend, url = url.split('+', 1)
+            backend, rest = url.split('+', 1)
+            # The part after '+' is normally the driver's own scheme
+            # (e.g. 'db+sqlite://', 'cache+memcached://'), so it is
+            # stripped here and the remainder is passed as the URL.
+            # For driver schemes that themselves contain '+'
+            # (pymongo's 'mongodb+srv://'), stripping it would yield
+            # an unparsable URI ('srv://...'), so the full URL is
+            # passed through untouched instead.
+            if scheme not in DRIVER_SCHEMES:
+                url = rest
         else:
             backend = scheme
     return by_name(backend, loader), url

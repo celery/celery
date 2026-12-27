@@ -155,8 +155,11 @@ class MongoBackend(BaseBackend):
                 # This enables the use of replica sets and sharding.
                 # See pymongo.Connection() for more info.
                 host = self.host
+                # mongodb:// and mongodb+srv:// are complete URIs and
+                # must be passed to pymongo untouched; only plain
+                # hostnames get a scheme and port added.
                 if isinstance(host, str) \
-                   and not host.startswith('mongodb://'):
+                   and not host.startswith(('mongodb://', 'mongodb+srv://')):
                     host = f'mongodb://{host}:{self.port}'
             # don't change self.options
             conf = dict(self.options)
