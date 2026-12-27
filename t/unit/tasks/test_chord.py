@@ -4,6 +4,7 @@ from unittest.mock import Mock, PropertyMock, patch, sentinel
 
 import pytest
 from kombu.exceptions import OperationalError
+from kombu.serialization import dumps, loads
 
 from celery import canvas, group, result, states, uuid
 from celery.canvas import Signature
@@ -822,7 +823,7 @@ class test_add_to_chord:
         assert sig.options['chord'] == self.adds.request.chord
         sig.delay.assert_not_called()
         self.app.backend.add_to_chord.assert_called_with(
-            self.adds.request.group, sig.freeze(),
+            self.adds.request.group, sig.freeze(), run_id=None,
         )
 
         self.app.backend.reset_mock()
@@ -835,8 +836,63 @@ class test_add_to_chord:
         assert sig2.options['chord'] == self.adds.request.chord
         sig2.delay.assert_called_with()
         self.app.backend.add_to_chord.assert_called_with(
-            self.adds.request.group, sig2.freeze(),
+            self.adds.request.group, sig2.freeze(), run_id=None,
         )
+
+    @patch('celery.Celery.backend', new=PropertyMock(name='backend'))
+    def test_add_to_chord_scopes_the_chord_run(self):
+        # The run id embedded in the chord body scopes the backend's .t key,
+        # so dynamically added tasks count toward their own execution only.
+        sig = self.add.s(2, 2)
+        sig.delay = Mock(name='sig.delay')
+        self.adds.request.group = uuid()
+        self.adds.request.id = uuid()
+        chord_sig = self.add.s()
+        chord_sig['chord_run'] = 'run-1'
+        self.adds.request.chord = chord_sig
+
+        self.adds.run(sig)
+        self.app.backend.add_to_chord.assert_called_with(
+            self.adds.request.group, sig.freeze(), run_id='run-1',
+        )
+
+    @patch('celery.Celery.backend', new=PropertyMock(name='backend'))
+    def test_add_to_chord_with_backend_lacking_run_id(self):
+        # A third-party backend overriding add_to_chord() without run_id
+        # keeps working: the kwarg is only passed when accepted.
+        calls = []
+        self.app.backend.add_to_chord = (
+            lambda chord_id, result: calls.append((chord_id, result)))
+        sig = self.add.s(2, 2)
+        sig.delay = Mock(name='sig.delay')
+        self.adds.request.group = uuid()
+        self.adds.request.id = uuid()
+        chord_sig = self.add.s()
+        chord_sig['chord_run'] = 'run-1'
+        self.adds.request.chord = chord_sig
+
+        res = self.adds.run(sig, True)
+        assert res == sig
+        assert len(calls) == 1
+        assert calls[0][0] == self.adds.request.group
+
+    @patch('celery.Celery.backend', new=PropertyMock(name='backend'))
+    def test_add_to_chord_kwargs_backend_gets_run_id(self):
+        calls = []
+
+        def add_to_chord(chord_id, result, **kwargs):
+            calls.append((chord_id, result, kwargs))
+        self.app.backend.add_to_chord = add_to_chord
+        sig = self.add.s(2, 2)
+        sig.delay = Mock(name='sig.delay')
+        self.adds.request.group = uuid()
+        self.adds.request.id = uuid()
+        chord_sig = self.add.s()
+        chord_sig['chord_run'] = 'run-1'
+        self.adds.request.chord = chord_sig
+
+        self.adds.run(sig, True)
+        assert calls[0][2] == {'run_id': 'run-1'}
 
 
 class test_Chord_task(ChordCase):
@@ -860,7 +916,8 @@ class test_Chord_task(ChordCase):
         group1 = group(self.add.signature((i, i)) for i in range(group_size))
         result = Chord(group1, body)
 
-        self.app.backend.set_chord_size.assert_called_once_with(result.parent.id, group_size)
+        self.app.backend.set_chord_size.assert_called_once_with(
+            result.parent.id, group_size, run_id=body['chord_run'])
 
     @patch('celery.Celery.backend', new=PropertyMock(name='backend'))
     def test_run__chord_size_in_header_request(self):
@@ -880,6 +937,87 @@ class test_Chord_task(ChordCase):
             last = task.tasks[-1] if isinstance(task, canvas._chain) else task
             for sig in getattr(last, 'tasks', [last]):
                 assert sig.options['chord']['chord_size'] == 3
+
+    @patch('celery.Celery.backend', new=PropertyMock(name='backend'))
+    def test_run__chord_run_in_header_request(self):
+        # Each run of a chord carries a run id in the body embedded in its
+        # header tasks, so the backend can scope bookkeeping per execution.
+        header = group([self.add.s(1, 1), self.add.s(2, 2)])
+        body = self.add.s(0)
+        with patch.object(group, 'apply_async') as apply_async:
+            canvas.chord(header, body).run(header, body, ())
+        apply_async.assert_called_once()
+        run_id = body['chord_run']
+        assert run_id
+        for task in header.tasks:
+            assert task.options['chord']['chord_run'] == run_id
+
+    @patch('celery.Celery.backend', new=PropertyMock(name='backend'))
+    def test_run__chord_run_differs_between_runs(self):
+        # Reapplying a frozen chord is a new run: the run id must change even
+        # though the group id and task ids stay the same.
+        header = group([self.add.s(1, 1), self.add.s(2, 2)])
+        body = self.add.s(0)
+        with patch.object(group, 'apply_async'):
+            canvas.chord(header, body).run(header, body, ())
+            first = body['chord_run']
+            canvas.chord(header, body).run(header, body, ())
+            second = body['chord_run']
+        assert first != second
+
+    @patch('celery.Celery.backend', new=PropertyMock(name='backend'))
+    def test_run__set_chord_size_with_backend_lacking_run_id(self):
+        # A third-party backend overriding set_chord_size() without run_id
+        # keeps working: the kwarg is only passed when accepted.
+        calls = []
+        self.app.backend.set_chord_size = (
+            lambda group_id, chord_size: calls.append((group_id, chord_size)))
+        Chord = self.app.tasks['celery.chord']
+        body = self.add.signature()
+        group1 = group(self.add.signature((i, i)) for i in range(4))
+        result = Chord(group1, body)
+        assert len(calls) == 1
+        assert calls[0] == (result.parent.id, 4)
+
+    @patch('celery.Celery.backend', new=PropertyMock(name='backend'))
+    def test_run__set_chord_size_kwargs_backend_gets_run_id(self):
+        calls = []
+
+        def set_chord_size(group_id, chord_size, **kwargs):
+            calls.append((group_id, chord_size, kwargs))
+        self.app.backend.set_chord_size = set_chord_size
+        Chord = self.app.tasks['celery.chord']
+        body = self.add.signature()
+        group1 = group(self.add.signature((i, i)) for i in range(4))
+        Chord(group1, body)
+        assert calls[0][2] == {'run_id': body['chord_run']}
+
+    @patch('celery.Celery.backend', new=PropertyMock(name='backend'))
+    def test_run__chord_run_survives_message_serialization(self):
+        # The backend scopes its bookkeeping by the chord_run key of the
+        # chord embed, so the run id must survive being published in a task
+        # message and deserialized on the worker.
+        header = group([self.add.s(1, 1)])
+        body = self.add.s(0)
+        with patch.object(group, 'apply_async'):
+            canvas.chord(header, body).run(header, body, ())
+        chord_sig = header.tasks[0].options['chord']
+
+        message = self.app.amqp.as_task_v2(
+            'task-id', self.add.name, args=(1, 1), kwargs={},
+            chord=chord_sig,
+        )
+        # The message body crosses the wire serialized; decode it the way
+        # the worker does and check the chord embed still carries the id.
+        content_type, content_encoding, payload = dumps(
+            message.body, serializer='json')
+        _, _, embed = loads(
+            payload, content_type, content_encoding,
+            accept={'application/json'})
+        embedded = embed['chord']
+        assert embedded['chord_run'] == body['chord_run']
+        assert canvas.maybe_signature(
+            embedded, app=self.app).get('chord_run') == body['chord_run']
 
     @patch('celery.Celery.backend', new=PropertyMock(name='backend'))
     def test_run__chord_size_not_set_for_generator_header(self):

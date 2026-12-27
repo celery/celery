@@ -934,6 +934,21 @@ the base read-after-write claim instead: each copy stores its claim and
 reads it back, and a copy whose token is no longer the stored one treats
 the chord as already claimed by another copy.
 
+.. versionchanged:: 5.7
+
+    With the Redis result backend, each execution of a chord now uses its
+    own bookkeeping keys, so reapplying a frozen chord is a new run that
+    cannot reuse results recorded by a previous run of the same chord.
+    Keys abandoned by failed or superseded runs are left in place and
+    expire according to :setting:`result_chord_expires`.
+
+    During a rolling upgrade, deploy workers before publishers: a worker
+    running an older version ignores the run identifier and writes to the
+    legacy shared keys while a new publisher waits on run-scoped keys,
+    which can leave the chord incomplete. With an old publisher and a new
+    worker, the worker falls back to the legacy keys, so chords keep
+    working.
+
 Let's calculate the sum of the expression
 :math:`1 + 1 + 2 + 2 + 3 + 3 ... n + n` up to a hundred digits.
 

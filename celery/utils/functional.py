@@ -18,7 +18,7 @@ __all__ = (
     'LRUCache', 'is_list', 'maybe_list', 'memoize', 'mlazy', 'noop',
     'first', 'firstmethod', 'chunks', 'padlist', 'mattrgetter', 'uniq',
     'regen', 'dictfilter', 'lazy', 'maybe_evaluate', 'head_from_fun',
-    'maybe', 'fun_accepts_kwargs',
+    'maybe', 'fun_accepts_kwargs', 'fun_accepts_kwarg',
 )
 
 FUNHEAD_TEMPLATE = """
@@ -499,6 +499,34 @@ def fun_accepts_kwargs(fun):
         p for p in inspect.signature(fun).parameters.values()
         if p.kind == p.VAR_KEYWORD
     )
+
+
+def fun_accepts_kwarg(name, fun):
+    """Return true if function accepts the keyword argument ``name``.
+
+    Unlike :func:`fun_takes_argument` this only counts named parameters and
+    ``**kwargs``, so it can be used to decide whether a keyword argument may
+    safely be passed to an overridable method such as a result backend hook.
+    Callables that cannot be inspected (e.g. mocks) are assumed to accept
+    it.
+    """
+    if not inspect.isroutine(fun):
+        # Callable instances are inspected through their __call__ method;
+        # anything else (e.g. a mock) cannot be inspected reliably.
+        call = getattr(fun, '__call__', None)
+        if not inspect.isroutine(call):
+            return True
+        fun = call
+    try:
+        spec = inspect.getfullargspec(fun)
+    except TypeError:
+        return False
+    if spec.varkw or name in spec.kwonlyargs:
+        return True
+    # Positional-only parameters cannot be passed by keyword.
+    code = getattr(fun, '__code__', None)
+    posonly = code.co_posonlyargcount if code is not None else 0
+    return name in spec.args[posonly:]
 
 
 def maybe(typ, val):
