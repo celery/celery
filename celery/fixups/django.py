@@ -280,5 +280,5 @@ class DjangoWorkerFixup:
     def close_cache(self) -> None:
         try:
             self._cache.close_caches()
-        except (TypeError, AttributeError):
+        except (TypeError, AttributeError, ImportError):
             pass
