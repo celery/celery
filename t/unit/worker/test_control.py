@@ -1,5 +1,6 @@
 import socket
 import sys
+import threading
 import time
 from collections import defaultdict
 from datetime import datetime, timedelta
@@ -1251,4 +1252,99 @@ class test_ControlPanel:
             request.terminate.assert_called_once()
         finally:
             worker_state.active_requests.clear()
+            worker_state.revoked_stamps.clear()
+
+    def test_revoke_by_stamped_headers_concurrent_same_header(self):
+        state = self.create_state()
+        state.consumer = Mock()
+        first_entered_get = threading.Event()
+        second_started = threading.Event()
+
+        class SlowGetDict(dict):
+            def __init__(self):
+                super().__init__()
+                self.reads = 0
+
+            def get(self, key, default=None):
+                value = super().get(key, default)
+                self.reads += 1
+                if self.reads == 1:
+                    first_entered_get.set()
+                    second_started.wait(timeout=5)
+                    # Give the second thread a window to race into get()
+                    # if read-modify-write updates are not serialized.
+                    time.sleep(0.05)
+                return value
+
+        orig_revoked_stamps = worker_state.revoked_stamps
+        slow_dict = SlowGetDict()
+        worker_state.revoked_stamps = slow_dict
+        errors = []
+
+        def revoke_first():
+            try:
+                control.revoke_by_stamped_headers(state, {'h': ['a1']})
+            except Exception as exc:  # pragma: no cover
+                errors.append(exc)
+
+        def revoke_second():
+            try:
+                first_entered_get.wait(timeout=5)
+                second_started.set()
+                control.revoke_by_stamped_headers(state, {'h': ['b1']})
+            except Exception as exc:  # pragma: no cover
+                errors.append(exc)
+
+        t1 = threading.Thread(target=revoke_first)
+        t2 = threading.Thread(target=revoke_second)
+        try:
+            t1.start()
+            t2.start()
+            t1.join(timeout=10)
+            t2.join(timeout=10)
+            assert not errors
+            assert sorted(slow_dict['h']) == ['a1', 'b1']
+        finally:
+            worker_state.revoked_stamps = orig_revoked_stamps
+            worker_state.revoked_stamps.clear()
+
+    def test_revoke_by_stamped_headers_concurrent_threads_preserve_all_stamps(self):
+        state = self.create_state()
+        state.consumer = Mock()
+        num_threads = 8
+        stamps_per_thread = 25
+        start_barrier = threading.Barrier(num_threads)
+        errors = []
+
+        def worker(tid):
+            try:
+                start_barrier.wait(timeout=5)
+                for idx in range(stamps_per_thread):
+                    control.revoke_by_stamped_headers(
+                        state,
+                        {'batch_id': [f't{tid}-s{idx}']},
+                    )
+            except Exception as exc:  # pragma: no cover
+                errors.append(exc)
+
+        worker_state.revoked_stamps.clear()
+        threads = [
+            threading.Thread(target=worker, args=(tid,))
+            for tid in range(num_threads)
+        ]
+        try:
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(timeout=10)
+
+            assert not errors
+            expected = {
+                f't{tid}-s{idx}'
+                for tid in range(num_threads)
+                for idx in range(stamps_per_thread)
+            }
+            assert set(worker_state.revoked_stamps['batch_id']) == expected
+            assert len(worker_state.revoked_stamps['batch_id']) == len(expected)
+        finally:
             worker_state.revoked_stamps.clear()

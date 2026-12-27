@@ -1,6 +1,7 @@
 import os
 import pickle
 import sys
+import threading
 from importlib import import_module
 from time import monotonic, time
 from unittest.mock import Mock, patch
@@ -86,6 +87,22 @@ class test_maybe_shutdown:
         state.should_terminate = True
         with pytest.raises(WorkerTerminate):
             state.maybe_shutdown()
+
+
+class test_reset_state:
+
+    def test_does_not_wait_for_revoked_stamps_lock(self):
+        # reset_state() runs in freshly forked pool children, where the lock
+        # may have been copied in the locked state from the parent.
+        state.revoked_stamps['header'] = ['value']
+        with state.revoked_stamps_lock:
+            done = threading.Event()
+            thread = threading.Thread(
+                target=lambda: (state.reset_state(), done.set()), daemon=True,
+            )
+            thread.start()
+            assert done.wait(5)
+        assert state.revoked_stamps == {}
 
 
 @pytest.mark.usefixtures('reset_state')
