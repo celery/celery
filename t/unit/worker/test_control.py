@@ -579,6 +579,44 @@ class test_ControlPanel:
             datetime.now() + timedelta(seconds=10))
         assert panel.handle('dump_schedule')
 
+    def test_dump_schedule_safe(self):
+        consumer = Consumer(self.app)
+        panel = self.create_panel(consumer=consumer)
+        r = Request(
+            self.TaskMessage(self.mytask.name, args=(2, 2),
+                             argsrepr='<args>', kwargsrepr='<kwargs>'),
+            app=self.app,
+        )
+        consumer.timer.schedule.enter_at(
+            consumer.timer.Entry(lambda x: x, (r,)),
+            datetime.now() + timedelta(seconds=10))
+
+        request = panel.handle('dump_schedule', {'safe': True})[0]['request']
+        assert request['args'] == '<args>'
+        assert request['kwargs'] == '<kwargs>'
+
+        request = panel.handle('dump_schedule')[0]['request']
+        assert list(request['args']) == [2, 2]
+        assert request['kwargs'] == {}
+
+    def test_dump_reserved_safe(self):
+        r = Request(
+            self.TaskMessage(self.mytask.name, args=(2, 2),
+                             argsrepr='<args>', kwargsrepr='<kwargs>'),
+            app=self.app,
+        )
+        worker_state.task_reserved(r)
+        try:
+            response = self.panel.handle('dump_reserved', {'safe': True})
+            assert response[0]['args'] == '<args>'
+            assert response[0]['kwargs'] == '<kwargs>'
+
+            response = self.panel.handle('dump_reserved')
+            assert list(response[0]['args']) == [2, 2]
+            assert response[0]['kwargs'] == {}
+        finally:
+            worker_state.reserved_requests.clear()
+
     def test_dump_reserved(self):
         consumer = Consumer(self.app)
         req = Request(
