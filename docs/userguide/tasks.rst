@@ -1281,11 +1281,11 @@ the most appropriate for your needs.
 
 .. warning::
 
-    Backends use resources to store and transmit results. To ensure
-    that resources are released, you must eventually call
-    :meth:`~@AsyncResult.get` or :meth:`~@AsyncResult.forget` on
-    EVERY :class:`~@AsyncResult` instance returned after calling
-    a task.
+    On backends such as Redis and SQLAlchemy, :meth:`~@AsyncResult.get`
+    reads a stored result and leaves it in the backend. Use
+    :meth:`~@AsyncResult.forget` to delete it when you no longer need it.
+    On backends that support expiration, :setting:`result_expires` controls
+    how long stored results are kept.
 
 .. seealso::
 
@@ -1298,6 +1298,10 @@ The RPC result backend (`rpc://`) is special as it doesn't actually *store*
 the states, but rather sends them as messages. This is an important difference as it
 means that a result *can only be retrieved once*, and *only by the client
 that initiated the task*. Two different processes can't wait for the same result.
+
+With the default ``no_ack=True``, :meth:`~@AsyncResult.get` consumes the
+reply. :meth:`~@AsyncResult.forget` clears local result state and leaves
+unread replies in the broker's queue.
 
 Even with that limitation, it is an excellent choice if you need to receive
 state changes in real-time. Using messaging means the client doesn't have to
