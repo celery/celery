@@ -697,6 +697,17 @@ class test_BufferMap:
             b.put(1, i)
         self.assert_size_and_first(b, 3, 2)
 
+    def test_clear_resets_total(self):
+        b = BufferMap(2, bufmaxsize=10)
+        b.put('a', 1)
+        b.put('a', 2)
+        b.put('b', 3)
+        b.clear()
+        assert b.total == 0
+        b.put('x', 1)
+        assert b.total == 1
+        assert b.take('x') == 1
+
     def test_init_from_iterable(self):
         b = BufferMap(None, {'a': [1, 2, 3], 'b': [4, 5]})
         self.assert_size_and_first(b, 5, 1)

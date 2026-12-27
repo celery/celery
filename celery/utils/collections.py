@@ -900,6 +900,10 @@ class BufferMap(OrderedDict, Evictable):
             raise self.Empty()
         return item
 
+    def clear(self):
+        super().clear()
+        self.total = 0
+
     def _get_or_create_buffer(self, key):
         # type: (Any) -> Messagebuffer
         try:
