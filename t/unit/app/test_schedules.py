@@ -977,6 +977,29 @@ class test_crontab_remaining_estimate:
         assert next.utcoffset().seconds == 7200
         assert next == datetime(2017, 3, 26, 9, 0, tzinfo=tz)
 
+    def test_is_due_during_dst_fallback_second_pass(self):
+        tzname = "Europe/Berlin"
+        self.app.timezone = tzname
+        self.app.conf.enable_utc = False
+        tz = ZoneInfo(tzname)
+
+        now = datetime(2026, 10, 25, 2, 30, fold=1, tzinfo=tz)
+
+        c_once = self.crontab(hour=2, minute=35)
+        c_once.nowfun = lambda: now
+        assert c_once.is_due(now) == (False, 300.0)
+
+        c_every5 = self.crontab(minute='*/5')
+        c_every5.nowfun = lambda: now
+        assert c_every5.is_due(now) == (False, 300.0)
+
+        at_due = datetime(2026, 10, 25, 2, 35, fold=1, tzinfo=tz)
+        c_once.nowfun = lambda: at_due
+        assert c_once.is_due(now) == (True, 86400.0)
+
+        c_every5.nowfun = lambda: at_due
+        assert c_every5.is_due(now) == (True, 300.0)
+
     def test_negative_utc_timezone_with_day_of_month(self):
         # UTC-8
         tzname = "America/Los_Angeles"
