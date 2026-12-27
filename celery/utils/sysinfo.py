@@ -56,7 +56,7 @@ def available_cpu_count() -> int:
 
 def _read_text(path: str) -> str | None:
     try:
-        with open(path) as fh:
+        with open(path, encoding='utf-8') as fh:
             return fh.read()
     except OSError:
         return None

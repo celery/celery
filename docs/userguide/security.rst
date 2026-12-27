@@ -170,6 +170,13 @@ With these configured it's also necessary to call the
 disable all insecure serializers so that the worker won't accept
 messages with untrusted content types.
 
+The `auth` serializer signs the message after encoding it with another
+serializer, which is ``json`` by default. To use a different one, pass
+its name to :func:`celery.setup_security`, for example
+``app.setup_security(serializer='yaml')``. Signed messages are still
+decoded with that serializer, even though it's disabled for unsigned
+messages.
+
 This is an example configuration using the `auth` serializer,
 with the private key and certificate files located in `/etc/ssl`.
 
@@ -177,8 +184,8 @@ with the private key and certificate files located in `/etc/ssl`.
 
     app = Celery()
     app.conf.update(
-        security_key='/etc/ssl/private/worker.key'
-        security_certificate='/etc/ssl/certs/worker.pem'
+        security_key='/etc/ssl/private/worker.key',
+        security_certificate='/etc/ssl/certs/worker.pem',
         security_cert_store='/etc/ssl/certs/*.pem',
         security_digest='sha256',
         task_serializer='auth',
