@@ -23,6 +23,9 @@ __all__ = (
 #: Global default app used when no current app.
 default_app = None
 
+#: Implicit fallback app created when no default app has been configured yet.
+_fallback_app = None
+
 #: Function returning the app provided or the default app if none.
 #:
 #: The environment variable :envvar:`CELERY_TRACE_APP` is used to
@@ -90,13 +93,15 @@ def set_default_app(app):
 
 
 def _get_current_app():
+    global _fallback_app
     if default_app is None:
         #: creates the global fallback app instance.
         from celery.app.base import Celery
-        set_default_app(Celery(
+        _fallback_app = Celery(
             'default', fixups=[], set_as_current=False,
             loader=os.environ.get('CELERY_LOADER') or 'default',
-        ))
+        )
+        set_default_app(_fallback_app)
     return _tls.current_app or default_app
 
 

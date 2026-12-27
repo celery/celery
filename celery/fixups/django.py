@@ -78,7 +78,10 @@ class DjangoFixup:
 
     def __init__(self, app: "Celery"):
         self.app = app
-        if _state.default_app is None:
+        # Replace either no default app or the implicit fallback created when
+        # something (e.g. Django Channels) resolved current_app before the
+        # configured Celery app was instantiated.
+        if _state.default_app is None or _state.default_app is _state._fallback_app:
             self.app.set_default()
         self._worker_fixup: Optional["DjangoWorkerFixup"] = None
         # Not derived from id(self): an id can be reused once a fixup has
