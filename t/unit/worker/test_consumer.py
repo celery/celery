@@ -10,7 +10,7 @@ from unittest.mock import ANY, MagicMock, Mock, call, patch
 import pytest
 from amqp import ChannelError
 from billiard.exceptions import RestartFreqExceeded
-from kombu import Queue
+from kombu import Connection, Queue
 from kombu.asynchronous import Hub
 from kombu.asynchronous.timer import Timer
 from kombu.utils.limits import TokenBucket
@@ -2227,6 +2227,50 @@ class test_ConnectionStep:
         stats = step.info(c)
         assert 'secret' not in stats['broker']['alternates']
         assert '**' in stats['broker']['alternates']
+
+    @pytest.mark.parametrize('url', [
+        'mongodb://user:secret@mongo-1:27017/celery?authSource=admin',
+        'mongodb://user:secret@mongo-1:27017,mongo-2:27017/celery'
+        '?replicaSet=rs0',
+        'sqla+postgresql://user:secret@db:5432/celery',
+    ])
+    def test_info_censors_password_in_url_hostname(self, url):
+        """info() masks the password of a broker URL kept as hostname.
+
+        Transports that parse the URL themselves keep all of it, password
+        included, as the hostname, which `inspect stats` sent as is.
+        """
+        pytest.importorskip('pymongo' if url.startswith('mongodb')
+                            else 'sqlalchemy')
+        step, c = self._get_step_and_consumer()
+        c.connection = Connection(url)
+
+        broker = step.info(c)['broker']
+
+        assert 'secret' not in broker['hostname']
+        assert broker['hostname'] == c.connection.as_uri()
+        assert ':**@' in broker['hostname']
+
+    def test_info_keeps_plain_hostname(self):
+        """info() leaves a hostname that isn't a URL as it is."""
+        step, c = self._get_step_and_consumer()
+        c.connection = Connection('amqp://user:secret@rabbit:5672//')
+
+        broker = step.info(c)['broker']
+
+        assert broker['hostname'] == 'rabbit'
+        assert 'password' not in broker
+
+    def test_info_hides_url_hostname_the_sanitizer_cannot_parse(self):
+        """info() falls back to the scheme rather than leak or fail."""
+        step, c = self._get_step_and_consumer()
+        c.connection = Mock(name='conn')
+        c.connection.info.return_value = {
+            'hostname': 'weird://user:secret@[bad',
+        }
+        c.connection.as_uri.side_effect = ValueError('cannot parse')
+
+        assert step.info(c)['broker']['hostname'] == 'weird://**'
 
     # ------------------------------------------------------------------
     # start() - sanity check that the connection is stored on c
