@@ -213,6 +213,27 @@ class test_state:
         assert state.total_count['bar'] == 1
         assert state.total_count['baz'] == 2
 
+    def test_accepted_counter_increment(self):
+        """Test that task_accepted correctly increments per-task and overall counters."""
+        # Test single task
+        request1 = SimpleReq('task1')
+        state.task_accepted(request1)
+        assert state.total_count['task1'] == 1
+        assert state.all_total_count[0] == 1
+
+        # Test repeated calls for same task
+        request2 = SimpleReq('task1')
+        state.task_accepted(request2)
+        assert state.total_count['task1'] == 2
+        assert state.all_total_count[0] == 2
+
+        # Test different task names are counted independently
+        request3 = SimpleReq('task2')
+        state.task_accepted(request3)
+        assert state.total_count['task1'] == 2
+        assert state.total_count['task2'] == 1
+        assert state.all_total_count[0] == 3
+
     def test_ready(self, requests=[SimpleReq('foo'),
                                    SimpleReq('bar')]):
         for request in requests:
