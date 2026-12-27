@@ -28,6 +28,11 @@ def test_parse_iso8601_with_microseconds():
     assert dt == datetime(2023, 10, 26, 10, 30, 0, 123456, tzinfo=timezone.utc)
 
 
+def test_parse_iso8601_fractional_seconds_are_scaled():
+    dt = parse_iso8601("2023-10-26T10:30:00.1Z")
+    assert dt == datetime(2023, 10, 26, 10, 30, 0, 100000, tzinfo=timezone.utc)
+
+
 def test_parse_iso8601_date_only():
     dt = parse_iso8601("2023-10-26")
     assert dt == datetime(2023, 10, 26, 0, 0, 0)  # Expects naive datetime
