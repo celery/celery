@@ -281,7 +281,8 @@ class Task:
 
     #: If enabled the request will keep track of subtasks started by
     #: this task, and this information will be sent with the result
-    #: (``result.children``).
+    #: (``result.children``).  Skipped when the parent task's result is
+    #: ignored and :attr:`store_errors_even_if_ignored` is disabled.
     trail = True
 
     #: If enabled the worker will send monitoring events related to
@@ -1362,7 +1363,11 @@ class Task:
             raise Replaced('Replaced by new task')
 
     def add_trail(self, result):
-        if self.trail:
+        # Don't hold child results in memory if the parent's result won't be stored.
+        if self.trail and not (
+            get_actual_ignore_result(self, self.request)
+            and not self.store_errors_even_if_ignored
+        ):
             self.request.children.append(result)
         return result
 

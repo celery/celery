@@ -228,6 +228,38 @@ only be able to process a maximum of 60 tasks per minute (assuming the task ran
 instantly). A similar issue can occur when your tasks always exceed
 :setting:`worker_max_memory_per_child`.
 
+.. _optimizing-trail-memory:
+
+Subtask Tracking (``trail`` / ``add_to_parent``)
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+When a task dispatches subtasks (via :meth:`~celery.app.task.Task.apply_async`,
+:meth:`~celery.Celery.send_task`, or :func:`~celery.group`), Celery records
+each child's :class:`~celery.result.AsyncResult` on ``self.request.children``
+by default so the parent's result includes ``result.children``. If a parent task
+launches thousands of subtasks in a loop, those references remain in the worker
+child process memory until the parent task finishes.
+
+.. versionchanged:: 5.7
+    When the parent task ignores results (:attr:`~celery.app.task.Task.ignore_result`
+    is :const:`True` and :attr:`~celery.app.task.Task.store_errors_even_if_ignored`
+    is :const:`False`), Celery automatically skips adding child results to
+    ``self.request.children``.
+
+If the parent task stores results (or sets ``store_errors_even_if_ignored=True``)
+and you do not need ``result.children`` or ``result.collect()``, disable tracking
+on the parent task with ``trail=False``::
+
+    @app.task(trail=False)
+    def fan_out():
+        for item in items:
+            process_item.delay(item)
+
+Or disable it per call with ``add_to_parent=False``::
+
+    process_item.apply_async((item,), add_to_parent=False)
+    app.send_task('tasks.process_item', args=(item,), add_to_parent=False)
+
 .. _optimizing-pool-start-method:
 
 Pool start method (fork vs spawn)
