@@ -122,7 +122,7 @@ consuming messages, not respecting that there may be other
 available worker nodes that may be able to process them sooner [*]_,
 or that the messages may not even fit in memory.
 
-The workers' default prefetch count is the
+The worker's default prefetch limit (called the *prefetch count* in AMQP) is the
 :setting:`worker_prefetch_multiplier` setting multiplied by the number
 of concurrency slots [*]_ (processes/threads/green-threads).
 
