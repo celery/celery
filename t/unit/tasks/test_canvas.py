@@ -1488,6 +1488,16 @@ class test_chain(CanvasCase):
             _state.task_join_will_block = fixture_task_join_will_block
             result.task_join_will_block = fixture_task_join_will_block
 
+    @patch('celery.result.task_join_will_block')
+    def test_apply_inside_task_does_not_block_on_eager_result(
+            self, task_join_will_block):
+        # _chain.apply() calls EagerResult.get() internally to
+        # pass the previous result to the next task; an already-executed
+        # eager result must not trip the synchronous-subtask guard.
+        task_join_will_block.return_value = True
+        res = (self.add.s(4, 4) | self.add.s(8)).apply()
+        assert res.get() == 16
+
     def test_chain_link_fires_once_in_eager(self):
         # A chain-level link must fire once, on the last task, mirroring
         # _chain.run (worker path extends it onto the last task only).
