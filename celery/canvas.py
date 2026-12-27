@@ -1279,7 +1279,7 @@ class _chain(Signature):
             first_task = tasks.pop()
             options = _prepare_chain_from_options(options, tasks, use_link)
 
-            result_from_apply = first_task.apply_async(**options)
+            result_from_apply = first_task.apply_async(producer=producer, **options)
             # If we only have a single task, it may be important that we pass
             # the real result object rather than the one obtained via freezing.
             # e.g. For `GroupResult`s, we need to pass back the result object

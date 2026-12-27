@@ -1707,10 +1707,10 @@ class test_chain(CanvasCase):
             # The child signature may be clone by `chain.prepare_steps()`
             child_sig, "clone", return_value=child_sig,
         ):
-            res = chain_sig()
+            res = chain_sig.apply_async(producer=sentinel.producer)
         # `_prepare_chain_from_options()` sets this `chain` kwarg with the
         # subsequent tasks which would be run - nothing in this case
-        mock_apply.assert_called_once_with(chain=[])
+        mock_apply.assert_called_once_with(producer=sentinel.producer, chain=[])
         assert res is mock_apply.return_value
 
     @pytest.mark.usefixtures('depends_on_current_app')
@@ -1733,7 +1733,7 @@ class test_chain(CanvasCase):
             res = chain_sig()
         # `_prepare_chain_from_options()` sets this `chain` kwarg with the
         # subsequent tasks which would be run - nothing in this case
-        mock_apply.assert_called_once_with(chain=[])
+        mock_apply.assert_called_once_with(producer=None, chain=[])
         assert res is mock_apply.return_value
 
     def test_chain_flattening_keep_links_of_inner_chain(self):
