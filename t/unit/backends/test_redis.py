@@ -316,10 +316,13 @@ class test_RedisResultConsumer:
     def test_on_after_fork(self, parent_method):
         consumer = self.get_consumer()
         consumer.start('none')
+        pubsub = consumer._pubsub
         consumer.on_after_fork()
         parent_method.assert_called_once()
         consumer.backend.client.connection_pool.reset.assert_called_once()
-        consumer._pubsub.close.assert_called_once()
+        pubsub.close.assert_called_once()
+        assert consumer._pubsub is None
+        assert consumer.subscribed_to == set()
         # PubSub instance not initialized - exception would be raised
         # when calling .close()
         consumer._pubsub = None
@@ -329,13 +332,32 @@ class test_RedisResultConsumer:
         parent_method.assert_called_once()
         consumer.backend.client.connection_pool.reset.assert_called_once()
 
-        # Continues on KeyError
+        # Continues on KeyError and still clears pubsub/subscribed_to
         consumer._pubsub = Mock()
         consumer._pubsub.close = Mock(side_effect=KeyError)
+        consumer.subscribed_to.add(b'celery-task-meta-stale')
         parent_method.reset_mock()
         consumer.backend.client.connection_pool.reset.reset_mock()
         consumer.on_after_fork()
         parent_method.assert_called_once()
+        assert consumer._pubsub is None
+        assert consumer.subscribed_to == set()
+
+    @patch('celery.backends.asynchronous.BaseResultConsumer.on_after_fork')
+    def test_on_after_fork_resubscribes_on_consume_from(self, parent_method):
+        consumer = self.get_consumer()
+        consumer.start('task-parent')
+        old_pubsub = consumer._pubsub
+
+        consumer.on_after_fork()
+        assert consumer._pubsub is None
+        assert consumer.subscribed_to == set()
+
+        consumer.consume_from('task-parent')
+        assert consumer._pubsub is not None
+        assert consumer._pubsub is not old_pubsub
+        assert b'celery-task-meta-task-parent' in consumer.subscribed_to
+        assert b'celery-task-meta-task-parent' in consumer._pubsub._subscribed_to
 
     @patch('celery.backends.redis.ResultConsumer.cancel_for')
     @patch('celery.backends.asynchronous.BaseResultConsumer.on_state_change')

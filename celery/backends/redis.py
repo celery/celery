@@ -247,8 +247,12 @@ class ResultConsumer(BaseResultConsumer):
         try:
             self.backend.client.connection_pool.reset()
             with self._locked():
-                if self._pubsub is not None:
-                    self._pubsub.close()
+                try:
+                    if self._pubsub is not None:
+                        self._pubsub.close()
+                finally:
+                    self._pubsub = None
+                    self.subscribed_to.clear()
         except KeyError as e:
             logger.warning(str(e))
         super().on_after_fork()
