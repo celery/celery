@@ -740,6 +740,27 @@ class test_task_retries(TasksCase):
         finally:
             self.retry_task_mockapply.pop_request()
 
+    def test_retry_preserves_explicit_headers_exchange(self):
+        producer = MagicMock(name='producer')
+        self.retry_task.push_request(
+            id='retry-headers-1',
+            args=(1, 2),
+            called_directly=False,
+            delivery_info={'exchange': 'my_headers_exchange', 'routing_key': ''},
+            headers={'my_header': 'my_value'},
+        )
+        try:
+            with patch.object(self.app, 'producer_or_acquire') as acquire:
+                acquire.return_value.__enter__.return_value = producer
+                self.retry_task.retry(throw=False)
+        finally:
+            self.retry_task.pop_request()
+
+        publish_kwargs = producer.publish.call_args[1]
+        assert publish_kwargs['exchange'] == 'my_headers_exchange'
+        assert publish_kwargs['routing_key'] == ''
+        assert publish_kwargs['headers']['my_header'] == 'my_value'
+
     def test_retry_with_kwargs(self):
         self.retry_task_customexc.max_retries = 3
         self.retry_task_customexc.iterations = 0

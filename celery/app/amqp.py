@@ -577,6 +577,7 @@ class AMQP:
                     pass
                 delivery_mode = delivery_mode or default_delivery_mode
 
+            has_explicit_exchange_type = exchange_type is not None
             if exchange_type is None:
                 try:
                     exchange_type = queue.exchange.type
@@ -584,7 +585,18 @@ class AMQP:
                     exchange_type = 'direct'
 
             # convert to anon-exchange, when exchange not set and direct ex.
-            if (not exchange or not routing_key) and exchange_type == 'direct':
+            # Preserve an explicit non-empty exchange (e.g. headers/fanout) when
+            # exchange_type was only inferred from a fallback queue.
+            if exchange_type == 'direct' and (
+                not exchange
+                or (
+                    not routing_key
+                    and (
+                        has_explicit_exchange_type
+                        or (queue is not None and queue.exchange.name == exchange)
+                    )
+                )
+            ):
                 exchange, routing_key = '', qname
             elif exchange is None:
                 # not topic exchange, and exchange not undefined

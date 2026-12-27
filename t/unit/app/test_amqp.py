@@ -642,6 +642,19 @@ class test_AMQP(test_AMQP_Base):
         )
         assert prod.publish.call_args[1]['confirm_timeout'] == 1
 
+    @pytest.mark.parametrize('routing_key', [None, ''])
+    def test_send_task_message__preserves_explicit_exchange(self, routing_key):
+        prod = Mock(name='producer')
+        self.app.amqp.send_task_message(
+            prod, 'foo', self.simple_message_no_sent_event,
+            exchange='my_headers_exchange',
+            routing_key=routing_key,
+            queue='celery',
+            retry=False,
+        )
+        assert prod.publish.call_args[1]['exchange'] == 'my_headers_exchange'
+        assert prod.publish.call_args[1]['routing_key'] == routing_key
+
     def test_send_task_message__with_receivers(self):
         mocked_receiver = ((Mock(), Mock()), Mock())
         with patch('celery.signals.task_sent.receivers', [mocked_receiver]):
