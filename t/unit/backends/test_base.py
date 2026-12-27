@@ -656,6 +656,58 @@ class test_prepare_exception:
                      'exc_type': Exception.__name__,
                      'exc_module': Exception.__module__}
 
+    @pytest.mark.parametrize('state', [states.RETRY, states.FAILURE])
+    @pytest.mark.parametrize('exc_cls', [TypeError, BaseException, objectexception.Nested])
+    def test_encode_result_json_exception_class(self, state, exc_cls):
+        self.b.serializer = 'json'
+        x = self.b.encode_result(exc_cls, state)
+        assert x == {
+            'exc_message': (),
+            'exc_type': getattr(exc_cls, '__qualname__', exc_cls.__name__),
+            'exc_module': exc_cls.__module__,
+        }
+        self.b.encode({'result': x})
+        y = self.b.exception_to_python(x)
+        assert isinstance(y, exc_cls)
+
+    def test_encode_result_pickle_exception_class(self):
+        backend = BaseBackend(self.app, serializer='pickle', accept=['pickle'])
+        x = backend.encode_result(TypeError, states.RETRY)
+        assert isinstance(x, TypeError)
+        decoded = backend.decode(backend.encode({'result': x}))
+        y = backend.exception_to_python(decoded['result'])
+        assert isinstance(y, TypeError)
+
+    def test_encode_result_exception_class_requiring_args(self):
+        class RequiredArgError(Exception):
+            def __init__(self, required_arg):
+                super().__init__(required_arg)
+
+        json_backend = BaseBackend(self.app, serializer='json')
+        x = json_backend.encode_result(RequiredArgError, states.RETRY)
+        assert x['exc_message'] == ()
+        decoded_json = json_backend.decode(json_backend.encode({'result': x}))
+        assert decoded_json['result']['exc_message'] == []
+
+        pickle_backend = BaseBackend(
+            self.app, serializer='pickle', accept=['pickle'],
+        )
+        px = pickle_backend.encode_result(RequiredArgError, states.RETRY)
+        assert isinstance(px, BaseException)
+        decoded_pickle = pickle_backend.decode(
+            pickle_backend.encode({'result': px}),
+        )
+        py = pickle_backend.exception_to_python(decoded_pickle['result'])
+        assert isinstance(py, BaseException)
+
+    @pytest.mark.parametrize('serializer', ['json', 'pickle'])
+    def test_mark_as_retry_with_exception_class_roundtrip(self, serializer):
+        backend = KVBackend(self.app, serializer=serializer, accept=[serializer])
+        backend.mark_as_retry('task-retry-exc-cls', TypeError)
+        meta = backend.get_task_meta('task-retry-exc-cls')
+        assert meta['status'] == states.RETRY
+        assert isinstance(meta['result'], TypeError)
+
 
 class KVBackend(KeyValueStoreBackend):
     mget_returns_dict = False

@@ -682,6 +682,17 @@ class Backend:
     def prepare_exception(self, exc, serializer=None):
         """Prepare exception for serialization."""
         serializer = self.serializer if serializer is None else serializer
+        if isinstance(exc, type) and issubclass(exc, BaseException):
+            exctype = exc
+            if serializer in EXCEPTION_ABLE_CODECS:
+                try:
+                    exc = exctype()
+                except Exception:  # pylint: disable=broad-except
+                    exc = Exception(f'{exctype}()')
+                return get_pickleable_exception(exc)
+            return {'exc_type': getattr(exctype, '__qualname__', exctype.__name__),
+                    'exc_message': (),
+                    'exc_module': exctype.__module__}
         if serializer in EXCEPTION_ABLE_CODECS:
             return get_pickleable_exception(exc)
         exctype = type(exc)
@@ -836,7 +847,10 @@ class Backend:
         return self.persistent if persistent is None else persistent
 
     def encode_result(self, result, state):
-        if state in self.EXCEPTION_STATES and isinstance(result, BaseException):
+        if state in self.EXCEPTION_STATES and (
+            isinstance(result, BaseException)
+            or (isinstance(result, type) and issubclass(result, BaseException))
+        ):
             return self.prepare_exception(result)
         return self.prepare_value(result)
 
