@@ -2166,6 +2166,18 @@ class test_RedisBackend(basetest_RedisBackend):
         self.b.apply_chord(header_result_args, None)
         assert self.app.tasks[unlock].apply_async.call_count == 0
 
+    def test_apply_chord_does_not_subscribe_to_flat_header(self):
+        consumer = self.b.result_consumer
+        consumer.consume_from('unrelated-task')
+        baseline = {self.b.get_key_for_task('unrelated-task')}
+        header = [self.app.AsyncResult(task_id, backend=self.b)
+                  for task_id in ('header-1', 'header-2')]
+
+        self.b.apply_chord(('group-id', header), None)
+
+        assert consumer.subscribed_to == baseline
+        assert consumer._pubsub._subscribed_to == baseline
+
     def test_unpack_chord_result(self):
         self.b.exception_to_python = Mock(name='etp')
         decode = Mock(name='decode')
