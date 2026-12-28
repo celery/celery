@@ -251,6 +251,10 @@ class ResultConsumer(BaseResultConsumer):
                     self._pubsub.close()
         except KeyError as e:
             logger.warning(str(e))
+        finally:
+            with self._locked():
+                self._pubsub = None
+                self.subscribed_to.clear()
         super().on_after_fork()
 
     def _read_subscribed_metas(self):
