@@ -1,6 +1,7 @@
 from unittest.mock import Mock, patch
 
 import pytest
+from kombu import Connection
 
 from celery.apps.worker import Worker, _shutdown_handler, safe_say
 from celery.worker import WorkController, state
@@ -73,7 +74,22 @@ class test_Worker_purge:
         connection.connect.assert_not_called()
 
 
-class test_Worker_setup_defaults:
+class test_Worker_startup_info:
+    """The banner reads its connection for the URI only, so it must release it.
+
+    One left to the garbage collector is inherited by a forked embedded beat,
+    which closes the file descriptors it inherited by number; when the
+    collector later removes the object it closes that number again, by then
+    possibly beat's schedule file. See https://github.com/celery/celery/issues/11319.
+    """
+
+    def test_startup_info_releases_the_connection(self, app):
+        connection = Connection('memory://')
+        worker = Worker(app=app, hostname='test@example.com')
+        with patch.object(app, 'connection', return_value=connection):
+            info = worker.startup_info(artlines=False)
+        assert 'memory://' in info
+        assert connection._closed
     """``setup_defaults`` must only run once per worker.
 
     ``WorkController.__init__`` already calls it, so ``on_after_init`` calling
