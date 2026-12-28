@@ -90,6 +90,9 @@ class test_Worker_startup_info:
             info = worker.startup_info(artlines=False)
         assert 'memory://' in info
         assert connection._closed
+
+
+class test_Worker_setup_defaults:
     """``setup_defaults`` must only run once per worker.
 
     ``WorkController.__init__`` already calls it, so ``on_after_init`` calling
