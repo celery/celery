@@ -742,6 +742,65 @@ class test_AsynPool:
         finally:
             hub.close()
 
+    @pytest.mark.parametrize('soft,hard,expected_delay,expected_handler', [
+        (15, 5, 5, '_on_hard_timeout'),
+        (5, 10, 5, '_on_soft_timeout'),
+        (5, 5, 5, '_on_soft_timeout'),
+        (5, None, 5, '_on_soft_timeout'),
+        (None, 5, 5, '_on_hard_timeout'),
+    ])
+    def test_on_timeout_set_schedules_hard_first_when_lower_than_soft(
+            self, soft, hard, expected_delay, expected_handler):
+        pool = Mock(spec=asynpool.AsynPool)
+        hub = Mock(name='hub')
+        asynpool.AsynPool._create_timelimit_handlers(pool, hub)
+
+        pool.on_timeout_set(Mock(_job='job-1'), soft, hard)
+
+        hub.call_later.assert_called_once()
+        delay, callback = hub.call_later.call_args.args[:2]
+        assert delay == expected_delay
+        assert callback is getattr(pool, expected_handler)
+
+    def test_on_timeout_set_soft_lower_than_hard_fires_hard_after_remaining_time(self):
+        pool = Mock(spec=asynpool.AsynPool)
+        pool.on_soft_timeout = Mock(name='on_soft_timeout')
+        pool.on_hard_timeout = Mock(name='on_hard_timeout')
+        pool._on_soft_timeout = asynpool.AsynPool._on_soft_timeout.__get__(pool)
+        pool._on_hard_timeout = asynpool.AsynPool._on_hard_timeout.__get__(pool)
+        result = Mock(name='result')
+        pool._cache = {'job-1': result}
+        soft_tref = Mock(name='soft_tref')
+        hard_tref = Mock(name='hard_tref')
+        hub = Mock(name='hub')
+        hub.call_later.side_effect = [soft_tref, hard_tref]
+        asynpool.AsynPool._create_timelimit_handlers(pool, hub)
+
+        pool.on_timeout_set(Mock(_job='job-1'), 5, 12)
+
+        assert hub.call_later.call_count == 1
+        soft_delay, soft_cb, *soft_args = hub.call_later.call_args.args
+        assert soft_delay == 5
+        assert soft_cb == pool._on_soft_timeout
+        assert soft_args == ['job-1', 5, 12, hub]
+
+        soft_cb(*soft_args)
+
+        pool.on_soft_timeout.assert_called_once_with(result)
+        pool.on_hard_timeout.assert_not_called()
+        assert hub.call_later.call_count == 2
+        hard_delay, hard_cb, *hard_args = hub.call_later.call_args.args
+        assert hard_delay == 7
+        assert hard_cb == pool._on_hard_timeout
+        assert hard_args == ['job-1']
+        assert pool._tref_for_id['job-1'] is hard_tref
+
+        hard_cb(*hard_args)
+
+        pool.on_hard_timeout.assert_called_once_with(result)
+        hard_tref.cancel.assert_called_once()
+        assert 'job-1' not in pool._tref_for_id
+
     @t.skip.if_pypy
     @patch('billiard.pool.Pool._create_worker_process')
     def test_before_create_process_signal(self, create_process):

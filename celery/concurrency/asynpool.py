@@ -642,7 +642,7 @@ class AsynPool(_pool.Pool):
             trefs = self._tref_for_id = WeakValueDictionary()
 
         def on_timeout_set(R, soft, hard):
-            if soft:
+            if soft and (not hard or soft <= hard):
                 trefs[R._job] = call_later(
                     soft, self._on_soft_timeout, R._job, soft, hard, hub,
                 )
