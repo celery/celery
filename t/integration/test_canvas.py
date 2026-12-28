@@ -2224,7 +2224,6 @@ class test_chord:
         assert len(header_etas) == 2
         assert all(eta is not None for eta in header_etas)
 
-    @pytest.mark.xfail(reason="async_results aren't performed in async way")
     def test_redis_subscribed_channels_leak(self, manager):
         if not manager.app.conf.result_backend.startswith('redis'):
             raise pytest.skip('Requires redis result backend.')

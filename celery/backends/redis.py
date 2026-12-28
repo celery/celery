@@ -903,18 +903,19 @@ class RedisBackend(BaseKeyValueStoreBackend, AsyncBackendMixin):
         self._set_chord_key(self.get_key_for_group(group_id, '.s'), chord_size)
 
     def apply_chord(self, header_result_args, body, **kwargs):
-        # If any of the child results of this chord are complex (ie. group
-        # results themselves), we need to save `header_result` to ensure that
-        # the expected structure is retained when we finish the chord and pass
-        # the results onward to the body in `on_chord_part_return()`. We don't
-        # do this is all cases to retain an optimisation in the common case
-        # where a chord header is comprised of simple result objects.
-        if not isinstance(header_result_args[1], _regen):
-            header_result = self.app.GroupResult(*header_result_args)
-            if any(isinstance(nr, GroupResult) for nr in header_result.results):
-                self._set_chord_key(
-                    self.get_key_for_group(header_result.id),
-                    self.encode({'result': header_result.as_tuple()}))
+        group_id, results = header_result_args
+        if isinstance(results, _regen):
+            return
+        if not isinstance(results, (list, tuple)):
+            results = list(results)
+        # Only nested headers need to be saved to preserve their structure.
+        # Constructing a GroupResult also subscribes to each child result,
+        # which a sender that never joins a flat header may never drain.
+        if any(isinstance(result, GroupResult) for result in results):
+            header_result = self.app.GroupResult(group_id, results)
+            self._set_chord_key(
+                self.get_key_for_group(header_result.id),
+                self.encode({'result': header_result.as_tuple()}))
 
     @cached_property
     def _chord_zset(self):
