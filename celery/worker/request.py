@@ -1116,8 +1116,6 @@ def _with_time_limits(request_dict, pool, timeout, soft_timeout):
 def create_request_cls(base, task, pool, hostname, eventer,
                        ref=ref, revoked_tasks=revoked_tasks,
                        task_ready=task_ready, trace=None, app=current_app):
-    default_time_limit = task.time_limit
-    default_soft_time_limit = task.soft_time_limit
     apply_async = pool.apply_async
     acks_late = task.acks_late
     events = eventer and eventer.enabled
@@ -1133,8 +1131,9 @@ def create_request_cls(base, task, pool, hostname, eventer,
                 raise TaskRevokedError(task_id)
 
             time_limit, soft_time_limit = self.time_limits
-            soft_timeout = soft_time_limit or default_soft_time_limit
-            timeout = time_limit or default_time_limit
+            # Read per request: ``celery control time_limit`` updates the task.
+            soft_timeout = soft_time_limit or task.soft_time_limit
+            timeout = time_limit or task.time_limit
             result = apply_async(
                 trace,
                 args=(self.type, task_id,
