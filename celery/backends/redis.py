@@ -247,14 +247,14 @@ class ResultConsumer(BaseResultConsumer):
         try:
             self.backend.client.connection_pool.reset()
             with self._locked():
-                try:
-                    if self._pubsub is not None:
-                        self._pubsub.close()
-                finally:
-                    self._pubsub = None
-                    self.subscribed_to.clear()
+                if self._pubsub is not None:
+                    self._pubsub.close()
         except KeyError as e:
             logger.warning(str(e))
+        finally:
+            with self._locked():
+                self._pubsub = None
+                self.subscribed_to.clear()
         super().on_after_fork()
 
     def _read_subscribed_metas(self):

@@ -343,6 +343,19 @@ class test_RedisResultConsumer:
         assert consumer._pubsub is None
         assert consumer.subscribed_to == set()
 
+        # Continues when connection_pool.reset() raises KeyError and still
+        # clears pubsub/subscribed_to
+        consumer._pubsub = Mock()
+        consumer.subscribed_to.add(b'celery-task-meta-stale')
+        parent_method.reset_mock()
+        consumer.backend.client.connection_pool.reset.reset_mock()
+        consumer.backend.client.connection_pool.reset.side_effect = KeyError
+        consumer.on_after_fork()
+        parent_method.assert_called_once()
+        consumer.backend.client.connection_pool.reset.assert_called_once()
+        assert consumer._pubsub is None
+        assert consumer.subscribed_to == set()
+
     @patch('celery.backends.asynchronous.BaseResultConsumer.on_after_fork')
     def test_on_after_fork_resubscribes_on_consume_from(self, parent_method):
         consumer = self.get_consumer()
