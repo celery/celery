@@ -10,6 +10,7 @@ import logging
 import os
 import platform as _platform
 import sys
+from contextlib import nullcontext
 from datetime import datetime
 from functools import partial
 
@@ -89,7 +90,12 @@ def safe_say(msg, f=sys.__stderr__):
     hub's event loop (e.g., during signal handling).
     """
     if hasattr(f, 'fileno') and f.fileno() is not None:
-        _original_os_write(f.fileno(), f'\n{msg}\n'.encode())
+        try:
+            _original_os_write(f.fileno(), f'\n{msg}\n'.encode())
+        except OSError:
+            # Best-effort human-readable banner: losing it must never be
+            # allowed to abort the caller (see _shutdown_handler below).
+            pass
 
 
 class Worker(WorkController):
@@ -329,20 +335,63 @@ def _shutdown_handler(worker: Worker, sig='SIGTERM', how='Warm', callback=None, 
         exitcode (int, optional): The exit code to use. Defaults to EX_OK.
         verbose (bool, optional): Whether to print the type of shutdown. Defaults to True.
     """
-    def _handle_request(*args):
-        with in_sighandler():
+    def _run_shutdown(from_signal):
+        with in_sighandler() if from_signal else nullcontext():
             from celery.worker import state
-            if current_process()._name == 'MainProcess':
-                if callback:
-                    callback(worker)
-                if verbose:
-                    safe_say(f'worker: {how} shutdown (MainProcess)', sys.__stdout__)
-                signals.worker_shutting_down.send(
-                    sender=worker.hostname, sig=sig, how=how,
-                    exitcode=exitcode,
-                )
-            setattr(state, {'Warm': 'should_stop',
-                            'Cold': 'should_terminate'}[how], exitcode)
+            try:
+                if current_process()._name == 'MainProcess':
+                    if callback:
+                        callback(worker)
+                    if verbose:
+                        safe_say(f'worker: {how} shutdown (MainProcess)', sys.__stdout__)
+                    signals.worker_shutting_down.send(
+                        sender=worker.hostname, sig=sig, how=how,
+                        exitcode=exitcode,
+                    )
+            finally:
+                # Guarantee the shutdown flag is set even if the callback,
+                # safe_say(), or the signal dispatch above raises — this is
+                # the actual mechanism that stops the worker from accepting
+                # new work. Kept in the *finally*, not moved ahead of this
+                # block, because on_cold_shutdown() relies on should_terminate
+                # staying unset while it runs: it waits out
+                # worker_soft_shutdown_timeout before cancelling tasks, and
+                # state.maybe_shutdown()/Request.on_timeout()/on_failure()
+                # all branch on should_terminate during that window.
+                # The original greenlet still owns teardown after a second signal.
+                if from_signal or callback is not during_soft_shutdown:
+                    setattr(state, {'Warm': 'should_stop',
+                                    'Cold': 'should_terminate'}[how], exitcode)
+    scheduled = False
+
+    def _handle_request(*args):
+        nonlocal scheduled
+        defer = None
+        pool = worker.pool
+        if callback in (on_cold_shutdown, during_soft_shutdown) and getattr(pool, 'is_green', False):
+            from celery.concurrency.gevent import TaskPool as GeventPool
+
+            if isinstance(pool, GeventPool):
+                # A gevent signal callback runs on the hub and cannot wait or do broker I/O.
+                defer = pool.spawn_n
+        elif callback is on_cold_shutdown:
+            from celery.concurrency.thread import TaskPool as ThreadPool
+
+            if isinstance(pool, ThreadPool):
+                # A signal can interrupt executor.submit() with its shutdown lock held.
+                defer = worker.consumer.call_soon
+
+        if defer is None:
+            _run_shutdown(True)
+            return
+        if callback is on_cold_shutdown:
+            if worker.__dict__.get('_cold_shutdown_scheduled'):
+                return
+            worker._cold_shutdown_scheduled = True
+        if not scheduled:
+            scheduled = True
+            defer(_run_shutdown, False)
+
     _handle_request.__name__ = str(f'worker_{how}')
     platforms.signals[sig] = _handle_request
 
@@ -463,7 +512,9 @@ def on_cold_shutdown(worker: Worker):
     worker.consumer.cancel_active_requests()
 
     from celery.worker import state
-    state.should_terminate = True
+    deferred = getattr(worker, '_cold_shutdown_scheduled', False) is True
+    if not deferred:
+        state.should_terminate = True
 
     # Stop the pool to allow successful tasks call on_success()
     if worker.consumer.pool:

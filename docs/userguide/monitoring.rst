@@ -357,6 +357,14 @@ and it includes a tool to dump events to :file:`stdout`:
 
     $ celery -A proj events --dump
 
+.. versionchanged:: 5.7.1
+    :program:`celery events -d` runs dump mode again: the ``-d`` short
+    option was previously declared for both ``--dump`` and ``--detach``, so
+    click >= 8.5 resolved ``-d`` to ``--detach`` and the documented dump
+    mode was unreachable from its short option. The short option for
+    detaching a snapshot camera is now ``-D``, matching
+    :program:`celery worker`.
+
 For a complete list of options use :option:`!--help`:
 
 .. code-block:: console
@@ -756,6 +764,21 @@ task-rejected
 
 The task was rejected by the worker, possibly to be re-queued or moved to a
 dead letter queue.
+
+.. event:: task-ignored
+
+task-ignored
+~~~~~~~~~~~~
+
+:signature: ``task-ignored(uuid)``
+
+.. versionadded:: 5.7.1
+
+The task raised :exc:`~celery.exceptions.Ignore` and the worker
+acknowledged the message and did not store a state for it.
+
+This event is not sent for :exc:`~celery.exceptions.Replaced`, whose
+replacement reports the result.
 
 .. event:: task-revoked
 

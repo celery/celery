@@ -5,6 +5,7 @@ from pytest_celery import RESULT_TIMEOUT, CeleryBackendCluster, CeleryTestSetup
 from pytest_docker_tools.wrappers.container import wait_for_callable
 
 from celery.signals import after_task_publish, before_task_publish
+from t.smoke.operations.worker_kill import WorkerKill
 from t.smoke.tasks import noop
 
 
@@ -37,6 +38,18 @@ class test_signals:
         if control:
             celery_setup.app.control.broadcast(control)
         celery_setup.worker.wait_for_log(log)
+
+
+class test_worker_shutdown(WorkerKill):
+    """#11092: worker_shutdown is sent once, on a warm and on a cold shutdown."""
+
+    @pytest.mark.parametrize("method", [WorkerKill.Method.SIGTERM, WorkerKill.Method.SIGQUIT])
+    def test_sent_once(self, celery_setup: CeleryTestSetup, method: WorkerKill.Method):
+        worker = celery_setup.worker
+        worker.wait_for_log("worker_ready_handler")
+        self.kill_worker(worker, method)
+        worker.wait_for_log("worker_shutdown_handler")
+        assert worker.logs().count("worker_shutdown_handler") == 1
 
 
 class test_before_task_publish:
