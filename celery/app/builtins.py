@@ -105,14 +105,17 @@ def add_unlock_chord_task(app):
             app.backend.chord_error_from_stack(callback=callback, exc=chord_error)
             raise
 
+        propagate = app.backend.chord_propagates(callback)
         join_error = None
         ret = None
         try:
             with allow_join_result():
                 ret = j(
                     timeout=app.conf.result_chord_join_timeout,
-                    propagate=True,
+                    propagate=propagate,
                 )
+            if not propagate:
+                ret = app.backend.prepare_chord_results(ret)
         except Exception as exc:  # pylint: disable=broad-except
             try:
                 culprit = next(deps._failed_join_report())
