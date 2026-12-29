@@ -1,27 +1,19 @@
-from types import SimpleNamespace
 from unittest.mock import Mock, patch
+
+import pytest
 
 from celery.fixups.django import DjangoWorkerFixup
 
 
-def test_django_fixup_ignores_missing_hiredis_parser_during_cache_close():
-    # Simulate a redis.connection module from redis-py 5.x where the
-    # HiredisParser attribute requested by django-redis is unavailable.
-    redis_connection = SimpleNamespace()
-    assert not hasattr(redis_connection, "HiredisParser")
-
+def test_django_fixup_surfaces_import_error_during_cache_close():
+    # A misconfigured cache parser (for example a redis-py 5 setting that
+    # still references redis.connection.HiredisParser) must not be hidden by
+    # the Django fixup: close_caches only suppresses TypeError/AttributeError.
     cache_module = Mock()
-
-    def close_caches():
-        try:
-            getattr(redis_connection, "HiredisParser")
-        except AttributeError as exc:
-            raise ImportError(
-                'Module "redis.connection" does not define a '
-                '"HiredisParser" attribute/class'
-            ) from exc
-
-    cache_module.close_caches.side_effect = close_caches
+    cache_module.close_caches.side_effect = ImportError(
+        'Module "redis.connection" does not define a '
+        '"HiredisParser" attribute/class'
+    )
 
     db_module = Mock()
     db_module.connections.all.return_value = []
@@ -40,7 +32,7 @@ def test_django_fixup_ignores_missing_hiredis_parser_during_cache_close():
             patch('celery.fixups.django.symbol_by_name', return_value=Mock()), \
             patch('celery.fixups.django.signals'):
         fixup = DjangoWorkerFixup(app)
-        installed = fixup.install()
+        with pytest.raises(ImportError, match='HiredisParser'):
+            fixup.install()
 
-    assert installed is fixup
-    assert not hasattr(redis_connection, "HiredisParser")
+    cache_module.close_caches.assert_called_once_with()
