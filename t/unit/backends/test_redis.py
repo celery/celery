@@ -2714,21 +2714,22 @@ class test_RedisBackend_chords_simple(basetest_RedisBackend):
             callback.delay.assert_called_with([10, 20])
 
     def test_on_chord_part_return__failure(self):
-        with self.chord_context(2) as (_, request, callback):
+        with self.chord_context(2) as (tasks, _, callback):
             task = self.app._tasks['add'] = Mock(name='add_task')
-            self.b.on_chord_part_return(request, states.FAILURE, KeyError('x'))
-            self.b.on_chord_part_return(request, states.SUCCESS, 20)
+            self.b.on_chord_part_return(tasks[0].request, states.FAILURE, KeyError('x'))
+            self.b.on_chord_part_return(tasks[1].request, states.SUCCESS, 20)
             callback.delay.assert_not_called()
             task.backend.fail_from_current_stack.assert_called_with(
                 callback.id, exc=ANY,
             )
 
     def test_on_chord_part_return__failure_without_propagate(self):
-        with self.chord_context(2) as (_, request, callback):
-            request.chord = {'chord_propagate': False}
-            self.b.on_chord_part_return(request, states.FAILURE, KeyError('x'))
+        with self.chord_context(2) as (tasks, _, callback):
+            for t in tasks:
+                t.request.chord = {'chord_propagate': False}
+            self.b.on_chord_part_return(tasks[0].request, states.FAILURE, KeyError('x'))
             callback.delay.assert_not_called()
-            self.b.on_chord_part_return(request, states.SUCCESS, 20)
+            self.b.on_chord_part_return(tasks[1].request, states.SUCCESS, 20)
             (results,), _ = callback.delay.call_args
             assert sorted(results, key=repr) == sorted([
                 {'exc_type': 'KeyError', 'exc_message': ('x',), 'exc_module': 'builtins'},
