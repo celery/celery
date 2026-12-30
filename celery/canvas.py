@@ -11,7 +11,7 @@ import types
 import warnings
 from abc import ABCMeta, abstractmethod
 from collections import deque
-from collections.abc import MutableSequence
+from collections.abc import Mapping, MutableSequence
 from copy import deepcopy
 from functools import partial as _partial
 from functools import reduce
@@ -489,10 +489,31 @@ class Signature(dict):
             else:
                 self._type = task
 
+            # Preserve task-level execution defaults on the signature.  A
+            # canvas may be prepared by a worker that does not have every
+            # downstream task registered, in which case dispatch falls back
+            # to ``send_task`` and cannot look up these defaults later.
+            task_options = {}
+            get_exec_options = getattr(task, '_get_exec_options', None)
+            if callable(get_exec_options):
+                exec_options = get_exec_options()
+                if isinstance(exec_options, Mapping):
+                    app = getattr(task, 'app', None)
+                    app_conf = getattr(app, 'conf', None)
+                    inherited_defaults = {
+                        'serializer': getattr(app_conf, 'task_serializer', None),
+                        'time_limit': getattr(app_conf, 'task_time_limit', None),
+                        'soft_time_limit': getattr(app_conf, 'task_soft_time_limit', None),
+                    }
+                    task_options = {
+                        key: value for key, value in exec_options.items()
+                        if value is not None and value != inherited_defaults.get(key)
+                    }
+
             super().__init__(
                 task=task_name, args=tuple(args or ()),
                 kwargs=dict(kwargs or {}),
-                options=dict(options or {}, **ex),
+                options=dict(task_options, **(options or {}), **ex),
                 subtask_type=subtask_type,
                 immutable=immutable,
             )
