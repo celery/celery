@@ -182,6 +182,36 @@ class chunks_subclass(chunks):
 
 
 class test_Signature(CanvasCase):
+    def test_task_execution_options_are_kept_on_signatures(self):
+        @self.app.task(shared=False, queue='worker.b', priority=7)
+        def routed_task(value):
+            return value
+
+        sig = routed_task.s(1)
+
+        assert sig.options['queue'] == 'worker.b'
+        assert sig.options['priority'] == 7
+
+        explicit = routed_task.signature((1,), queue='override')
+        assert explicit.options['queue'] == 'override'
+
+    def test_chain_keeps_downstream_task_queue_for_unregistered_dispatch(self):
+        @self.app.task(shared=False, queue='worker.a')
+        def first(value):
+            return value
+
+        @self.app.task(shared=False, queue='worker.b')
+        def second(value):
+            return value
+
+        tasks, _ = chain(first.s(1), second.s()).prepare_steps(
+            (), {}, chain(first.s(1), second.s()).tasks, app=self.app,
+        )
+
+        assert [task.options['queue'] for task in tasks] == [
+            'worker.b', 'worker.a',
+        ]
+
     def test_getitem_property_class(self):
         assert Signature.task
         assert Signature.args
