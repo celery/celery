@@ -1,9 +1,11 @@
 import pickle
+import sys
+import threading
 from collections.abc import Mapping
 from copy import copy
 from itertools import count
 from time import monotonic
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import pytest
 from billiard.einfo import ExceptionInfo
@@ -11,7 +13,7 @@ from billiard.einfo import ExceptionInfo
 import t.skip
 from celery.app.utils import _new_key_to_old, _old_key_to_new
 from celery.utils.collections import (AttributeDict, BufferMap, ChainMap, ConfigurationView, DictAttribute,
-                                      LimitedSet, Messagebuffer)
+                                      LimitedSet, Messagebuffer, OrderedDict)
 from celery.utils.objects import Bunch
 
 
@@ -741,6 +743,187 @@ class test_BufferMap:
 
     def test_repr(self):
         assert repr(Messagebuffer(10, [1, 2, 3]))
+
+    def test_clear_resets_total(self):
+        b = BufferMap(10)
+        b.put('k1', 1)
+        b.put('k2', 2)
+        assert b.total == 2
+        b.clear()
+        assert b.total == 0
+        assert len(b) == 0
+
+    def test_pop_updates_total_and_handles_missing(self):
+        b = BufferMap(10)
+        b.extend('a', [1, 2, 3])
+        b.put('b', 4)
+        assert b.total == 4
+
+        held = []
+        original_pop = OrderedDict.pop
+
+        def wrapped_pop(target, key, *default):
+            if target is b:
+                def probe():
+                    acquired = b.mutex.acquire(blocking=False)
+                    held.append(not acquired)
+                    if acquired:
+                        b.mutex.release()
+
+                th = threading.Thread(target=probe)
+                th.start()
+                th.join()
+            return original_pop(target, key, *default)
+
+        with patch.object(OrderedDict, 'pop', wrapped_pop):
+            popped = b.pop('a')
+        assert list(popped) == [1, 2, 3]
+        assert held == [True]
+        assert b.total == 1
+
+        sentinel = object()
+        assert b.pop('missing', sentinel) is sentinel
+        assert b.total == 1
+
+        with pytest.raises(KeyError):
+            b.pop('missing')
+        assert b.total == 1
+
+    def test_pop_to_evict_exhausts_limit_on_empty_buffers(self):
+        b = BufferMap(None)
+        for i in range(100):
+            b.put(f'e{i}', 1)
+            assert b.take(f'e{i}') == 1
+        assert len(b) == 100
+
+        b._pop_to_evict()
+
+        assert len(b) == 0
+        assert b.total == 0
+
+    def test_context_manager_locks_mutex(self):
+        b = BufferMap(10)
+
+        def can_acquire():
+            result = []
+
+            def probe():
+                acquired = b.mutex.acquire(blocking=False)
+                result.append(acquired)
+                if acquired:
+                    b.mutex.release()
+
+            th = threading.Thread(target=probe)
+            th.start()
+            th.join()
+            return result[0]
+
+        with b as ctx:
+            assert ctx is b
+            assert can_acquire() is False
+            b.put('k1', 1)
+            assert b.total == 1
+        assert can_acquire() is True
+
+    def test_evict_holds_mutex(self):
+        b = BufferMap(None, {'a': [1, 2, 3, 4]})
+        b.maxsize = 2
+        held = []
+        original_pop_to_evict = b._pop_to_evict
+
+        def wrapped_pop_to_evict():
+            def probe():
+                acquired = b.mutex.acquire(blocking=False)
+                held.append(not acquired)
+                if acquired:
+                    b.mutex.release()
+
+            th = threading.Thread(target=probe)
+            th.start()
+            th.join()
+            return original_pop_to_evict()
+
+        b._pop_to_evict = wrapped_pop_to_evict
+        b.evict()
+        assert held == [True, True]
+        assert b.total == 2
+
+    def test_pop_to_evict_skips_empty_buffers(self):
+        b = BufferMap(None)
+        b.put('empty', 1)
+        assert b.take('empty') == 1
+        b.put('full', 2)
+        b.put('full', 3)
+        b.move_to_end('empty', last=False)
+
+        b._pop_to_evict()
+
+        assert 'empty' not in b
+        assert b.total == 1
+        assert list(b['full']) == [3]
+
+    def test_concurrent_puts_preserve_total(self):
+        b = BufferMap(maxsize=100000, bufmaxsize=100000)
+        barrier = threading.Barrier(4)
+        prev_interval = sys.getswitchinterval()
+
+        def worker(key):
+            barrier.wait()
+            for i in range(1000):
+                b.put(key, i)
+
+        threads = [
+            threading.Thread(target=worker, args=(f'k{i % 2}',))
+            for i in range(4)
+        ]
+        sys.setswitchinterval(1e-6)
+        try:
+            for th in threads:
+                th.start()
+            for th in threads:
+                th.join()
+        finally:
+            sys.setswitchinterval(prev_interval)
+
+        true_count = sum(len(buf) for buf in b.values())
+        assert b.total == true_count == 4000
+
+    def test_concurrent_puts_and_takes_preserve_total(self):
+        b = BufferMap(maxsize=20, bufmaxsize=50)
+        barrier = threading.Barrier(4)
+        prev_interval = sys.getswitchinterval()
+
+        def producer(key):
+            barrier.wait()
+            for i in range(500):
+                b.put(key, i)
+
+        def consumer(key):
+            barrier.wait()
+            for _ in range(500):
+                try:
+                    b.take(key)
+                except b.Empty:
+                    pass
+
+        threads = [
+            threading.Thread(target=producer, args=('a',)),
+            threading.Thread(target=producer, args=('b',)),
+            threading.Thread(target=consumer, args=('a',)),
+            threading.Thread(target=consumer, args=('b',)),
+        ]
+        sys.setswitchinterval(1e-6)
+        try:
+            for th in threads:
+                th.start()
+            for th in threads:
+                th.join()
+        finally:
+            sys.setswitchinterval(prev_interval)
+
+        true_count = sum(len(buf) for buf in b.values())
+        assert b.total == true_count
+        assert b.total <= b.maxsize
 
 
 class test_ChainMap:

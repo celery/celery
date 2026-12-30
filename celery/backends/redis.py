@@ -338,11 +338,9 @@ class ResultConsumer(BaseResultConsumer):
                     pending_messages = self.backend._pending_messages
                     task_id = meta['task_id']
                     try:
-                        buf = pending_messages.pop(task_id)
+                        pending_messages.pop(task_id)
                     except KeyError:
                         pass
-                    else:
-                        pending_messages.total -= len(buf)
 
     def stop(self):
         with self._locked():
