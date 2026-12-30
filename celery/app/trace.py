@@ -428,6 +428,22 @@ def build_tracer(name, task, loader=None, hostname=None, store_errors=True,
         re-dispatch the already-sent callbacks.  This is acceptable
         under Celery's at-least-once delivery model.
         """
+        if eager:
+            # Eager execution must not publish callbacks/chain steps to
+            # the broker: run them inline so they inherit eagerness
+            # (request.is_eager) instead of being queued for a worker.
+            if callbacks:
+                for sig in callbacks:
+                    signature(sig, app=app).apply((retval,))
+            if chain:
+                result = signature(chain[-1], app=app).apply((retval,))
+                if len(chain) > 1:
+                    _dispatch_callbacks_and_chain(
+                        result.get(), None, chain[:-1],
+                        parent_id=parent_id, root_id=root_id,
+                        priority=priority,
+                    )
+            return
         if callbacks:
             if len(callbacks) > 1:
                 sigs, groups = [], []
