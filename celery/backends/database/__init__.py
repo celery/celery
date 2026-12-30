@@ -479,6 +479,9 @@ class DatabaseBackend(BaseBackend):
 
     def cleanup(self):
         """Delete expired meta-data."""
+        if not self.expires:
+            # None or 0 means results never expire.
+            return
         self._ensure_retryable(self._cleanup)
 
     def _cleanup(self):
