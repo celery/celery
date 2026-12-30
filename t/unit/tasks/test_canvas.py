@@ -1517,6 +1517,35 @@ class test_chain(CanvasCase):
         assert res.get() == 16
         assert fired == [16]
 
+    def test_chain_link_apply_runs_callback_eagerly(self):
+        # Regression test for #6443: chain.apply() is eager execution,
+        # so its link callback must run inline (is_eager) instead of
+        # being published to the broker for a worker.
+        fired = []
+
+        @self.app.task(bind=True, shared=False)
+        def record(self, value=None):
+            fired.append((value, self.request.is_eager))
+            return value
+
+        c = chain(record.s())
+        c.link(record.s())
+        c.apply()
+        assert fired == [(None, True), (None, True)]
+
+    def test_task_link_apply_runs_callback_eagerly(self):
+        fired = []
+
+        @self.app.task(bind=True, shared=False)
+        def record(self, value=None):
+            fired.append((value, self.request.is_eager))
+            return value
+
+        sig = record.s()
+        sig.link(record.s())
+        sig.apply()
+        assert fired == [(None, True), (None, True)]
+
     def test_chain_link_fires_once_on_trailing_chord_in_eager(self):
         # A chain ending in a chord routes the link to the chord body,
         # since _chord.apply only applies the body.
