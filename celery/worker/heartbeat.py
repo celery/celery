@@ -44,6 +44,9 @@ class Heart:
                                  processed=all_total_count[0],
                                  loadavg=load_average(),
                                  retry=retry,
+                                 # Don't hold dispatcher.mutex retrying forever while
+                                 # the broker is down; the event is buffered instead.
+                                 retry_policy={'max_retries': 1},
                                  **SOFTWARE_INFO)
 
     def start(self):

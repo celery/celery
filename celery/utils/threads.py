@@ -32,6 +32,11 @@ __all__ = (
 
 USE_FAST_LOCALS = os.environ.get('USE_FAST_LOCALS')
 
+#: Timeout (seconds) for the socket reads made while cleaning up a broken
+#: broker connection, so that cleanup can't block forever on a dead socket
+#: (see Issue #9705).
+COLLECT_SOCKET_TIMEOUT = 5.0
+
 
 @contextmanager
 def default_socket_timeout(timeout):

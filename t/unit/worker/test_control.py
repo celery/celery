@@ -2,9 +2,10 @@ import socket
 import sys
 import time
 from collections import defaultdict
+from contextlib import nullcontext
 from datetime import datetime, timedelta
 from queue import Queue as FastQueue
-from unittest.mock import Mock, PropertyMock, call, patch
+from unittest.mock import MagicMock, Mock, PropertyMock, call, patch
 
 import pytest
 from kombu import pidbox
@@ -13,6 +14,7 @@ from kombu.utils.uuid import uuid
 from celery import states
 from celery.utils.collections import AttributeDict
 from celery.utils.functional import maybe_list
+from celery.utils.threads import COLLECT_SOCKET_TIMEOUT
 from celery.utils.timer2 import Timer
 from celery.worker import WorkController as _WC
 from celery.worker import consumer, control
@@ -173,6 +175,29 @@ class test_Pidbox_green:
         g.loop(parent)
 
         assert do_reset.call_count == 4
+
+    @pytest.mark.parametrize('error', [None, OSError('reset')])
+    def test_loop_bounds_socket_before_close(self, error):
+        parent = Mock()
+        conn = parent.connection_for_read.return_value = MagicMock()
+        conn.__enter__.return_value = conn
+        sock = conn._connection._transport.sock
+        g = gPidbox(parent)
+
+        def drain_events(timeout):
+            sock.settimeout.assert_not_called()
+            g._node_shutdown.set()
+            if error:
+                raise error
+
+        def close(*exc_info):
+            sock.settimeout.assert_called_once_with(COLLECT_SOCKET_TIMEOUT)
+
+        conn.drain_events.side_effect = drain_events
+        conn.__exit__.side_effect = close
+        with pytest.raises(OSError) if error else nullcontext():
+            g.loop(parent)
+        conn.__exit__.assert_called_once()
 
 
 class test_ControlPanel:

@@ -87,6 +87,7 @@ class test_Heart:
         h.tref[1](*h.tref[2], **h.tref[3])
         assert eventer.sent[-1][0] == "worker-heartbeat"
         assert eventer.sent[-1][1]["retry"]
+        assert eventer.sent[-1][1]["retry_policy"] == {"max_retries": 1}
 
         h.stop()
         assert eventer.sent[-1][0] == "worker-offline"
