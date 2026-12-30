@@ -981,7 +981,7 @@ class test_RedisResultConsumer:
 
     def test_on_wait_for_pending_holds_pending_messages_mutex(self):
         """on_wait_for_pending cleanup must hold _pending_messages.mutex."""
-        from celery.utils.collections import BufferMap
+        from celery.utils.collections import BufferMap, OrderedDict
 
         consumer = self.get_consumer()
         consumer.backend._pending_results = {}, {}
@@ -996,24 +996,21 @@ class test_RedisResultConsumer:
         consumer.backend._pending_messages.put(task_id, meta)
 
         held = []
-        original_pop = consumer.backend._pending_messages.pop
+        original_pop = OrderedDict.pop
 
-        def wrapped_pop(key):
-            held.append(
-                self._lock_is_held(consumer.backend._pending_messages.mutex),
-            )
-            return original_pop(key)
-
-        consumer.backend._pending_messages.pop = wrapped_pop
+        def wrapped_pop(target, key, *default):
+            if target is consumer.backend._pending_messages:
+                held.append(
+                    self._lock_is_held(consumer.backend._pending_messages.mutex),
+                )
+            return original_pop(target, key, *default)
 
         class MockResult:
             def _iter_meta(self, **kwargs):
                 return [meta]
 
-        try:
+        with patch.object(OrderedDict, 'pop', wrapped_pop):
             consumer.on_wait_for_pending(MockResult())
-        finally:
-            consumer.backend._pending_messages.pop = original_pop
 
         assert held == [True]
         assert consumer.backend._pending_messages.total == 0

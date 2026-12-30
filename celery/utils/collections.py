@@ -912,6 +912,18 @@ class BufferMap(OrderedDict, Evictable):
                 raise self.Empty()
             return item
 
+    def pop(self, key, *default):
+        # type: (Any, *Any) -> Any
+        with self.mutex:
+            try:
+                buf = super().pop(key)
+            except KeyError:
+                if default:
+                    return default[0]
+                raise
+            self.total -= len(buf)
+            return buf
+
     def _get_or_create_buffer(self, key):
         # type: (Any) -> Messagebuffer
         try:
@@ -944,13 +956,13 @@ class BufferMap(OrderedDict, Evictable):
                     buf.take()
                 except (IndexError, self.Empty):
                     # buffer empty, remove it from mapping.
-                    self.pop(key)
+                    super().pop(key)
                 else:
                     # we removed one item
                     self.total -= 1
                     # if buffer is empty now, remove it from mapping.
                     if not len(buf):
-                        self.pop(key)
+                        super().pop(key)
                     else:
                         # move to least recently used.
                         self.move_to_end(key)

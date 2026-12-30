@@ -5,7 +5,7 @@ from collections.abc import Mapping
 from copy import copy
 from itertools import count
 from time import monotonic
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import pytest
 from billiard.einfo import ExceptionInfo
@@ -13,7 +13,7 @@ from billiard.einfo import ExceptionInfo
 import t.skip
 from celery.app.utils import _new_key_to_old, _old_key_to_new
 from celery.utils.collections import (AttributeDict, BufferMap, ChainMap, ConfigurationView, DictAttribute,
-                                      LimitedSet, Messagebuffer)
+                                      LimitedSet, Messagebuffer, OrderedDict)
 from celery.utils.objects import Bunch
 
 
@@ -752,6 +752,54 @@ class test_BufferMap:
         b.clear()
         assert b.total == 0
         assert len(b) == 0
+
+    def test_pop_updates_total_and_handles_missing(self):
+        b = BufferMap(10)
+        b.extend('a', [1, 2, 3])
+        b.put('b', 4)
+        assert b.total == 4
+
+        held = []
+        original_pop = OrderedDict.pop
+
+        def wrapped_pop(target, key, *default):
+            if target is b:
+                def probe():
+                    acquired = b.mutex.acquire(blocking=False)
+                    held.append(not acquired)
+                    if acquired:
+                        b.mutex.release()
+
+                th = threading.Thread(target=probe)
+                th.start()
+                th.join()
+            return original_pop(target, key, *default)
+
+        with patch.object(OrderedDict, 'pop', wrapped_pop):
+            popped = b.pop('a')
+        assert list(popped) == [1, 2, 3]
+        assert held == [True]
+        assert b.total == 1
+
+        sentinel = object()
+        assert b.pop('missing', sentinel) is sentinel
+        assert b.total == 1
+
+        with pytest.raises(KeyError):
+            b.pop('missing')
+        assert b.total == 1
+
+    def test_pop_to_evict_exhausts_limit_on_empty_buffers(self):
+        b = BufferMap(None)
+        for i in range(100):
+            b.put(f'e{i}', 1)
+            assert b.take(f'e{i}') == 1
+        assert len(b) == 100
+
+        b._pop_to_evict()
+
+        assert len(b) == 0
+        assert b.total == 0
 
     def test_context_manager_locks_mutex(self):
         b = BufferMap(10)

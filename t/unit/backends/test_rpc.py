@@ -484,31 +484,31 @@ class test_RPCBackend_result_lifecycle:
             assert self.b.get_task_meta('tid1')['status'] == states.PENDING
 
     def test_forget_holds_pending_messages_mutex(self):
+        from celery.utils.collections import OrderedDict
+
         message = self.make_message('tid1', states.SUCCESS, 42)
         with self.slurp([message]):
             self.b.get_task_meta('tid1')
         held = []
-        original_pop = self.b._pending_messages.pop
+        original_pop = OrderedDict.pop
 
-        def wrapped_pop(key):
-            def probe():
-                acquired = self.b._pending_messages.mutex.acquire(
-                    blocking=False,
-                )
-                held.append(not acquired)
-                if acquired:
-                    self.b._pending_messages.mutex.release()
+        def wrapped_pop(target, key, *default):
+            if target is self.b._pending_messages:
+                def probe():
+                    acquired = self.b._pending_messages.mutex.acquire(
+                        blocking=False,
+                    )
+                    held.append(not acquired)
+                    if acquired:
+                        self.b._pending_messages.mutex.release()
 
-            th = threading.Thread(target=probe)
-            th.start()
-            th.join()
-            return original_pop(key)
+                th = threading.Thread(target=probe)
+                th.start()
+                th.join()
+            return original_pop(target, key, *default)
 
-        self.b._pending_messages.pop = wrapped_pop
-        try:
+        with patch.object(OrderedDict, 'pop', wrapped_pop):
             self.b.forget('tid1')
-        finally:
-            self.b._pending_messages.pop = original_pop
         assert held == [True]
         assert self.b._pending_messages.total == 0
 
