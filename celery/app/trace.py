@@ -429,20 +429,40 @@ def build_tracer(name, task, loader=None, hostname=None, store_errors=True,
         under Celery's at-least-once delivery model.
         """
         if eager:
-            # Eager execution must not publish callbacks/chain steps to
-            # the broker: run them inline so they inherit eagerness
+            # Eager execution must not publish callbacks to the broker:
+            # run them inline so they inherit eagerness
             # (request.is_eager) instead of being queued for a worker.
+            # There is no eager chain step to run here: Task.apply
+            # never puts a chain in the request (a chain= option is
+            # dropped there, and _chain.apply iterates its steps
+            # itself), so ``chain`` is always empty on this path.
             if callbacks:
                 for sig in callbacks:
-                    signature(sig, app=app).apply((retval,), throw=False)
-            if chain:
-                result = signature(chain[-1], app=app).apply((retval,))
-                if len(chain) > 1:
-                    _dispatch_callbacks_and_chain(
-                        result.get(), None, chain[:-1],
-                        parent_id=parent_id, root_id=root_id,
-                        priority=priority,
-                    )
+                    try:
+                        # A callback is a separate task, as on the
+                        # worker path where it is published
+                        # independently: its failure must not fail the
+                        # already successful parent or skip sibling
+                        # callbacks, even with task_eager_propagates.
+                        # throw=False covers plain and group callbacks;
+                        # chain/chord callbacks can still raise from
+                        # apply() itself (_chain.apply re-raises a
+                        # failed step via last.get(), _chord.apply
+                        # propagates header failures), hence the guard.
+                        # priority mirrors the worker dispatch below:
+                        # it is the parent's priority only when
+                        # task_inherit_parent_priority is set, and None
+                        # is filtered out by Signature.apply, preserving
+                        # any priority set on the callback itself.
+                        signature(sig, app=app).apply(
+                            (retval,), throw=False, priority=priority,
+                        )
+                    except MemoryError:
+                        raise
+                    except Exception:
+                        logger.exception(
+                            'Eager callback %r raised', sig,
+                        )
             return
         if callbacks:
             if len(callbacks) > 1:
