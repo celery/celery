@@ -1110,7 +1110,8 @@ class test_chain(CanvasCase):
 
         assert tasks[-1].args[0] == 5
         assert isinstance(tasks[-2], chord)
-        assert len(tasks[-2].tasks) == 5
+        # chord.tasks is a group; count its member tasks, not dict keys
+        assert len(tasks[-2].tasks.tasks) == 5
         assert tasks[-2].body.args[0] == 10
         assert tasks[-3].args[0] == 20
         assert tasks[-4].args[0] == 30
@@ -2259,6 +2260,18 @@ class test_group(CanvasCase):
     def test_repr_empty_group(self):
         x = group([])
         assert repr(x) == 'group(<empty>)'
+
+    def test_len_is_dict_len_for_serializers(self):
+        # group is a dict subclass; len() must agree with the number of
+        # dict keys or serializers that use len() for the dict header
+        # (e.g. msgpack) write a corrupt payload (issue #4710).
+        x = group([self.add.s(2, 2)])
+        assert len(x) == len(dict(x))
+        msgpack = pytest.importorskip('msgpack')
+        packed = msgpack.packb(x, use_bin_type=True)
+        unpacked = msgpack.unpackb(packed, raw=False)
+        assert unpacked['task'] == 'celery.group'
+        assert len(unpacked['kwargs']['tasks']) == 1
 
     def test_reverse(self):
         x = group([self.add.s(2, 2), self.add.s(4, 4)])

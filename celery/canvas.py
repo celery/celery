@@ -2307,8 +2307,11 @@ class group(Signature):
                 f'group({self.tasks!r})')
         return 'group(<empty>)'
 
-    def __len__(self):
-        return len(self.tasks)
+    # NOTE: group is a dict subclass (via Signature), so it must not
+    # override __len__ to return the number of tasks: serializers such
+    # as msgpack use len() for the dict header and would then write a
+    # corrupt payload (issue #4710).  Use len(group.tasks) for the
+    # number of tasks in the group.
 
     @property
     def app(self):
