@@ -1123,6 +1123,9 @@ class Backend:
     def on_task_call(self, producer, task_id):
         return {}
 
+    def register_reply_to(self, task_id, reply_to):
+        """Record a custom reply queue for ``task_id``."""
+
     def add_to_chord(self, chord_id, result):
         raise NotImplementedError('Backend does not support add_to_chord')
 

@@ -412,6 +412,9 @@ class Task:
     #: :ref:`redis-message-priorities`.
     priority = None
 
+    #: Default queue name for task results when using the RPC backend.
+    reply_to = None
+
     #: Max length of result representation used in logs and events.
     resultrepr_maxsize = 1024
 
@@ -1060,6 +1063,8 @@ class Task:
         Arguments:
             task_id (str): Task id to get result for.
         """
+        if self.reply_to is not None:
+            self.backend.register_reply_to(task_id, self.reply_to)
         return self._get_app().AsyncResult(task_id, backend=self.backend,
                                            task_name=self.name, **kwargs)
 
@@ -1390,7 +1395,10 @@ class Task:
 
     def _get_exec_options(self):
         if self._exec_options is None:
-            self._exec_options = extract_exec_options(self)
+            options = extract_exec_options(self)
+            if self.reply_to is not None:
+                options['reply_to'] = self.reply_to
+            self._exec_options = options
         return self._exec_options
 
     @property

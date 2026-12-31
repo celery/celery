@@ -2217,3 +2217,19 @@ class test_apply_async(TasksCase):
                 *expected_args,
                 **expected_kwargs
             )
+
+    def test_task_reply_to_exec_options_and_async_result(self):
+        @self.app.task(reply_to='export_task')
+        def reply_task():
+            pass
+
+        with patch.object(self.app, 'send_task') as send_task:
+            reply_task.apply_async()
+            assert send_task.call_args.kwargs['reply_to'] == 'export_task'
+
+        assert 'reply_to' not in self.mytask._get_exec_options()
+
+        mock_backend = Mock(name='backend')
+        reply_task._backend = mock_backend
+        reply_task.AsyncResult('tid-async')
+        mock_backend.register_reply_to.assert_called_once_with('tid-async', 'export_task')
