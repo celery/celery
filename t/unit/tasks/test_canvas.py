@@ -1546,6 +1546,125 @@ class test_chain(CanvasCase):
         sig.apply()
         assert fired == [(None, True), (None, True)]
 
+    @pytest.mark.parametrize('propagates', [True, False])
+    def test_eager_callback_failure_does_not_raise_or_skip_siblings(
+            self, propagates):
+        # A link callback is a separate task: its failure must not make
+        # the parent's apply() raise (even with task_eager_propagates)
+        # or skip the callbacks after it, mirroring the worker path
+        # where callbacks are published independently.
+        self.app.conf.task_eager_propagates = propagates
+        fired = []
+
+        @self.app.task(shared=False)
+        def fail(value=None):
+            fired.append(('fail', value))
+            raise ValueError('callback boom')
+
+        @self.app.task(shared=False)
+        def record(value=None):
+            fired.append(('record', value))
+            return value
+
+        sig = self.add.s(3, 4)
+        sig.link(fail.s())
+        sig.link(record.s())
+        res = sig.apply()
+        assert res.state == states.SUCCESS
+        assert res.get() == 7
+        assert fired == [('fail', 7), ('record', 7)]
+
+    @pytest.mark.parametrize('propagates', [True, False])
+    def test_eager_group_callback_failure_does_not_skip_siblings(
+            self, propagates):
+        # Same as above with a group as the callback: one failing
+        # member must not skip the other members or later callbacks.
+        self.app.conf.task_eager_propagates = propagates
+        fired = []
+
+        @self.app.task(shared=False)
+        def fail(value=None):
+            fired.append(('fail', value))
+            raise ValueError('callback boom')
+
+        @self.app.task(shared=False)
+        def record(value=None, tag='record'):
+            fired.append((tag, value))
+            return value
+
+        sig = self.add.s(3, 4)
+        sig.link(group(fail.s(), record.s(tag='in-group')))
+        sig.link(record.s(tag='after'))
+        res = sig.apply()
+        assert res.state == states.SUCCESS
+        assert res.get() == 7
+        assert fired == [('fail', 7), ('in-group', 7), ('after', 7)]
+
+    def test_eager_chain_and_chord_callback_failure_does_not_skip_siblings(
+            self):
+        # Chain/chord callbacks can raise from apply() itself even
+        # with throw=False (_chain.apply re-raises a failed step,
+        # _chord.apply propagates header failures); that still must
+        # not fail the parent or skip later callbacks.
+        self.app.conf.task_eager_propagates = True
+        fired = []
+
+        @self.app.task(shared=False)
+        def fail(value=None):
+            fired.append(('fail', value))
+            raise ValueError('callback boom')
+
+        @self.app.task(shared=False)
+        def record(value=None, tag='record'):
+            fired.append((tag, value))
+            return value
+
+        sig = self.add.s(3, 4)
+        sig.link(chain(fail.s(), record.s(tag='chain-second')))
+        sig.link(chord([fail.s()], record.s(tag='chord-body')))
+        sig.link(record.s(tag='after'))
+        res = sig.apply()
+        assert res.state == states.SUCCESS
+        assert res.get() == 7
+        assert fired == [('fail', 7), ('fail', 7), ('after', 7)]
+
+    def test_eager_callback_inherits_parent_priority(self):
+        # With task_inherit_parent_priority, an eager callback gets
+        # the parent's priority, as in the worker dispatch.
+        self.app.conf.task_inherit_parent_priority = True
+        fired = []
+
+        @self.app.task(bind=True, shared=False)
+        def record(self, value=None, tag='record'):
+            fired.append(
+                (tag, (self.request.delivery_info or {}).get('priority')))
+            return value
+
+        sig = self.add.s(3, 4)
+        sig.link(record.s(tag='plain'))
+        sig.link(record.s(tag='own').set(priority=9))
+        sig.apply(priority=5)
+        assert fired == [('plain', 5), ('own', 5)]
+
+    def test_eager_callback_keeps_own_priority_without_inherit(self):
+        # Without task_inherit_parent_priority the parent's priority
+        # is not passed on, so a priority set on the callback itself
+        # is preserved.
+        self.app.conf.task_inherit_parent_priority = False
+        fired = []
+
+        @self.app.task(bind=True, shared=False)
+        def record(self, value=None, tag='record'):
+            fired.append(
+                (tag, (self.request.delivery_info or {}).get('priority')))
+            return value
+
+        sig = self.add.s(3, 4)
+        sig.link(record.s(tag='plain'))
+        sig.link(record.s(tag='own').set(priority=9))
+        sig.apply(priority=5)
+        assert fired == [('plain', None), ('own', 9)]
+
     def test_chain_link_fires_once_on_trailing_chord_in_eager(self):
         # A chain ending in a chord routes the link to the chord body,
         # since _chord.apply only applies the body.
