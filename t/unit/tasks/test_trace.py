@@ -1128,7 +1128,7 @@ class test_trace(TraceCase):
         task_id = str(uuid4())
         request = {'id': task_id, 'delivery_info': {'redelivered': True}}
 
-        trace(self.app, add, (1, 1), task_id=task_id, request=request)
+        trace(self.app, add, (1, 1), task_id=task_id, request=request, eager=False)
 
         request_both = {
             'id': task_id,
@@ -1140,7 +1140,7 @@ class test_trace(TraceCase):
         with patch('celery.canvas.maybe_signature') as mock_signature:
             mock_apply = Mock()
             mock_signature.return_value.apply_async = mock_apply
-            trace(self.app, add, (1, 1), task_id=task_id, request=request_both)
+            trace(self.app, add, (1, 1), task_id=task_id, request=request_both, eager=False)
             assert mock_apply.call_count == 2
 
         successful_requests.discard(task_id)
