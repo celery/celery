@@ -586,7 +586,7 @@ class test_trace(TraceCase):
         sig = Mock(name='sig')
         request = {'callbacks': [sig], 'root_id': 'root'}
         maybe_signature.return_value = sig
-        retval, _, _ = self.trace(self.add, (2, 2), {}, request=request)
+        retval, _, _ = self.trace(self.add, (2, 2), {}, request=request, eager=False)
         sig.apply_async.assert_called_with(
             (4,), parent_id='id-1', root_id='root', priority=None
         )
@@ -597,7 +597,7 @@ class test_trace(TraceCase):
         sig2 = Mock(name='sig2')
         request = {'chain': [sig2, sig], 'root_id': 'root'}
         maybe_signature.return_value = sig
-        retval, _, _ = self.trace(self.add, (2, 2), {}, request=request)
+        retval, _, _ = self.trace(self.add, (2, 2), {}, request=request, eager=False)
         sig.apply_async.assert_called_with(
             (4,), parent_id='id-1', root_id='root', chain=[sig2], priority=None
         )
@@ -613,7 +613,7 @@ class test_trace(TraceCase):
             'delivery_info': {'priority': 42},
         }
         maybe_signature.return_value = sig
-        retval, _, _ = self.trace(self.add, (2, 2), {}, request=request)
+        retval, _, _ = self.trace(self.add, (2, 2), {}, request=request, eager=False)
         sig.apply_async.assert_called_with(
             (4,), parent_id='id-1', root_id='root', chain=[sig2], priority=42
         )
@@ -621,10 +621,10 @@ class test_trace(TraceCase):
     @patch('celery.canvas.maybe_signature')
     def test_callbacks__EncodeError(self, maybe_signature):
         sig = Mock(name='sig')
-        request = {'callbacks': [sig], 'root_id': 'root'}
+        request = {'id': 'id-1', 'callbacks': [sig], 'root_id': 'root'}
         maybe_signature.return_value = sig
         sig.apply_async.side_effect = EncodeError()
-        retval, einfo, _ = self.trace(self.add, (2, 2), {}, request=request)
+        retval, einfo, _ = self.trace(self.add, (2, 2), {}, request=request, eager=False)
         assert einfo.state == states.FAILURE
 
     @patch('celery.canvas.maybe_signature')
@@ -640,7 +640,7 @@ class test_trace(TraceCase):
             return s
 
         maybe_signature.side_effect = pass_value
-        retval, _, _ = self.trace(self.add, (2, 2), {}, request=request)
+        retval, _, _ = self.trace(self.add, (2, 2), {}, request=request, eager=False)
         group_.assert_called_with((4,), parent_id='id-1', root_id='root', priority=None)
         sig3.apply_async.assert_called_with(
             (4,), parent_id='id-1', root_id='root', priority=None
@@ -659,7 +659,7 @@ class test_trace(TraceCase):
             return s
 
         maybe_signature.side_effect = pass_value
-        retval, _, _ = self.trace(self.add, (2, 2), {}, request=request)
+        retval, _, _ = self.trace(self.add, (2, 2), {}, request=request, eager=False)
         sig1.apply_async.assert_called_with(
             (4,), parent_id='id-1', root_id='root', priority=None
         )
@@ -898,7 +898,7 @@ class test_trace(TraceCase):
         task_id = str(uuid4())
         request = {'id': task_id, 'delivery_info': {'redelivered': True}}
 
-        trace(self.app, add, (1, 1), task_id=task_id, request=request)
+        trace(self.app, add, (1, 1), task_id=task_id, request=request, eager=False)
 
         request_with_chain = {
             'id': task_id,
@@ -909,7 +909,7 @@ class test_trace(TraceCase):
         with patch('celery.canvas.maybe_signature') as mock_signature:
             mock_apply = Mock()
             mock_signature.return_value.apply_async = mock_apply
-            trace(self.app, add, (1, 1), task_id=task_id, request=request_with_chain)
+            trace(self.app, add, (1, 1), task_id=task_id, request=request_with_chain, eager=False)
             mock_apply.assert_called_once()
             call_args = mock_apply.call_args
             assert call_args[0] == ((2,),)
@@ -934,7 +934,7 @@ class test_trace(TraceCase):
         task_id = str(uuid4())
         request = {'id': task_id, 'delivery_info': {'redelivered': True}}
 
-        trace(self.app, add, (1, 1), task_id=task_id, request=request)
+        trace(self.app, add, (1, 1), task_id=task_id, request=request, eager=False)
 
         step2 = self.add.s(20)
         step3 = self.add.s(30)
@@ -947,7 +947,7 @@ class test_trace(TraceCase):
         with patch('celery.canvas.maybe_signature') as mock_signature:
             mock_apply = Mock()
             mock_signature.return_value.apply_async = mock_apply
-            trace(self.app, add, (1, 1), task_id=task_id, request=request_with_chain)
+            trace(self.app, add, (1, 1), task_id=task_id, request=request_with_chain, eager=False)
             mock_apply.assert_called_once()
             call_args = mock_apply.call_args
             assert call_args[1]['chain'] == [step3]
@@ -1001,7 +1001,7 @@ class test_trace(TraceCase):
         task_id = str(uuid4())
         request = {'id': task_id, 'delivery_info': {'redelivered': True}}
 
-        trace(self.app, add, (1, 1), task_id=task_id, request=request)
+        trace(self.app, add, (1, 1), task_id=task_id, request=request, eager=False)
 
         successful_requests.discard(task_id)
 
@@ -1014,7 +1014,7 @@ class test_trace(TraceCase):
             mock_signature.return_value.apply_async.side_effect = RuntimeError('broker down')
             with patch('celery.app.trace.logger'):
                 with pytest.raises(Reject):
-                    trace(self.app, add, (1, 1), task_id=task_id, request=request_with_chain)
+                    trace(self.app, add, (1, 1), task_id=task_id, request=request_with_chain, eager=False)
 
         assert task_id not in successful_requests
 
@@ -1046,7 +1046,7 @@ class test_trace(TraceCase):
         with patch('celery.canvas.maybe_signature') as mock_signature:
             mock_apply = Mock()
             mock_signature.return_value.apply_async = mock_apply
-            trace(self.app, add, (1, 1), task_id=task_id, request=request_with_chain)
+            trace(self.app, add, (1, 1), task_id=task_id, request=request_with_chain, eager=False)
             mock_apply.assert_not_called()
 
         successful_requests.clear()
@@ -1093,7 +1093,7 @@ class test_trace(TraceCase):
         task_id = str(uuid4())
         request = {'id': task_id, 'delivery_info': {'redelivered': True}}
 
-        trace(self.app, add, (1, 1), task_id=task_id, request=request)
+        trace(self.app, add, (1, 1), task_id=task_id, request=request, eager=False)
 
         request_with_callbacks = {
             'id': task_id,
@@ -1104,7 +1104,7 @@ class test_trace(TraceCase):
         with patch('celery.canvas.maybe_signature') as mock_signature:
             mock_apply = Mock()
             mock_signature.return_value.apply_async = mock_apply
-            trace(self.app, add, (1, 1), task_id=task_id, request=request_with_callbacks)
+            trace(self.app, add, (1, 1), task_id=task_id, request=request_with_callbacks, eager=False)
             mock_apply.assert_called_once()
             call_args = mock_apply.call_args
             assert call_args[0] == ((2,),)
@@ -1201,7 +1201,7 @@ class test_trace(TraceCase):
         task_id = str(uuid4())
         request = {'id': task_id, 'delivery_info': {'redelivered': True}}
 
-        trace(self.app, add, (1, 1), task_id=task_id, request=request)
+        trace(self.app, add, (1, 1), task_id=task_id, request=request, eager=False)
 
         request_with_chain = {
             'id': task_id,
@@ -1213,7 +1213,7 @@ class test_trace(TraceCase):
             mock_signature.return_value.apply_async.side_effect = RuntimeError('broker down')
             with patch('celery.app.trace.logger') as mock_logger:
                 with pytest.raises(Reject):
-                    trace(self.app, add, (1, 1), task_id=task_id, request=request_with_chain)
+                    trace(self.app, add, (1, 1), task_id=task_id, request=request_with_chain, eager=False)
                 mock_logger.error.assert_called_once()
                 assert 'deduplicated task' in mock_logger.error.call_args[0][0]
 
@@ -1234,7 +1234,7 @@ class test_trace(TraceCase):
         task_id = str(uuid4())
         request = {'id': task_id, 'delivery_info': {'redelivered': True}}
 
-        trace(self.app, add, (1, 1), task_id=task_id, request=request)
+        trace(self.app, add, (1, 1), task_id=task_id, request=request, eager=False)
 
         request_with_chain = {
             'id': task_id,
@@ -1245,7 +1245,7 @@ class test_trace(TraceCase):
         with patch('celery.canvas.maybe_signature') as mock_signature:
             mock_signature.return_value.apply_async.side_effect = MemoryError()
             with pytest.raises(MemoryError):
-                trace(self.app, add, (1, 1), task_id=task_id, request=request_with_chain)
+                trace(self.app, add, (1, 1), task_id=task_id, request=request_with_chain, eager=False)
 
         successful_requests.discard(task_id)
         self.app.conf.worker_deduplicate_successful_tasks = False
@@ -1298,7 +1298,7 @@ class test_trace(TraceCase):
         task_id = str(uuid4())
         request = {'id': task_id, 'delivery_info': {'redelivered': True}}
 
-        trace(self.app, add, (1, 1), task_id=task_id, request=request)
+        trace(self.app, add, (1, 1), task_id=task_id, request=request, eager=False)
 
         request_no_root_id = {
             'id': task_id,
@@ -1309,7 +1309,7 @@ class test_trace(TraceCase):
         with patch('celery.canvas.maybe_signature') as mock_signature:
             mock_apply = Mock()
             mock_signature.return_value.apply_async = mock_apply
-            trace(self.app, add, (1, 1), task_id=task_id, request=request_no_root_id)
+            trace(self.app, add, (1, 1), task_id=task_id, request=request_no_root_id, eager=False)
             call_args = mock_apply.call_args
             assert call_args[1]['root_id'] == task_id
 
