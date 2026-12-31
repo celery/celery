@@ -278,6 +278,13 @@ class Proxy:
     def __reduce__(self):
         return self._get_current_object().__reduce__()
 
+    def __reduce_ex__(self, protocol):
+        # Pickle the evaluated object, not the proxy.  Delegating to
+        # __reduce__() above is not enough: for built-in types such as
+        # dict/list/str/int, __reduce__() raises TypeError even though
+        # the objects themselves pickle fine (issue #7371).
+        return self._get_current_object().__reduce_ex__(protocol)
+
 
 class PromiseProxy(Proxy):
     """Proxy that evaluates object once.
