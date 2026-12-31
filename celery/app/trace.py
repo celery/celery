@@ -434,7 +434,7 @@ def build_tracer(name, task, loader=None, hostname=None, store_errors=True,
             # (request.is_eager) instead of being queued for a worker.
             if callbacks:
                 for sig in callbacks:
-                    signature(sig, app=app).apply((retval,))
+                    signature(sig, app=app).apply((retval,), throw=False)
             if chain:
                 result = signature(chain[-1], app=app).apply((retval,))
                 if len(chain) > 1:
