@@ -11,7 +11,7 @@ from celery import Task, chain, chord, group, uuid
 from celery.app.task import _reprtask
 from celery.canvas import StampingVisitor, signature
 from celery.contrib.testing.mocks import ContextMock
-from celery.exceptions import CDeprecationWarning, Ignore, ImproperlyConfigured, Retry
+from celery.exceptions import CDeprecationWarning, Ignore, ImproperlyConfigured, Replaced, Retry
 from celery.result import AsyncResult, EagerResult
 from celery.utils.serialization import UnpickleableExceptionWrapper
 
@@ -597,6 +597,17 @@ class test_task_retries(TasksCase):
             assert exc_info.value.sig.kwargs == {'arg1': 3}
         finally:
             task.pop_request()
+
+    @pytest.mark.parametrize('override', [True, False])
+    def test_signature_from_request__keeps_ignore_result(self, override):
+        self.retry_task.push_request(ignore_result=override)
+        sig = self.retry_task.signature_from_request()
+        assert sig.options['ignore_result'] is override
+
+    def test_signature_from_request__ignore_result_default(self):
+        self.retry_task.push_request()
+        sig = self.retry_task.signature_from_request()
+        assert sig.options['ignore_result'] is self.retry_task.ignore_result
 
     def test_signature_from_request__passes_headers(self):
         self.retry_task.push_request()
@@ -1405,7 +1416,7 @@ class test_tasks(TasksCase):
         sig1 = MagicMock(name='sig1')
         sig1.options = {}
         self.mytask.request.id = sentinel.request_id
-        with pytest.raises(Ignore):
+        with pytest.raises(Replaced):
             self.mytask.replace(sig1)
         sig1.freeze.assert_called_once_with(self.mytask.request.id)
         sig1.set.assert_called_once_with(replaced_task_nesting=1,
@@ -1897,6 +1908,22 @@ class test_apply_task(TasksCase):
         assert f.traceback
         with pytest.raises(KeyError):
             f.get()
+
+    @pytest.mark.parametrize('ignore_result, options, expected_state', [
+        (True, {}, 'PENDING'),
+        (False, {}, 'SUCCESS'),
+        (True, {'ignore_result': False}, 'SUCCESS'),
+        (False, {'ignore_result': True}, 'PENDING'),
+    ])
+    def test_apply_respects_ignore_result(self, ignore_result, options, expected_state):
+        self.app.conf.task_store_eager_result = True
+
+        @self.app.task(shared=False, ignore_result=ignore_result)
+        def task():
+            pass
+
+        result = task.apply(**options)
+        assert self.app.AsyncResult(result.id).state == expected_state
 
     def test_apply_eager_populates_request_task(self):
         task_to_apply = self.task_check_request_context

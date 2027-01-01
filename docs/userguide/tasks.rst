@@ -599,6 +599,13 @@ When you call ``retry`` it'll send a new message, using the same
 task-id, and it'll take care to make sure the message is delivered
 to the same queue as the originating task.
 
+.. versionchanged:: 5.7
+
+    Retries now preserve the ``ignore_result`` value passed to
+    :meth:`~@Task.apply_async` or :meth:`~@send_task`.
+    Previously, retries discarded this override and used the task's
+    :attr:`~@Task.ignore_result` setting.
+
 When a task is retried this is also recorded as a task state,
 so that you can track the progress of the task using the result
 instance (see :ref:`task-states`).
@@ -1134,6 +1141,10 @@ General
     :meth:`~celery.app.task.Task.on_failure`, errbacks, and the
     :signal:`task_failure` signal are also invoked from the parent process
     so that cleanup hooks fire consistently for both limit types.
+    The exception is a message that is requeued, which happens with
+    :setting:`task_acks_late` enabled and :setting:`task_acks_on_timeout`
+    disabled: the task runs again, so none of these are invoked for the
+    run that exceeded its limit.
 
     .. versionchanged:: 5.7
 
@@ -2458,7 +2469,7 @@ To make API calls to `Akismet`_ I use the `akismet.py`_ library written by
 
         return is_spam
 
-.. _`Akismet`: http://akismet.com/faq/
+.. _`Akismet`: https://akismet.com/
 .. _`akismet.py`: http://www.voidspace.org.uk/downloads/akismet.py
 .. _`Michael Foord`: http://www.voidspace.org.uk/
 .. _`exponential backoff`: https://en.wikipedia.org/wiki/Exponential_backoff

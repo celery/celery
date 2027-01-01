@@ -4,6 +4,7 @@ import signal
 import socket
 from datetime import datetime, timedelta, timezone
 from time import monotonic, time
+from types import SimpleNamespace
 from unittest.mock import ANY, Mock, patch
 
 import pytest
@@ -13,10 +14,11 @@ from kombu.utils.encoding import from_utf8, safe_repr, safe_str
 from kombu.utils.uuid import uuid
 
 from celery import states
+from celery.app.task import Context
 from celery.app.trace import (TraceInfo, build_tracer, fast_trace_task, mro_lookup, reset_worker_optimizations,
                               setup_worker_optimizations, trace_task, trace_task_ret)
 from celery.backends.base import BaseDictBackend
-from celery.exceptions import (Ignore, InvalidTaskError, Reject, Retry, TaskRevokedError, Terminated,
+from celery.exceptions import (Ignore, InvalidTaskError, Reject, Replaced, Retry, TaskRevokedError, Terminated,
                                TimeLimitExceeded, WorkerLostError)
 from celery.signals import task_failure, task_retry, task_revoked
 from celery.utils.time import maybe_make_aware
@@ -354,6 +356,34 @@ class test_Request(RequestCase):
         req.on_failure(einfo)
         req.on_ack.assert_called_with(req_logger, req.connection_errors)
 
+    def test_on_failure_Ignore_sends_task_ignored_event(self):
+        # Issue #11093: an ignored task must emit a terminal event so
+        # event monitors do not leave it in STARTED forever.
+        einfo = None
+        try:
+            raise Ignore()
+        except Ignore:
+            einfo = ExceptionInfo(internal=True)
+        assert einfo is not None
+        req = self.get_request(self.add.s(2, 2))
+        req.on_failure(einfo)
+        req.eventer.send.assert_called_with('task-ignored', uuid=req.id)
+        req.on_ack.assert_called_with(req_logger, req.connection_errors)
+
+    def test_on_failure_Replaced_sends_no_task_ignored_event(self):
+        # A replaced task continues under the same id, so a monitor must
+        # not see it as ignored while the replacement runs.
+        einfo = None
+        try:
+            raise Replaced()
+        except Replaced:
+            einfo = ExceptionInfo(internal=True)
+        assert einfo is not None
+        req = self.get_request(self.add.s(2, 2))
+        req.on_failure(einfo)
+        req.eventer.send.assert_not_called()
+        req.on_ack.assert_called_with(req_logger, req.connection_errors)
+
     def test_on_failure_Reject_rejects(self):
         einfo = None
         try:
@@ -476,13 +506,14 @@ class test_Request(RequestCase):
             req_logger, req.connection_errors, True)
         req.task.backend.mark_as_failure.assert_not_called()
 
-    def _worker_lost_request(self, retries=0):
+    def _worker_lost_request(self, retries=0, **options):
         try:
             raise WorkerLostError()
         except WorkerLostError:
             einfo = ExceptionInfo(internal=True)
 
-        req = self.get_request(self.add.s(2, 2).set(retries=retries))
+        req = self.get_request(
+            self.add.s(2, 2).set(retries=retries, **options))
         req.task.acks_late = True
         req.task.reject_on_worker_lost = True
         req.task.retry_on_worker_lost = True
@@ -576,6 +607,39 @@ class test_Request(RequestCase):
         apply_async.assert_called_once()
         req.on_ack.assert_not_called()
         req.task.backend.mark_as_failure.assert_not_called()
+
+    @pytest.mark.parametrize('ignored_by', ['task', 'call'])
+    def test_on_failure_WorkerLostError_retry_on_worker_lost_ignore_result(
+            self, ignored_by):
+        # Like Task.retry(), don't store RETRY for a result that is ignored:
+        # the retried run won't store anything, so RETRY would stay for good.
+        if ignored_by == 'task':
+            self.add.ignore_result = True
+            req, einfo = self._worker_lost_request()
+        else:
+            req, einfo = self._worker_lost_request(ignore_result=True)
+
+        with patch('celery.canvas.Signature.apply_async') as apply_async:
+            req.on_failure(einfo)
+
+        apply_async.assert_called_once()
+        req.on_ack.assert_called_once()
+        req.on_reject.assert_not_called()
+        req.task.backend.mark_as_retry.assert_not_called()
+        req.task.backend.mark_as_failure.assert_not_called()
+        assert any(
+            c.args and c.args[0] == 'task-retried'
+            for c in req.eventer.send.call_args_list
+        )
+
+    def test_on_failure_WorkerLostError_retry_on_worker_lost_store_errors_even_if_ignored(self):
+        req, einfo = self._worker_lost_request(ignore_result=True)
+        req.task.store_errors_even_if_ignored = True
+
+        with patch('celery.canvas.Signature.apply_async'):
+            req.on_failure(einfo)
+
+        req.task.backend.mark_as_retry.assert_called_once()
 
     def test_on_failure_WorkerLostError_redelivered_None(self):
         try:
@@ -916,6 +980,124 @@ class test_Request(RequestCase):
         job.task.on_retry.assert_not_called()
         assert job._already_cancelled is True
 
+    def test_cancel__acknowledged_stores_failure_not_retry(self):
+        # #11079: an early-ack task is acknowledged in on_accepted() when
+        # it starts, so cancelling it (e.g. on cold shutdown) must not
+        # store RETRY -- the message has been acked, so it will never be
+        # redelivered or run again.
+        pool = Mock()
+        signum = signal.SIGTERM
+        job = self.get_request(self.mytask.s(1, f='x'))
+        job._apply_result = Mock(name='_apply_result')
+        job.task.backend.mark_as_retry = Mock(name='mark_as_retry')
+        job.task.backend.mark_as_failure = Mock(name='mark_as_failure')
+        job.task.on_retry = Mock(name='on_retry')
+        job.acknowledge()
+        assert job.acknowledged
+        job.time_start = monotonic()
+        job.worker_pid = 314
+        failure_handler = Mock(name='task_failure_handler')
+        retry_handler = Mock(name='task_retry_handler')
+        captured_request = []
+
+        def on_failure(sender, **kwargs):
+            captured_request.append(sender.request)
+            return failure_handler(sender=sender, **kwargs)
+
+        task_failure.connect(on_failure, sender=job.task, weak=False)
+        task_retry.connect(retry_handler, sender=job.task, weak=False)
+        try:
+            job.cancel(pool, signal='TERM', emit_retry=True)
+        finally:
+            task_failure.disconnect(on_failure, sender=job.task)
+            task_retry.disconnect(retry_handler, sender=job.task)
+        pool.terminate_job.assert_called_with(job.worker_pid, signum)
+        job.task.backend.mark_as_retry.assert_not_called()
+        job.task.on_retry.assert_not_called()
+        job.task.backend.mark_as_failure.assert_called_once()
+        failure_exc = job.task.backend.mark_as_failure.call_args[0][1]
+        assert isinstance(failure_exc, WorkerLostError)
+        # The terminal FAILURE must fire task_failure, like the
+        # worker-lost branch of on_failure() does, so that alerting
+        # (Sentry and similar) sees the cancelled task.  task_retry
+        # must not fire: the message is already acknowledged, so this
+        # task will never run again.
+        failure_handler.assert_called_once()
+        kwargs = failure_handler.call_args[1]
+        assert kwargs['task_id'] == job.id
+        assert isinstance(kwargs['exception'], WorkerLostError)
+        assert kwargs['args'] == job.args
+        assert kwargs['kwargs'] == job.kwargs
+        assert kwargs['traceback'] is not None
+        assert kwargs['einfo'] is not None
+        assert captured_request == [job._context]
+        retry_handler.assert_not_called()
+        assert job._already_cancelled is True
+
+    def test_cancel__acknowledged_failure_info_setup_raises(self):
+        # #11079: if building the failure info raises while announcing
+        # a cancelled acknowledged task, the FAILURE is already stored
+        # and the error propagates; the cleanup must not raise again.
+        pool = Mock()
+        job = self.get_request(self.mytask.s(1, f='x'))
+        job._apply_result = Mock(name='_apply_result')
+        job.task.backend.mark_as_retry = Mock(name='mark_as_retry')
+        job.task.backend.mark_as_failure = Mock(name='mark_as_failure')
+        job.task.on_retry = Mock(name='on_retry')
+        job.acknowledge()
+        assert job.acknowledged
+        job.time_start = monotonic()
+        job.worker_pid = 314
+        with patch.object(
+                module, 'ExceptionInfo',
+                side_effect=RuntimeError('einfo failed')):
+            with pytest.raises(RuntimeError, match='einfo failed'):
+                job.cancel(pool, signal='TERM', emit_retry=True)
+        job.task.backend.mark_as_failure.assert_called_once()
+        failure_exc = job.task.backend.mark_as_failure.call_args[0][1]
+        assert isinstance(failure_exc, WorkerLostError)
+        assert failure_exc.__traceback__ is None
+
+    def test_cancel__unacknowledged_acks_late_stores_retry(self):
+        # An acks_late task that has not been acknowledged yet will be
+        # redelivered by the broker (e.g. when cancelled on connection
+        # loss), so RETRY is still the right state for it.
+        pool = Mock()
+        job = self.get_request(self.mytask.s(1, f='x'))
+        job.task.acks_late = True
+        job._apply_result = Mock(name='_apply_result')
+        job.task.backend.mark_as_retry = Mock(name='mark_as_retry')
+        job.task.backend.mark_as_failure = Mock(name='mark_as_failure')
+        job.task.on_retry = Mock(name='on_retry')
+        assert not job.acknowledged
+        job.time_start = monotonic()
+        job.worker_pid = 314
+        with self.assert_signal_called(
+                task_retry, sender=job.task, request=job._context,
+                einfo=None):
+            job.cancel(pool, signal='TERM', emit_retry=True)
+        job.task.backend.mark_as_retry.assert_called_once()
+        job.task.backend.mark_as_failure.assert_not_called()
+        job.task.on_retry.assert_called_once()
+        assert job._already_cancelled is True
+
+    def test_cancel__acknowledged_emit_retry_false_stores_nothing(self):
+        pool = Mock()
+        job = self.get_request(self.mytask.s(1, f='x'))
+        job._apply_result = Mock(name='_apply_result')
+        job.task.backend.mark_as_retry = Mock(name='mark_as_retry')
+        job.task.backend.mark_as_failure = Mock(name='mark_as_failure')
+        job.task.on_retry = Mock(name='on_retry')
+        job.acknowledge()
+        assert job.acknowledged
+        job.time_start = monotonic()
+        job.worker_pid = 314
+        job.cancel(pool, signal='TERM', emit_retry=False)
+        job.task.backend.mark_as_retry.assert_not_called()
+        job.task.backend.mark_as_failure.assert_not_called()
+        job.task.on_retry.assert_not_called()
+        assert job._already_cancelled is True
+
     def test_revoked_expires_expired(self):
         job = self.get_request(self.mytask.s(1, f='x').set(
             expires=datetime.now(timezone.utc) - timedelta(days=1)
@@ -1110,6 +1292,104 @@ class test_Request(RequestCase):
         revoked.add(job.id)
         with pytest.raises(TaskRevokedError):
             job.execute_using_pool(None)
+
+    def _run_queued_pool_revocation(self, pool_type, expire=False):
+        import threading
+
+        if pool_type == 'gevent':
+            gevent = pytest.importorskip('gevent')
+            from gevent.event import Event as PoolEvent
+
+            from celery.concurrency.gevent import TaskPool
+            pool = TaskPool(1)
+        else:
+            from celery.concurrency.thread import TaskPool
+            PoolEvent = threading.Event
+            pool = TaskPool(1)
+
+        ran = []
+        started = PoolEvent()
+        release = PoolEvent()
+
+        @self.app.task(shared=False)
+        def hold():
+            started.set()
+            assert release.wait(timeout=5)
+            return 'held'
+
+        @self.app.task(shared=False)
+        def target(label):
+            ran.append(label)
+            return label
+
+        def _trace(*args):
+            self.app.set_current()
+            return trace_task_ret(*args)
+
+        req1_cls = create_request_cls(
+            Request, hold, pool, 'foo', None, trace=_trace, app=self.app,
+        )
+        req2_cls = create_request_cls(
+            Request, target, pool, 'foo', None, trace=_trace, app=self.app,
+        )
+        req1 = self.xRequest(name=hold.name, args=[], kwargs={}, Request=req1_cls)
+        req2_head = {}
+        if expire:
+            req2_head['expires'] = (
+                datetime.now(timezone.utc) + timedelta(seconds=60)
+            ).isoformat()
+        req2 = self.xRequest(
+            name=target.name, args=['ran'], kwargs={}, Request=req2_cls,
+            **req2_head,
+        )
+
+        pool.start()
+        try:
+            self.app.set_default()
+            r1 = req1.execute_using_pool(pool)
+            assert started.wait(timeout=5)
+
+            if pool_type == 'gevent':
+                # Pool.spawn blocks while limit=1 slot is busy, mirroring a
+                # queued consumer greenlet waiting for pool capacity.
+                submit_greenlet = gevent.spawn(req2.execute_using_pool, pool)
+                gevent.sleep(0)
+                if expire:
+                    req2.expires = datetime.now(timezone.utc) - timedelta(seconds=1)
+                else:
+                    revoked.add(req2.id)
+                release.set()
+                r2 = submit_greenlet.get(timeout=5)
+                assert submit_greenlet.exception is None
+                r1.get(timeout=5)
+                r2.get(timeout=5)
+                assert r2.exception is None
+            else:
+                r2 = req2.execute_using_pool(pool)
+                if expire:
+                    req2.expires = datetime.now(timezone.utc) - timedelta(seconds=1)
+                else:
+                    revoked.add(req2.id)
+                release.set()
+                r1.get(timeout=5)
+                r2.get(timeout=5)
+
+            assert ran == []
+            assert req2._already_revoked is True
+            assert req2.acknowledged is True
+            assert req2.time_start is None
+        finally:
+            release.set()
+            revoked.discard(req2.id)
+            pool.stop()
+
+    @pytest.mark.parametrize('pool_type', ['thread', 'gevent'])
+    def test_execute_using_pool__pool_skips_revoked_while_queued(self, pool_type):
+        self._run_queued_pool_revocation(pool_type, expire=False)
+
+    @pytest.mark.parametrize('pool_type', ['thread', 'gevent'])
+    def test_execute_using_pool__pool_skips_expired_while_queued(self, pool_type):
+        self._run_queued_pool_revocation(pool_type, expire=True)
 
     def test_on_accepted_acks_early(self):
         job = self.xRequest()
@@ -1699,7 +1979,7 @@ class test_Request(RequestCase):
         job.task.acks_on_timeout = False
         job.on_timeout(soft=False, timeout=1337)
         assert 'Hard time limit' in error.call_args[0][0]
-        assert self.mytask.backend.get_status(job.id) == states.FAILURE
+        assert self.mytask.backend.get_status(job.id) == states.PENDING
         job.acknowledge.assert_not_called()
         job.reject.assert_called_with(requeue=True)
 
@@ -1711,6 +1991,16 @@ class test_Request(RequestCase):
         job.task.acks_on_timeout = True
         job.on_timeout(soft=False, timeout=1335)
         job.acknowledge.assert_not_called()
+
+        # An early-ack message is not requeued, so the failure is stored.
+        job = self.xRequest()
+        job.reject = Mock(name='reject')
+        job.task.acks_late = False
+        job.task.acks_on_failure_or_timeout = False
+        job.task.acks_on_timeout = False
+        job.on_timeout(soft=False, timeout=1335)
+        assert self.mytask.backend.get_status(job.id) == states.FAILURE
+        job.reject.assert_not_called()
 
     def test_on_hard_timeout_acks_on_timeout_true(self, patching):
         """on_timeout with acks_on_timeout=True should acknowledge regardless of acks_on_failure."""
@@ -1770,6 +2060,7 @@ class test_Request(RequestCase):
             job.on_timeout(None, None)
             warn.assert_not_called()
             error.assert_not_called()
+            assert self.mytask.backend.get_status(job.id) == states.PENDING
         finally:
             state.should_terminate = original_should_terminate
 
@@ -1817,6 +2108,131 @@ class test_Request(RequestCase):
             exception=ANY,
             traceback=ANY,
         )
+
+    def test_hard_time_limit_failure_not_handled_twice(self, patching):
+        """The pool reports a hard time limit by first setting the job
+        result, which calls on_failure(), and then calling on_timeout()
+        for the same exception: the failure handling (backend store,
+        task_failure signal, task-failed event) must run only once.
+        """
+        patching('celery.worker.request.error')
+
+        handler = Mock(name='signal_handler')
+        task_failure.connect(handler)
+        original_mark = self.mytask.backend.mark_as_failure
+        try:
+            job = self.xRequest()
+            job.send_event = Mock(name='send_event')
+            mark_mock = Mock(name='mark_as_failure')
+            job.task.backend.mark_as_failure = mark_mock
+            try:
+                raise TimeLimitExceeded(30)
+            except TimeLimitExceeded:
+                job.on_failure(ExceptionInfo())
+            job.on_timeout(soft=False, timeout=30)
+        finally:
+            task_failure.disconnect(handler)
+            self.mytask.backend.mark_as_failure = original_mark
+
+        handler.assert_called_once()
+        mark_mock.assert_called_once()
+        failed_events = [
+            c for c in job.send_event.call_args_list
+            if c.args[0] == 'task-failed'
+        ]
+        assert len(failed_events) == 1
+
+    def test_hard_time_limit_after_on_failure_still_calls_task_hooks(self, patching):
+        """Task.on_failure and after_return are only called from on_timeout(),
+        so they must still run when on_failure() already stored the failure.
+        """
+        patching('celery.worker.request.error')
+
+        on_failure_mock = Mock(name='on_failure')
+        after_return_mock = Mock(name='after_return')
+
+        class TaskWithHooks(self.app.Task):
+            name = 'test.task_with_hooks_after_on_failure'
+
+            def run(self):
+                pass
+
+            def on_failure(self, exc, task_id, args, kwargs, einfo):
+                on_failure_mock(exc, task_id)
+
+            def after_return(self, status, retval, task_id, args, kwargs, einfo):
+                after_return_mock(status, retval, task_id)
+
+        self.app.tasks.register(TaskWithHooks())
+
+        job = self.xRequest(name=TaskWithHooks.name)
+        job.send_event = Mock(name='send_event')
+        mark_mock = Mock(name='mark_as_failure')
+        job.task.backend.mark_as_failure = mark_mock
+        try:
+            raise TimeLimitExceeded(30)
+        except TimeLimitExceeded:
+            job.on_failure(ExceptionInfo())
+        job.on_timeout(soft=False, timeout=30)
+
+        mark_mock.assert_called_once()
+        on_failure_mock.assert_called_once()
+        assert isinstance(on_failure_mock.call_args[0][0], TimeLimitExceeded)
+        after_return_mock.assert_called_once()
+        assert after_return_mock.call_args[0][0] == 'FAILURE'
+
+    @pytest.mark.parametrize('pool_calls_on_failure', [True, False])
+    def test_hard_time_limit_requeue_runs_no_failure_handling(
+            self, patching, pool_calls_on_failure):
+        """With acks_late and acks_on_timeout off, a hard time limit
+        requeues the message and the task runs again, so nothing is stored
+        and no failure hook runs. The prefork pool calls on_failure() and
+        then on_timeout(); the gevent pool calls only on_timeout().
+        """
+        patching('celery.worker.request.error')
+
+        on_failure_mock = Mock(name='on_failure')
+        after_return_mock = Mock(name='after_return')
+
+        class RequeuedTask(self.app.Task):
+            name = 'test.requeued_on_hard_time_limit'
+            acks_late = True
+            acks_on_timeout = False
+
+            def run(self):
+                pass
+
+            def on_failure(self, exc, task_id, args, kwargs, einfo):
+                on_failure_mock(exc, task_id)
+
+            def after_return(self, status, retval, task_id, args, kwargs, einfo):
+                after_return_mock(status, retval, task_id)
+
+        self.app.tasks.register(RequeuedTask())
+
+        handler = Mock(name='signal_handler')
+        task_failure.connect(handler)
+        job = self.xRequest(name=RequeuedTask.name)
+        job.send_event = Mock(name='send_event')
+        try:
+            with patch.object(job.task.backend, 'mark_as_failure') as mark_mock:
+                if pool_calls_on_failure:
+                    try:
+                        raise TimeLimitExceeded(30)
+                    except TimeLimitExceeded:
+                        job.on_failure(ExceptionInfo())
+                job.on_timeout(soft=False, timeout=30)
+        finally:
+            task_failure.disconnect(handler)
+
+        mark_mock.assert_not_called()
+        handler.assert_not_called()
+        on_failure_mock.assert_not_called()
+        after_return_mock.assert_not_called()
+        events = [c.args[0] for c in job.send_event.call_args_list]
+        assert events == ['task-rejected']
+        job.on_reject.assert_called_once_with(
+            req_logger, job.connection_errors, True)
 
     def test_on_hard_timeout_calls_after_return(self, patching):
         """Hard timeout must invoke task.after_return when overridden."""
@@ -2100,6 +2516,66 @@ class test_Request(RequestCase):
         assert args[1] == tid
         assert args[2] == job.request_dict
         assert args[3] == job.message.body
+
+    @pytest.mark.parametrize('timeout,soft_timeout', [(8, None), (None, 5), (8, 5)])
+    def test_execute_using_pool_sends_the_pool_time_limits(self, timeout, soft_timeout):
+        # The worker's --time-limit and --soft-time-limit, which the pool
+        # gives a task without one: the tracer needs them to stop waiting
+        # for the result backend before the limit.
+        job = self.xRequest(id=uuid(), args=[4])
+        p = Mock()
+        p._pool = SimpleNamespace(timeout=timeout, soft_timeout=soft_timeout)
+        job.execute_using_pool(p)
+        request = p.apply_async.call_args[1]['args'][2]
+        assert request['_time_limits'] == (timeout, soft_timeout)
+        # They travel on a copy: in the request itself they would be a
+        # custom header, which a retry publishes.
+        assert '_time_limits' not in job.request_dict
+        assert Context(job.request_dict).headers is None
+
+    def test_execute_using_pool_sends_the_time_limit_of_a_gevent_pool(self):
+        job = self.xRequest(id=uuid(), args=[4])
+        p = Mock()
+        p._pool = object()
+        p.timeout = 8
+        job.execute_using_pool(p)
+        assert p.apply_async.call_args[1]['args'][2]['_time_limits'] == (8, None)
+
+    def test_execute_using_pool_sends_the_limits_of_the_task_first(self):
+        job = self.xRequest(id=uuid(), args=[4])
+        job.time_limits = (10, None)
+        p = Mock()
+        p._pool = SimpleNamespace(timeout=8, soft_timeout=5)
+        job.execute_using_pool(p)
+        assert p.apply_async.call_args[1]['args'][2]['_time_limits'] == (10, 5)
+
+    def test_execute_using_pool_without_time_limits(self):
+        job = self.xRequest(id=uuid(), args=[4])
+        p = Mock()
+        p._pool = SimpleNamespace(timeout=None, soft_timeout=None)
+        p.timeout = None
+        job.execute_using_pool(p)
+        assert p.apply_async.call_args[1]['args'][2] is job.request_dict
+
+    def test_execute_using_pool_sends_no_limit_a_pool_does_not_enforce(self):
+        # The threads, solo and eventlet pools enforce no time limit, and
+        # gevent enforces no soft one.
+        job = self.xRequest(id=uuid(), args=[4])
+        job.time_limits = (10, 5)
+        p = SimpleNamespace(apply_async=Mock(), _pool=object())
+        job.execute_using_pool(p)
+        assert p.apply_async.call_args[1]['args'][2] is job.request_dict
+        p.timeout = None
+        job.execute_using_pool(p)
+        assert p.apply_async.call_args[1]['args'][2]['_time_limits'] == (10, None)
+
+    def test_execute_using_pool_drops_time_limits_from_the_message(self):
+        # Only this worker says which limits it enforces.
+        job = self.xRequest(id=uuid(), args=[4])
+        job.request_dict['_time_limits'] = (1, 1)
+        p = Mock()
+        job.execute_using_pool(p)
+        assert '_time_limits' not in p.apply_async.call_args[1]['args'][2]
 
     def test_execute_using_pool_fast_trace_task(self):
         self.app.use_fast_trace_task = True
@@ -2422,6 +2898,15 @@ class test_create_request_class(RequestCase):
             'task-succeeded', result='foo', runtime=1.0,
         )
 
+    def test_execute_using_pool_sends_the_pool_time_limits(self):
+        self.pool._pool = SimpleNamespace(timeout=8, soft_timeout=5)
+        job = self.zRequest(id=uuid(), revoked_tasks=set(),
+                            ref=Mock(name='weakref.ref'))
+        job.execute_using_pool(self.pool)
+        request = self.pool.apply_async.call_args[1]['args'][2]
+        assert request['_time_limits'] == (8, 5)
+        assert '_time_limits' not in job.request_dict
+
     def test_execute_using_pool__revoked(self):
         tid = uuid()
         job = self.zRequest(id=tid, revoked_tasks={tid})
@@ -2513,3 +2998,98 @@ class test_create_request_class(RequestCase):
         assert job._apply_result
         weakref_ref.assert_called_with(self.pool.apply_async())
         assert job._apply_result is weakref_ref()
+
+    def test_execute_using_pool__non_signal_safe_accept_callback_revoked(self):
+        from celery.concurrency.base import apply_target
+
+        self.pool.signal_safe = False
+        job = self.zRequest(
+            id=uuid(), revoked_tasks=set(), ref=Mock(name='weakref.ref'),
+        )
+        job.execute_using_pool(self.pool)
+        accept_callback = self.pool.apply_async.call_args[1]['accept_callback']
+        assert accept_callback is not job.on_accepted
+
+        target = Mock(name='target')
+        callback = Mock(name='callback')
+        revoked.add(job.id)
+        try:
+            apply_target(target, accept_callback=accept_callback, callback=callback)
+        finally:
+            revoked.discard(job.id)
+
+        target.assert_not_called()
+        callback.assert_not_called()
+        assert job._already_revoked is True
+        assert job.acknowledged is True
+        assert job.time_start is None
+        assert job.task.backend.get_status(job.id) == states.REVOKED
+
+    def test_execute_using_pool__non_signal_safe_accept_callback_runs(self):
+        from celery.concurrency.base import apply_target
+
+        self.pool.signal_safe = False
+        job = self.zRequest(
+            id=uuid(), revoked_tasks=set(), ref=Mock(name='weakref.ref'),
+        )
+        job.execute_using_pool(self.pool)
+        accept_callback = self.pool.apply_async.call_args[1]['accept_callback']
+
+        target = Mock(name='target', return_value=(False, 'ok', 0.01))
+        callback = Mock(name='callback')
+        apply_target(target, accept_callback=accept_callback, callback=callback)
+
+        target.assert_called_once_with()
+        callback.assert_called_once_with((False, 'ok', 0.01))
+        assert job._already_revoked is False
+        assert job.time_start is not None
+
+    def test_execute_using_pool__base_request_checks_again(self):
+        # Request.execute_using_pool() has its own copy of the call.
+        self.pool.signal_safe = False
+        job = self.xRequest(id=uuid())
+        job.execute_using_pool(self.pool)
+        accept_callback = self.pool.apply_async.call_args[1]['accept_callback']
+
+        revoked.add(job.id)
+        try:
+            with pytest.raises(TaskRevokedError):
+                accept_callback(1, 1.0)
+        finally:
+            revoked.discard(job.id)
+        assert job.time_start is None
+
+    def test_execute_using_pool__pool_without_signal_safe_is_left_alone(self):
+        del self.pool.signal_safe
+        job = self.zRequest(
+            id=uuid(), revoked_tasks=set(), ref=Mock(name='weakref.ref'),
+        )
+        job.execute_using_pool(self.pool)
+        accept_callback = self.pool.apply_async.call_args[1]['accept_callback']
+        assert accept_callback == job.on_accepted
+
+    def test_execute_using_pool__terminated_while_waiting(self):
+        # revoke(terminate=True) on a task that waits in a pool that cannot
+        # kill a job: the task is skipped, announced once and not left active.
+        from celery.worker import state as worker_state
+
+        self.pool.signal_safe = False
+        self.pool.terminate_job.side_effect = NotImplementedError()
+        job = self.xRequest(id=uuid())
+        job.execute_using_pool(self.pool)
+        accept_callback = self.pool.apply_async.call_args[1]['accept_callback']
+
+        revoked.add(job.id)
+        try:
+            job.terminate(self.pool, signal='TERM')
+            with self.assert_signal_called(
+                    task_revoked, sender=job.task, request=job._context,
+                    terminated=False, signum=None, expired=False):
+                with pytest.raises(TaskRevokedError):
+                    accept_callback(1, 1.0)
+            assert job.time_start is None
+            assert job not in worker_state.active_requests
+            self.pool.terminate_job.assert_not_called()
+        finally:
+            revoked.discard(job.id)
+            worker_state.active_requests.discard(job)
