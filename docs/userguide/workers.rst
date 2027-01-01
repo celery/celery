@@ -1282,6 +1282,11 @@ of the ``worker`` group, like :event:`worker-heartbeat`, are sent until
 worker is still seen as online by monitors such as :program:`celery events`
 and Flower.
 
+.. versionchanged:: 5.7.1
+    `disable_events` had no effect on a worker started with the
+    :option:`-E <celery worker -E>` option: it replied that task events were
+    already disabled, and the worker kept sending them.
+
 .. _worker-custom-control-commands:
 
 Writing your own remote control commands
