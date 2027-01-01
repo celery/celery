@@ -283,7 +283,12 @@ class Proxy:
         # __reduce__() above is not enough: for built-in types such as
         # dict/list/str/int, __reduce__() raises TypeError even though
         # the objects themselves pickle fine (issue #7371).
-        return self._get_current_object().__reduce_ex__(protocol)
+        obj = self._get_current_object()
+        if protocol < 2:
+            # copyreg can't reduce built-ins below protocol 2, so hand the
+            # value itself to pickle and let its own dispatch handle it.
+            return operator.itemgetter(0), ((obj,),)
+        return obj.__reduce_ex__(protocol)
 
 
 class PromiseProxy(Proxy):

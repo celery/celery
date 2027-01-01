@@ -296,11 +296,12 @@ class test_Proxy:
         {'a': 1}, [1, 2], 'hi', 42, (1, 2),
     ])
     @pytest.mark.parametrize('proxy_cls', [Proxy, PromiseProxy])
-    def test_pickle_builtin_values(self, proxy_cls, value):
+    @pytest.mark.parametrize('protocol', range(pickle.HIGHEST_PROTOCOL + 1))
+    def test_pickle_builtin_values(self, proxy_cls, value, protocol):
         # Pickling a proxy to a built-in value used to raise
         # TypeError: cannot pickle 'dict' object (issue #7371).
         proxy = proxy_cls(lambda: value)
-        assert pickle.loads(pickle.dumps(proxy)) == value
+        assert pickle.loads(pickle.dumps(proxy, protocol)) == value
 
 
 class test_PromiseProxy:
