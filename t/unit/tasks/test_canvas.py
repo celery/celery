@@ -270,6 +270,12 @@ class test_Signature(CanvasCase):
             'x': 1, 'task_id': '2',
         }
 
+    def test_from_dict_initializes_missing_defaults(self):
+        sig = Signature.from_dict({"task": "add"})
+        assert sig.args == ()
+        assert sig.kwargs == {}
+        assert sig.options == {}
+
     def test_link(self):
         x = signature(SIG)
         x.link(SIG)
