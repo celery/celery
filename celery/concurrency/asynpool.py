@@ -775,6 +775,19 @@ class AsynPool(_pool.Pool):
 
         def on_process_down(proc):
             """Called when a worker process exits."""
+            if proc.exitcode == EX_RECYCLE:
+                # Issue #8916: billiard logs a recycle after
+                # max_tasks_per_child only at DEBUG, and nothing in the
+                # parent says the child was replaced.  Log before the dead
+                # check: a busy child usually exits with a job already
+                # written to it, and is then marked dead.
+                logger.info(
+                    'Child process pid:%r recycled (max_tasks_per_child=%r, '
+                    'max_memory_per_child=%r)%s',
+                    proc.pid, self._maxtasksperchild,
+                    getattr(self, '_max_memory_per_child', None),
+                    ', starting a replacement' if self._state == RUN else '',
+                )
             if getattr(proc, 'dead', None):
                 # Queues may no longer be mapped to this process, in which
                 # case on_partial_read could not call destroy_queues.
@@ -791,17 +804,6 @@ class AsynPool(_pool.Pool):
                 self._untrack_child_process(proc, hub)
                 waiting_to_start.discard(proc)
                 return
-            if proc.exitcode == EX_RECYCLE:
-                # Issue #8916: billiard logs a recycle after
-                # max_tasks_per_child only at DEBUG, and nothing in the
-                # parent says the child was replaced.
-                logger.info(
-                    'Child process pid:%r recycled (max_tasks_per_child=%r, '
-                    'max_memory_per_child=%r)%s',
-                    proc.pid, self._maxtasksperchild,
-                    getattr(self, '_max_memory_per_child', None),
-                    ', starting a replacement' if self._state == RUN else '',
-                )
             process_flush_queues(proc)
             _remove_from_index(
                 proc.outq._reader, proc, fileno_to_outq, remove_reader,
