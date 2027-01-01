@@ -48,9 +48,8 @@ class Events(bootsteps.StartStopStep):
             on_send_buffered=c.on_send_event_buffered if c.hub else None,
         )
         dis._all_groups_disabled = self.all_groups_disabled
-        # register for reads so broker heartbeats are consumed.
-        if c.hub and c.amqheartbeat and conn.supports_heartbeats:
-            conn.transport.register_with_event_loop(conn.connection, c.hub)
+        # The dispatcher's heartbeat timer drains its connection separately;
+        # errors on this socket must not restart the task consumer's hub.
         if prev:
             dis.extend_buffer(prev)
             dis.flush()

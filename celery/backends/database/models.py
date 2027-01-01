@@ -14,13 +14,13 @@ DialectSpecificInteger = sa.Integer().with_variant(sa.BigInteger, 'mssql')
 
 
 def _get_utc_now():
-    """Return current UTC datetime.
+    """Return current naive UTC datetime.
 
     This helper is used as a callable for SQLAlchemy column defaults
     to ensure the timestamp is evaluated at INSERT/UPDATE time,
     not at module import time.
     """
-    return datetime.now(timezone.utc)
+    return datetime.now(timezone.utc).replace(tzinfo=None)
 
 
 def _rename_indexes_with_table(table, old_name):
