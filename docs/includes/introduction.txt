@@ -48,12 +48,18 @@ From the next major version (Celery 6.x) Python 3.12 or newer is required.
 If you're running an older version of Python, you need to be running
 an older version of Celery:
 
+- Python 3.10: Celery 5.6 or earlier.
+- Python 3.9: Celery 5.6 or earlier.
+- Python 3.8: Celery 5.5 or earlier.
+- Python 3.7: Celery 5.2 or earlier.
+- Python 3.6: Celery 5.1 or earlier.
+- Python 2.7: Celery 4.x series.
 - Python 2.6: Celery series 3.1 or earlier.
 - Python 2.5: Celery series 3.0 or earlier.
 - Python 2.4 was Celery series 2.2 or earlier.
 
 Celery is a project with minimal funding,
-so we don't support Microsoft Windows.
+so we don't support Microsoft Windows but it should be working.
 Please don't open any issues related to that platform.
 
 *Celery* is usually used with a message broker to send and receive messages.
@@ -68,7 +74,7 @@ Get Started
 ===========
 
 If this is the first time you're trying to use Celery, or you're
-new to Celery 5.0.x or 5.1.x coming from previous versions then you should read our
+new to Celery v5.7.x coming from previous versions then you should read our
 getting started tutorials:
 
 - `First steps with Celery`_
