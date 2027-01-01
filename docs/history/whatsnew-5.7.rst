@@ -215,6 +215,7 @@ Celery 5.7 includes substantial improvements to Canvas execution, particularly a
 * **Improved eager execution:** Eager groups avoid unnecessary result-backend access, and chain links are fired only once at the appropriate point in eager execution.
 * **Improved signature handling:** Cloning, deep-copying, errback classification, stamping, and nested signature execution handle arguments and options more reliably.
 * **Improved task replacement:** Replacing tasks with chains or groups is more reliable, including callback and chain-link handling.
+* **Group length and serialization:** ``len(group)`` now returns the number of keys in the group's dict representation, not the number of tasks, so that serializers such as msgpack that use ``len()`` for the dict header no longer write corrupt payloads. Use ``len(group.tasks)`` for the task count. Truthiness is unchanged: an empty group is still falsy.
 
 These changes make complex Canvas workflows more predictable and reduce overhead in applications that construct large task graphs.
 

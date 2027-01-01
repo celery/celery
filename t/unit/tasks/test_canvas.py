@@ -2273,6 +2273,20 @@ class test_group(CanvasCase):
         assert unpacked['task'] == 'celery.group'
         assert len(unpacked['kwargs']['tasks']) == 1
 
+    def test_empty_group_is_falsy(self):
+        assert not group([])
+        assert group([self.add.s(2, 2)])
+
+    def test_group_kombu_msgpack_round_trip(self):
+        pytest.importorskip('msgpack')
+        from kombu.serialization import dumps, loads
+        for x, n in ((group([]), 0), (group([self.add.s(2, 2)]), 1)):
+            content_type, encoding, payload = dumps(x, serializer='msgpack')
+            unpacked = loads(payload, content_type, encoding,
+                             accept={'application/x-msgpack'})
+            assert unpacked['task'] == 'celery.group'
+            assert len(unpacked['kwargs']['tasks']) == n
+
     def test_reverse(self):
         x = group([self.add.s(2, 2), self.add.s(4, 4)])
         assert isinstance(signature(x), group)

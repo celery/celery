@@ -2313,6 +2313,17 @@ class group(Signature):
     # corrupt payload (issue #4710).  Use len(group.tasks) for the
     # number of tasks in the group.
 
+    def __bool__(self):
+        # Keep the old truthiness (empty group is falsy) even though
+        # __len__ is now the dict __len__ for serializers (issue #4710).
+        # A lazy _regen must not be pulled here: checking it would
+        # consume the underlying iterator (e.g. chunks) as a side
+        # effect of a truthiness test, so treat it as truthy.
+        tasks = self.tasks
+        if isinstance(tasks, _regen):
+            return True
+        return bool(tasks)
+
     @property
     def app(self):
         app = self._app
