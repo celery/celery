@@ -479,6 +479,12 @@ class Signature(dict):
         self._app = app
 
         if isinstance(task, dict):
+            task = {
+                "args": (),
+                "kwargs": {},
+                "options": {},
+                **task,
+            }
             super().__init__(task)  # works like dict(d)
         else:
             # Also supports using task class/instance instead of string name.
