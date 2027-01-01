@@ -2307,8 +2307,22 @@ class group(Signature):
                 f'group({self.tasks!r})')
         return 'group(<empty>)'
 
-    def __len__(self):
-        return len(self.tasks)
+    # NOTE: group is a dict subclass (via Signature), so it must not
+    # override __len__ to return the number of tasks: serializers such
+    # as msgpack use len() for the dict header and would then write a
+    # corrupt payload (issue #4710).  Use len(group.tasks) for the
+    # number of tasks in the group.
+
+    def __bool__(self):
+        # Keep the old truthiness (empty group is falsy) even though
+        # __len__ is now the dict __len__ for serializers (issue #4710).
+        # A lazy _regen must not be pulled here: checking it would
+        # consume the underlying iterator (e.g. chunks) as a side
+        # effect of a truthiness test, so treat it as truthy.
+        tasks = self.tasks
+        if isinstance(tasks, _regen):
+            return True
+        return bool(tasks)
 
     @property
     def app(self):
