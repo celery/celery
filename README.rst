@@ -158,7 +158,7 @@ Get Started
 ===========
 
 If this is the first time you're trying to use Celery, or you're
-new to Celery v5.6.x coming from previous versions then you should read our
+new to Celery v5.7.x coming from previous versions then you should read our
 getting started tutorials:
 
 - `First steps with Celery`_
