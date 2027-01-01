@@ -1073,7 +1073,7 @@ class test_trace(TraceCase):
 
         with patch('celery.canvas.maybe_signature') as mock_signature:
             mock_signature.return_value.apply_async = Mock()
-            trace(self.app, add, (1, 1), task_id=task_id, request=request)
+            trace(self.app, add, (1, 1), task_id=task_id, request=request, eager=False)
             call_args = mock_signature.return_value.apply_async.call_args
             assert call_args[1]['chain'] == chain_list[:-1]
         assert len(chain_list) == original_length
