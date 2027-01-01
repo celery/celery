@@ -843,17 +843,19 @@ class test_AsynPool:
 
     @t.skip.if_pypy
     @patch('billiard.pool.Pool._create_worker_process')
+    @pytest.mark.parametrize('dead', [True, False])
     @pytest.mark.parametrize('logged', [True, False])
     def test_process_down_logs_recycled_child(
-            self, _create_worker_process, logged, caplog):
+            self, _create_worker_process, logged, dead, caplog):
         # Issue #8916: a child recycled by --max-tasks-per-child or
         # --max-memory-per-child was only logged at DEBUG level.
+        # The child is marked dead if a job was already written to it.
         pool = asynpool.AsynPool(processes=1, threads=False,
                                  maxtasksperchild=10)
         pool._create_process_handlers(Mock(name='hub'))
         pool.process_flush_queues = Mock(name='process_flush_queues')
         exitcode = asynpool.EX_RECYCLE if logged else 0
-        proc = Mock(name='proc', dead=False, pid=4242, exitcode=exitcode,
+        proc = Mock(name='proc', dead=dead, pid=4242, exitcode=exitcode,
                     synqR_fd=None, synqW_fd=None, _sentinel_poll=None)
 
         with caplog.at_level('INFO', logger='celery.concurrency.asynpool'):
