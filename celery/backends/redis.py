@@ -251,6 +251,10 @@ class ResultConsumer(BaseResultConsumer):
                     self._pubsub.close()
         except KeyError as e:
             logger.warning(str(e))
+        finally:
+            # The child must not retain the parent's subscriptions or PubSub object.
+            self._pubsub = None
+            self.subscribed_to.clear()
         super().on_after_fork()
 
     def _read_subscribed_metas(self):

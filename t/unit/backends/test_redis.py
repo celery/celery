@@ -316,10 +316,14 @@ class test_RedisResultConsumer:
     def test_on_after_fork(self, parent_method):
         consumer = self.get_consumer()
         consumer.start('none')
+        pubsub = consumer._pubsub
+        consumer.subscribed_to.add('celery-task-meta-parent')
         consumer.on_after_fork()
         parent_method.assert_called_once()
         consumer.backend.client.connection_pool.reset.assert_called_once()
-        consumer._pubsub.close.assert_called_once()
+        pubsub.close.assert_called_once()
+        assert consumer._pubsub is None
+        assert not consumer.subscribed_to
         # PubSub instance not initialized - exception would be raised
         # when calling .close()
         consumer._pubsub = None
