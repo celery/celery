@@ -2439,6 +2439,63 @@ class test_App:
         plain_func.assert_not_called()
         self.app.amqp.send_task_message.assert_called_once()
 
+    @patch('celery.app.base.detect_quorum_queues', return_value=[False, ""])
+    def test_send_task_reply_to_from_task_and_explicit(self, detect_quorum_queues):
+        """send_task should honour task.reply_to, allow overrides, and register it on backend."""
+
+        @self.app.task(name='test_task_with_reply_to', reply_to='export_task')
+        def test_task():
+            pass
+
+        self.app.finalize()
+        mock_backend = Mock(name='backend')
+
+        connection = Mock(name='connection')
+        router = Mock(name='router')
+        router.route.side_effect = lambda opts, *a, **kw: opts
+        self.app.amqp = Mock(name='amqp')
+        self.app.amqp.Producer.attach_mock(ContextMock(), 'return_value')
+
+        with patch.object(self.app, '_backend_cache', mock_backend):
+            self.app.send_task('test_task_with_reply_to', (1,),
+                               task_id='tid-default',
+                               connection=connection, router=router)
+            bound = inspect.signature(AMQP.as_task_v2).bind(
+                None,
+                *self.app.amqp.create_task_message.call_args[0],
+                **self.app.amqp.create_task_message.call_args[1],
+            )
+            assert bound.arguments['reply_to'] == 'export_task'
+            assert 'reply_to' not in self.app.amqp.create_task_message.call_args[1]
+            mock_backend.register_reply_to.assert_called_with('tid-default', 'export_task')
+            mock_backend.on_task_call.assert_called_once()
+
+            # Explicit reply_to overrides task decorator default
+            mock_backend.reset_mock()
+            self.app.send_task('test_task_with_reply_to', (1,),
+                               task_id='tid-override', reply_to='other_q',
+                               connection=connection, router=router)
+            bound = inspect.signature(AMQP.as_task_v2).bind(
+                None,
+                *self.app.amqp.create_task_message.call_args[0],
+                **self.app.amqp.create_task_message.call_args[1],
+            )
+            assert bound.arguments['reply_to'] == 'other_q'
+            mock_backend.register_reply_to.assert_called_with('tid-override', 'other_q')
+
+            # Explicit reply_to=None clears task default and falls back to thread_oid
+            mock_backend.reset_mock()
+            self.app.send_task('test_task_with_reply_to', (1,),
+                               task_id='tid-clear', reply_to=None,
+                               connection=connection, router=router)
+            bound = inspect.signature(AMQP.as_task_v2).bind(
+                None,
+                *self.app.amqp.create_task_message.call_args[0],
+                **self.app.amqp.create_task_message.call_args[1],
+            )
+            assert bound.arguments['reply_to'] == self.app.thread_oid
+            mock_backend.register_reply_to.assert_not_called()
+
     def test_send_task_sent_event(self):
 
         class Dispatcher:

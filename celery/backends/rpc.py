@@ -141,7 +141,13 @@ class ResultConsumer(BaseResultConsumer):
 
     def cancel_for(self, task_id):
         if self._consumer:
-            self._consumer.cancel_by_queue(self._create_binding(task_id).name)
+            queue = self._create_binding(task_id)
+            if self._pending_results:
+                for mapping in self._pending_results:
+                    for tid in mapping:
+                        if tid != task_id and self._create_binding(tid).name == queue.name:
+                            return
+            self._consumer.cancel_by_queue(queue.name)
 
     def on_state_change(self, meta, message):
         super().on_state_change(meta, message)
@@ -153,6 +159,8 @@ class ResultConsumer(BaseResultConsumer):
 
 class RPCBackend(base.Backend, AsyncBackendMixin):
     """Base class for the RPC result backend."""
+
+    _MAX_REPLY_QUEUES = 10000
 
     Exchange = kombu.Exchange
     Producer = kombu.Producer
@@ -188,6 +196,7 @@ class RPCBackend(base.Backend, AsyncBackendMixin):
         conf = self.app.conf
         self._connection = connection
         self._out_of_band = {}
+        self._reply_queues = {}
         self.persistent = self.prepare_persistent(persistent)
         self.delivery_mode = 2 if self.persistent else 1
         exchange = exchange or conf.result_exchange
@@ -209,6 +218,7 @@ class RPCBackend(base.Backend, AsyncBackendMixin):
         for mapping in self._pending_results:
             mapping.clear()
         self._out_of_band.clear()
+        self._reply_queues.clear()
         # the child must not inherit the parent's buffered final
         # states or cached metas.
         self._pending_messages.clear()
@@ -220,8 +230,26 @@ class RPCBackend(base.Backend, AsyncBackendMixin):
         # uses direct to queue routing (anon exchange).
         return self.Exchange(None)
 
+    def register_reply_to(self, task_id, reply_to):
+        """Record a custom reply queue for ``task_id``."""
+        if not reply_to or reply_to == self.oid:
+            self._reply_queues.pop(task_id, None)
+            return
+        self._reply_queues.pop(task_id, None)
+        self._reply_queues[task_id] = reply_to
+        if len(self._reply_queues) > self._MAX_REPLY_QUEUES:
+            self._reply_queues.pop(next(iter(self._reply_queues)), None)
+
     def _create_binding(self, task_id):
         """Create new binding for task with id."""
+        reply_to = self._reply_queues.get(task_id)
+        if reply_to and reply_to != self.oid:
+            return self.Queue(
+                reply_to, self.exchange, reply_to,
+                durable=True,
+                auto_delete=self.auto_delete,
+                expires=self.expires,
+            )
         # RPC backend caches the binding, as one queue is used for all tasks.
         return self.binding
 
@@ -234,7 +262,10 @@ class RPCBackend(base.Backend, AsyncBackendMixin):
         # the message, but we skip this if running in the prefork pool
         # (task_join_will_block), as we know the queue is already declared.
         if not task_join_will_block():
-            maybe_declare(self.binding(producer.channel), retry=True)
+            maybe_declare(
+                self._create_binding(task_id)(producer.channel),
+                retry=True,
+            )
 
     def destination_for(self, task_id, request):
         """Get the destination for result by task id.
@@ -259,11 +290,15 @@ class RPCBackend(base.Backend, AsyncBackendMixin):
 
     def on_result_fulfilled(self, result):
         # This usually cancels the queue after the result is received,
-        # but we don't have to cancel since we have one queue per process.
-        pass
+        # but we don't have to cancel the shared per-thread queue.
+        # Custom reply_to queues are cancelled once no pending result needs them.
+        reply_to = self._reply_queues.get(result.id)
+        if reply_to and reply_to != self.oid:
+            self.result_consumer.cancel_for(result.id)
 
     def forget(self, task_id):
         self._out_of_band.pop(task_id, None)
+        self._reply_queues.pop(task_id, None)
         try:
             buf = self._pending_messages.pop(task_id)
         except KeyError:

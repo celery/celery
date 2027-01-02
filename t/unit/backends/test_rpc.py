@@ -283,6 +283,87 @@ class test_RPCBackend:
                     retry=True,
                 )
 
+    def test_reply_to_binding_and_lifecycle(self):
+        self.b.register_reply_to('tid-reply', 'export_task')
+        binding = self.b._create_binding('tid-reply')
+        assert binding.name == 'export_task'
+        assert binding.routing_key == 'export_task'
+        assert binding != self.b.binding
+        assert self.b._create_binding('other-id') == self.b.binding
+
+        with (
+            patch('celery.backends.rpc.maybe_declare') as md,
+            self.app.amqp.producer_pool.acquire() as prod,
+        ):
+            self.b.on_task_call(prod, 'tid-reply')
+            md.assert_called_with(
+                binding(prod.channel),
+                retry=True,
+            )
+
+        # Same oid clears custom mapping
+        self.b.register_reply_to('tid-reply', self.b.oid)
+        assert self.b._create_binding('tid-reply') == self.b.binding
+
+        # forget() and _after_fork() clear custom mappings
+        self.b.register_reply_to('tid-forget', 'export_task')
+        self.b.forget('tid-forget')
+        assert self.b._create_binding('tid-forget') == self.b.binding
+
+        self.b.register_reply_to('tid-fork', 'export_task')
+        self.b._after_fork()
+        assert self.b._create_binding('tid-fork') == self.b.binding
+
+    def test_reply_to_consume_and_shared_queue_cancel(self):
+        self.b.register_reply_to('tid-1', 'shared_reply_q')
+        self.b.register_reply_to('tid-2', 'shared_reply_q')
+
+        consumer = self.b.result_consumer
+        mock_consumer = Mock(name='consumer')
+        mock_consumer.consuming_from.return_value = False
+        consumer._consumer = mock_consumer
+
+        res1 = self.app.AsyncResult('tid-1', backend=self.b)
+        res2 = self.app.AsyncResult('tid-2', backend=self.b)
+        self.b._add_pending_result('tid-1', res1)
+        mock_consumer.add_queue.assert_called_once()
+        assert mock_consumer.add_queue.call_args.args[0].name == 'shared_reply_q'
+
+        self.b._add_pending_result('tid-2', res2)
+        # Remove first pending result: shared queue still needed by tid-2
+        self.b.remove_pending_result(res1)
+        mock_consumer.cancel_by_queue.assert_not_called()
+
+        # Remove last pending result: shared queue now cancelled
+        self.b.remove_pending_result(res2)
+        mock_consumer.cancel_by_queue.assert_called_once_with('shared_reply_q')
+
+    def test_reply_to_slurp_and_eviction(self):
+        self.b.register_reply_to('tid-slurp', 'export_task')
+        msg = Mock(name='msg')
+        msg.payload = {'task_id': 'tid-slurp', 'status': states.SUCCESS, 'result': 7}
+        msg.properties = {'correlation_id': 'tid-slurp'}
+        with patch.object(self.b, 'Queue', wraps=self.b.Queue) as queue_cls:
+            mock_bound = Mock(name='bound_queue')
+            mock_bound.get.side_effect = [msg, None]
+            queue_cls.return_value = Mock(return_value=mock_bound)
+            meta = self.b.get_task_meta('tid-slurp')
+        assert meta['result'] == 7
+        assert queue_cls.call_args.args[0] == 'export_task'
+        mock_bound.declare.assert_called_once_with()
+
+        old_max = self.b._MAX_REPLY_QUEUES
+        self.b._MAX_REPLY_QUEUES = 2
+        try:
+            self.b.register_reply_to('t1', 'q1')
+            self.b.register_reply_to('t2', 'q2')
+            self.b.register_reply_to('t3', 'q3')
+            assert self.b._create_binding('t1') == self.b.binding
+            assert self.b._create_binding('t2').name == 'q2'
+            assert self.b._create_binding('t3').name == 'q3'
+        finally:
+            self.b._MAX_REPLY_QUEUES = old_max
+
     def test_create_exchange(self):
         ex = self.b._create_exchange('name')
         assert isinstance(ex, self.b.Exchange)
