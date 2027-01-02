@@ -13,6 +13,7 @@ from billiard.exceptions import RestartFreqExceeded
 from kombu import Queue
 from kombu.asynchronous import Hub
 from kombu.asynchronous.timer import Timer
+from kombu.common import QoS
 from kombu.utils.limits import TokenBucket
 
 from celery import bootsteps
@@ -357,6 +358,25 @@ class test_Consumer(ConsumerTestCase):
         c.qos._mutex = MutexMock()
 
         assert c._restore_prefetch_count_after_connection_restart(None) is None
+
+    def test_prefetch_restored_when_next_step_exceeds_maximum(self):
+        self.app.conf.worker_enable_prefetch_count_reduction = True
+
+        c = self.get_consumer(initial_prefetch_count=4, prefetch_multiplier=4)
+        c.pool.num_processes = 2
+        c.pool.is_green = False
+        c.restart_count = 1
+        c._maximum_prefetch_restored = False
+        # An ETA task raised the value to 5, so 5 + 4 exceeds the maximum of 8.
+        c.qos = QoS(callback=Mock(), initial_value=4)
+        c.qos.increment_eventually(1)
+        c.strategies['demo.task'] = lambda m, p, ack, rej, cb: ack()
+        message = Mock(headers={'task': 'demo.task', 'id': 'task-1'})
+
+        c.create_task_handler()(message)
+
+        assert c.qos.value == 8
+        assert c._maximum_prefetch_restored is True
 
     def test_create_task_handler(self, subtests):
         c = self.get_consumer()

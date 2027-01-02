@@ -952,7 +952,7 @@ class Consumer:
                     if (
                         not self._maximum_prefetch_restored
                         and self.restart_count > 0
-                        and self._new_prefetch_count <= self.max_prefetch_count
+                        and self.qos.value < self.max_prefetch_count
                     ):
                         ack_log_error_promise.then(self._restore_prefetch_count_after_connection_restart,
                                                    on_error=self._restore_prefetch_count_after_connection_restart)
