@@ -1098,18 +1098,38 @@ General
     words, the task starts at the later of the two: its ETA, or the
     next slot allowed by the rate limit.
 
+    .. versionchanged:: 5.8
+
+        A task waiting for its rate limit raises the worker's prefetch count,
+        so it no longer stops the worker from fetching other tasks on Redis
+        and SQS. See the warning below.
+
 .. warning::
 
-    A rate-limited task still counts against the worker's prefetch count
-    while it waits to run. Once all of a worker's prefetched slots are occupied
-    by rate-limited tasks, the worker stops fetching new messages from the broker
-    entirely, including messages for tasks that have no rate limit of their own.
+    A rate-limited task that waits for its turn is held in the worker's
+    memory and stays unacknowledged, like a task with an ETA/countdown.
+    The worker raises its prefetch count by one for each waiting task, so it
+    keeps fetching other tasks, but with no cap one worker takes the whole
+    backlog of rate-limited tasks:
 
-    For example, consider a worker that handles two tasks, ``A`` and ``B``,
-    where ``A`` is rate limited and ``B`` is not. A burst of ``A`` messages
-    can fill the worker's prefetch slots, and ``B`` messages will sit on
-    the broker untouched until those rate-limited ``A`` tasks drain, even
-    though ``B`` has no rate limit of its own.
+    - The backlog is held in that worker's memory.
+    - A worker that starts later gets none of the backlog, so adding workers
+      doesn't drain it faster.
+    - If the worker is killed (``SIGKILL``, or the OOM killer), the tasks it
+      held are delivered again only after the visibility timeout, one hour by
+      default with Redis (see :ref:`redis-visibility_timeout`). On a warm
+      shutdown Redis returns them to the queue at once.
+
+    With Redis or SQS a task that waits longer than the visibility timeout is
+    also delivered again. If you use rate limits with Redis or SQS, set
+    :setting:`worker_eta_task_limit` to cap how many waiting tasks a worker
+    holds.
+
+    Once that cap is reached, or with a broker that doesn't apply a new
+    prefetch count to a running consumer (RabbitMQ 4 and quorum queues use
+    per-consumer prefetch), the waiting tasks can fill the worker's prefetch
+    slots. Messages for tasks that have no rate limit of their own then sit
+    on the broker until the rate-limited tasks drain.
 
     To avoid this, rate-limited tasks should be routed to their own
     dedicated workers (see :ref:`guide-routing`).
