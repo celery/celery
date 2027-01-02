@@ -2988,6 +2988,20 @@ class test_create_request_class(RequestCase):
         weakref_ref.assert_called_with(self.pool.apply_async())
         assert job._apply_result is weakref_ref()
 
+    def test_execute_using_pool_uses_time_limits_set_by_control_command(self):
+        from celery.worker.control import time_limit
+        task = self.mytask
+        Req = create_request_cls(
+            Request, task, self.pool, 'foo', self.eventer, app=self.app,
+        )
+        state = SimpleNamespace(app=self.app)
+        time_limit(state, task_name=task.name, hard=3, soft=1)
+        job = self.xRequest(Request=Req, id=uuid())
+        job.execute_using_pool(self.pool)
+        _, kwargs = self.pool.apply_async.call_args
+        assert kwargs['timeout'] == 3
+        assert kwargs['soft_timeout'] == 1
+
     def test_execute_using_pool__defaults_of_hybrid_to_proto2(self):
         weakref_ref = Mock(name='weakref.ref')
         headers = strategy.hybrid_to_proto2(Mock(headers=None), {'id': uuid(),
