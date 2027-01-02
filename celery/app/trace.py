@@ -558,11 +558,23 @@ def build_tracer(name, task, loader=None, hostname=None, store_errors=True,
             push_request(task_request)
             try:
                 # -*- PRE -*-
+                prerun_exc = None
                 if prerun_receivers:
-                    send_prerun(sender=task, task_id=uuid, task=task,
-                                args=args, kwargs=kwargs)
+                    responses = send_prerun(sender=task, task_id=uuid,
+                                            task=task, args=args,
+                                            kwargs=kwargs)
+                    # Signal.send() logs and returns what a receiver
+                    # raised. A Reject or Ignore from a task_prerun
+                    # receiver is raised again below, so the task body
+                    # doesn't run (Issue #7792).
+                    prerun_exc = next(
+                        (r for _, r in responses
+                         if isinstance(r, (Reject, Ignore))),
+                        None,
+                    )
                 loader_task_init(uuid, task)
-                if track_started:
+                # A task the prerun handler refused never starts.
+                if track_started and prerun_exc is None:
                     try:
                         task.backend.store_result(
                             uuid, {'pid': pid, 'hostname': hostname}, STARTED,
@@ -583,6 +595,8 @@ def build_tracer(name, task, loader=None, hostname=None, store_errors=True,
 
                 # -*- TRACE -*-
                 try:
+                    if prerun_exc is not None:
+                        raise prerun_exc
                     # Stores made by the task itself, such as
                     # update_state(), fail fast as they did.
                     body_token = _store_retry.set(None)

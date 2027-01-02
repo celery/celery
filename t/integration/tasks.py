@@ -7,6 +7,7 @@ from pydantic import BaseModel
 from celery import Signature, Task, chain, chord, group, shared_task
 from celery.canvas import signature
 from celery.exceptions import Reject, SoftTimeLimitExceeded
+from celery.signals import task_prerun
 from celery.utils.log import get_task_logger
 from celery.worker.control import add_consumer, cancel_consumer, control_command, inspect_command
 
@@ -674,6 +675,19 @@ def reject_then_succeed(self):
 def reject_without_requeue():
     """Reject permanently so the worker records a terminal FAILURE."""
     raise Reject('rejected', requeue=False)
+
+
+@shared_task
+def rejected_by_prerun_handler():
+    """Rejected by the task_prerun handler below, so it never runs."""
+    return 'ran'
+
+
+@task_prerun.connect
+def reject_in_prerun_handler(sender=None, **kwargs):
+    # Issue #7792
+    if getattr(sender, 'name', None) == rejected_by_prerun_handler.name:
+        raise Reject('rejected by task_prerun', requeue=False)
 
 
 @shared_task(soft_time_limit=2, time_limit=1)

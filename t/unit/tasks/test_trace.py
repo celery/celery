@@ -351,6 +351,86 @@ class test_trace(TraceCase):
         finally:
             signals.task_prerun.receivers[:] = []
 
+    @pytest.mark.parametrize('eager', [True, False])
+    @pytest.mark.parametrize('exc, state', [
+        (Reject('rejected', requeue=False), states.REJECTED),
+        (Ignore(), states.IGNORED),
+    ])
+    def test_prerun_receiver_Reject_or_Ignore_skips_task(
+            self, exc, state, eager):
+        # Issue #7792
+        body = Mock(name='body')
+
+        @self.app.task(shared=False)
+        def task():
+            body()
+
+        def on_prerun(**kwargs):
+            raise exc
+
+        signals.task_prerun.connect(on_prerun)
+        try:
+            _, info, _ = self.trace(task, (), {}, eager=eager)
+        finally:
+            signals.task_prerun.disconnect(on_prerun)
+        body.assert_not_called()
+        assert info.state == state
+        assert info.retval is exc
+
+    def test_prerun_receiver_other_error_does_not_skip_task(self):
+        def on_prerun(**kwargs):
+            raise KeyError('prerun')
+
+        signals.task_prerun.connect(on_prerun)
+        try:
+            retval, info, _ = self.trace(self.add, (2, 2), {})
+        finally:
+            signals.task_prerun.disconnect(on_prerun)
+        assert retval == 4
+        assert info is None
+
+    def test_prerun_receiver_Ignore_does_not_store_STARTED(self):
+        # Issue #7792: an ignored task must not stay STARTED.
+        @self.app.task(shared=False, track_started=True)
+        def task():
+            pass
+
+        def on_prerun(**kwargs):
+            raise Ignore()
+
+        signals.task_prerun.connect(on_prerun)
+        try:
+            _, info, _ = self.trace(task, (), {}, eager=False,
+                                    task_id='prerun-ignored')
+        finally:
+            signals.task_prerun.disconnect(on_prerun)
+        assert info.state == states.IGNORED
+        assert task.AsyncResult('prerun-ignored').state == states.PENDING
+
+    def test_prerun_receiver_Reject_keeps_requeue_when_backend_down(self):
+        # Issue #7792: storing STARTED would fail and requeue the message,
+        # overriding the handler's requeue=False.
+        exc = Reject('rejected', requeue=False)
+
+        @self.app.task(shared=False, track_started=True, acks_late=True)
+        def task():
+            pass
+
+        task.backend = Mock(name='backend')
+        task.backend.store_result.side_effect = ConnectionError('gone')
+        task.backend._store_error_safe_to_retry.return_value = True
+
+        def on_prerun(**kwargs):
+            raise exc
+
+        signals.task_prerun.connect(on_prerun)
+        try:
+            _, info, _ = self.trace(task, (), {}, eager=False)
+        finally:
+            signals.task_prerun.disconnect(on_prerun)
+        assert info.state == states.REJECTED
+        assert info.retval is exc
+
     def test_with_postrun_receivers(self):
         on_postrun = Mock()
         signals.task_postrun.connect(on_postrun)
