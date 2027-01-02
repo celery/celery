@@ -879,9 +879,12 @@ class ResultSet(ResultBase):
         """
         if disable_sync_subtasks:
             assert_will_not_block()
-        order_index = None if callback else {
-            result.id: i for i, result in enumerate(self.results)
-        }
+        order_index = None
+        if not callback:
+            # a group can hold the same task more than once; fill every slot
+            order_index = {}
+            for i, result in enumerate(self.results):
+                order_index.setdefault(result.id, []).append(i)
         acc = None if callback else [None for _ in range(len(self))]
         for task_id, meta in self.iter_native(timeout, interval, no_ack,
                                               on_message, on_interval):
@@ -899,7 +902,8 @@ class ResultSet(ResultBase):
             if callback:
                 callback(task_id, value)
             else:
-                acc[order_index[task_id]] = value
+                for i in order_index[task_id]:
+                    acc[i] = value
         return acc
 
     def _iter_meta(self, **kwargs):

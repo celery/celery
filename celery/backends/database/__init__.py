@@ -9,7 +9,7 @@ from kombu.utils.encoding import ensure_bytes
 
 from celery import states
 from celery.backends.base import BaseBackend
-from celery.exceptions import ImproperlyConfigured
+from celery.exceptions import ImproperlyConfigured, TimeoutError
 from celery.result import result_from_tuple
 from celery.utils.imports import symbol_by_name
 from celery.utils.time import is_naive, maybe_timedelta
@@ -59,6 +59,13 @@ class DatabaseBackend(BaseBackend):
 
     task_cls = Task
     taskset_cls = TaskSet
+
+    #: Group results are read with one query per poll (see :meth:`get_many`).
+    supports_native_join = True
+
+    #: Task ids per ``IN (...)`` query in :meth:`get_many`, well under the
+    #: bound-parameter limits of SQLite (999 before 3.32) and other databases.
+    get_many_chunk_size = 500
 
     def __init__(self, dburi=None, engine_options=None, url=None, **kwargs):
         # The `url` argument was added later and is used by
@@ -160,9 +167,13 @@ class DatabaseBackend(BaseBackend):
         if for_update:
             # Lock the row, and read it again even if the session has it.
             query = query.with_for_update().populate_existing()
+        tasks = self._filter_tasks(query, self.task_cls.task_id == task_id)
+        return tasks and tasks[0]
+
+    def _filter_tasks(self, query, criterion):
+        """Run ``query.filter(criterion)``, falling back to deferring missing columns from database."""
         try:
-            tasks = list(query.filter(self.task_cls.task_id == task_id))
-            return tasks and tasks[0]
+            return list(query.filter(criterion))
         except DatabaseError as exc:
             exc_str = str(exc).lower()
             defers = []
@@ -171,10 +182,7 @@ class DatabaseBackend(BaseBackend):
             if 'stamps' in exc_str and hasattr(self.task_cls, 'stamps'):
                 defers.append(defer(self.task_cls.stamps))
             if defers:
-                tasks = list(query.options(*defers).filter(
-                    self.task_cls.task_id == task_id
-                ))
-                return tasks and tasks[0]
+                return list(query.options(*defers).filter(criterion))
             raise
 
     def _store_result(self, task_id, result, state, traceback=None,
@@ -261,26 +269,90 @@ class DatabaseBackend(BaseBackend):
                 task = self.task_cls(task_id)
                 task.status = states.PENDING
                 task.result = None
-            data = task.to_dict()
-            data['result'] = self._decode_stored_result(data['result'])
-            if data.get('args', None) is not None:
-                data['args'] = self.decode(data['args'])
-            if data.get('kwargs', None) is not None:
-                data['kwargs'] = self.decode(data['kwargs'])
-            if data.get('children', None) is not None:
-                data['children'] = self.decode(data['children'])
-            raw_stamps = data.pop('stamps', None)
-            if raw_stamps is not None:
-                try:
-                    stamps_info = self.decode(raw_stamps)
-                    if isinstance(stamps_info, dict):
-                        if 'stamped_headers' in stamps_info:
-                            data['stamped_headers'] = stamps_info['stamped_headers']
-                        if 'stamps' in stamps_info and isinstance(stamps_info['stamps'], dict):
-                            data.update(stamps_info['stamps'])
-                except Exception:
-                    pass
-            return self.meta_from_decoded(data)
+            return self._meta_from_task(task)
+
+    def _meta_from_task(self, task):
+        """Decode a row of the task table into a result meta dict."""
+        data = task.to_dict()
+        data['result'] = self._decode_stored_result(data['result'])
+        if data.get('args', None) is not None:
+            data['args'] = self.decode(data['args'])
+        if data.get('kwargs', None) is not None:
+            data['kwargs'] = self.decode(data['kwargs'])
+        if data.get('children', None) is not None:
+            data['children'] = self.decode(data['children'])
+        raw_stamps = data.pop('stamps', None)
+        if raw_stamps is not None:
+            try:
+                stamps_info = self.decode(raw_stamps)
+                if isinstance(stamps_info, dict):
+                    if 'stamped_headers' in stamps_info:
+                        data['stamped_headers'] = stamps_info['stamped_headers']
+                    if 'stamps' in stamps_info and isinstance(stamps_info['stamps'], dict):
+                        data.update(stamps_info['stamps'])
+            except Exception:
+                pass
+        return self.meta_from_decoded(data)
+
+    def get_many(self, task_ids, timeout=None, interval=0.5, no_ack=True,
+                 on_message=None, on_interval=None, max_iterations=None,
+                 READY_STATES=states.READY_STATES):
+        """Wait for many results, reading them with one query per poll.
+
+        Takes the same arguments as the key/value backends' ``get_many``.
+        """
+        interval = 0.5 if interval is None else interval
+        ids = set(task_ids)
+        for task_id in list(ids):
+            cached = self._cache.get(task_id)
+            if cached is not None and cached['status'] in READY_STATES:
+                ids.discard(task_id)
+                yield task_id, cached
+        started = time.monotonic()
+        # with a timeout, retry a failing query only until it runs out
+        deadline = None
+        if timeout is not None and self.always_retry:
+            deadline = started + timeout
+        iterations = 0
+        while ids:
+            ready = self._ensure_retryable(
+                self._get_ready_metas, ids, READY_STATES, deadline=deadline,
+                max_retries=None if deadline is None else 0)
+            self._cache.update(ready)
+            ids.difference_update(ready)
+            for task_id, meta in ready.items():
+                if on_message is not None:
+                    on_message(meta)
+                yield task_id, meta
+            if not ids:
+                break
+            if timeout is not None and time.monotonic() - started >= timeout:
+                raise TimeoutError(f'Operation timed out ({timeout})')
+            if on_interval:
+                on_interval()
+            iterations += 1
+            if max_iterations and iterations >= max_iterations:
+                break
+            nap = interval
+            if timeout is not None:
+                nap = max(0, min(interval, timeout - (time.monotonic() - started)))
+            time.sleep(nap)
+
+    def _get_ready_metas(self, task_ids, READY_STATES=states.READY_STATES):
+        """Return ``{task_id: meta}`` for the ids whose result is ready."""
+        task_ids = list(task_ids)
+        ready = {}
+        session = self.ResultSession()
+        with session_cleanup(session):
+            for i in range(0, len(task_ids), self.get_many_chunk_size):
+                chunk = task_ids[i:i + self.get_many_chunk_size]
+                tasks = self._filter_tasks(
+                    session.query(self.task_cls),
+                    self.task_cls.task_id.in_(chunk))
+                for task in tasks:
+                    if task.status in READY_STATES:
+                        ready[task.task_id] = self._meta_from_task(task)
+        return ready
 
     def _decode_stored_result(self, payload):
         """Decode a value stored in the ``result`` column.
