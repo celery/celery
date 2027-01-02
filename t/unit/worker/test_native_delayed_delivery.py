@@ -9,7 +9,7 @@ if sys.version_info < (3, 11):  # pragma: no cover
 
 import pytest
 from amqp import NotFound
-from kombu import Exchange, Queue
+from kombu import Connection, Exchange, Queue
 from kombu.utils.functional import retry_over_time
 
 from celery.worker.consumer.delayed_delivery import MAX_RETRIES, RETRY_INTERVAL, DelayedDelivery
@@ -18,7 +18,7 @@ from celery.worker.consumer.delayed_delivery import MAX_RETRIES, RETRY_INTERVAL,
 class test_DelayedDelivery:
     @patch('celery.worker.consumer.delayed_delivery.detect_quorum_queues', return_value=[False, ""])
     def test_include_if_no_quorum_queues_detected(self, _):
-        consumer_mock = Mock()
+        consumer_mock = MagicMock()
 
         delayed_delivery = DelayedDelivery(consumer_mock)
 
@@ -26,11 +26,21 @@ class test_DelayedDelivery:
 
     @patch('celery.worker.consumer.delayed_delivery.detect_quorum_queues', return_value=[True, ""])
     def test_include_if_quorum_queues_detected(self, _):
-        consumer_mock = Mock()
+        consumer_mock = MagicMock()
 
         delayed_delivery = DelayedDelivery(consumer_mock)
 
         assert delayed_delivery.include_if(consumer_mock) is True
+
+    def test_include_if_releases_the_connection(self):
+        # Only the driver type is read from it, and a connection left to the
+        # garbage collector is inherited by a forked embedded beat (#11319).
+        connection = Connection('memory://')
+        consumer_mock = Mock()
+        consumer_mock.app.connection_for_write.return_value = connection
+
+        assert DelayedDelivery(consumer_mock).include_if(consumer_mock) is False
+        assert connection._closed
 
     def test_start_native_delayed_delivery_direct_exchange(self, caplog):
         consumer_mock = MagicMock()
