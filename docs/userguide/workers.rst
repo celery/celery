@@ -895,6 +895,12 @@ The option can be set using the workers
 :option:`--max-tasks-per-child <celery worker --max-tasks-per-child>` argument
 or using the :setting:`worker_max_tasks_per_child` setting.
 
+.. note::
+
+    This setting only applies to the ``prefork`` pool. It has no effect when
+    using ``--pool=threads``, ``gevent``, or ``eventlet``, because tasks run
+    inside the same worker process and child processes are never recycled.
+
 .. _worker-max-memory-per-child:
 
 Max memory per child setting
@@ -913,6 +919,12 @@ for example from closed source C extensions.
 The option can be set using the workers
 :option:`--max-memory-per-child <celery worker --max-memory-per-child>` argument
 or using the :setting:`worker_max_memory_per_child` setting.
+
+.. note::
+
+    This setting only applies to the ``prefork`` pool. It has no effect when
+    using ``--pool=threads``, ``gevent``, or ``eventlet`` — memory allocated
+    by tasks remains in the single worker process.
 
 .. _worker-autoscaling:
 
