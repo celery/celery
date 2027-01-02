@@ -1101,6 +1101,35 @@ class test_DatabaseBackend:
 
         tb.cleanup()
 
+    @pytest.mark.parametrize('result_expires', [0, timedelta(0), None])
+    def test_cleanup_never_expires_when_result_expires_disabled(
+            self, result_expires):
+        # None or 0 means results never expire, so cleanup must keep
+        # even long-finished results instead of deleting them (#6295).
+        self.app.conf.result_expires = result_expires
+        tb = DatabaseBackend(self.uri, app=self.app)
+        # None must stay None here, not fall back to the 1-day default.
+        assert tb.expires == (None if result_expires is None
+                              else timedelta(0))
+        tid, gid = uuid(), uuid()
+        tb.mark_as_done(tid, 42)
+        tb.save_group(gid, {'foo': 'bar'})
+        session = tb.ResultSession()
+        old = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(days=2)
+        session.query(Task).filter(Task.task_id == tid).first().date_done = old
+        session.query(TaskSet).filter(
+            TaskSet.taskset_id == gid).first().date_done = old
+        session.commit()
+        session.close()
+
+        tb.cleanup()
+
+        session = tb.ResultSession()
+        assert session.query(Task).filter(Task.task_id == tid).first() is not None
+        assert session.query(TaskSet).filter(
+            TaskSet.taskset_id == gid).first() is not None
+        session.close()
+
     def test_cleanup_respects_timezone_for_expiration(self):
         """Regression test for timezone bug where cleanup uses app.now() while date_done is UTC."""
         original_timezone = self.app.conf.timezone
