@@ -38,6 +38,7 @@ __all__ = (
     'make_aware', 'localize', 'to_utc', 'maybe_make_aware',
     'ffwd', 'utcoffset', 'adjust_timestamp',
     'get_exponential_backoff_interval',
+    'timedelta_seconds',
 )
 
 C_REMDEBUG = os.environ.get('C_REMDEBUG', False)
@@ -191,6 +192,13 @@ def maybe_timedelta(delta: int) -> timedelta:
     if isinstance(delta, numbers.Real):
         return timedelta(seconds=delta)
     return delta
+
+
+def timedelta_seconds(value):
+    """Return total seconds if value is a timedelta, otherwise return value unchanged."""
+    if isinstance(value, timedelta):
+        return value.total_seconds()
+    return value
 
 
 def delta_resolution(dt: datetime, delta: timedelta) -> datetime:

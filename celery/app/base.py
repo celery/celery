@@ -10,7 +10,7 @@ import typing
 import warnings
 from collections import UserDict, defaultdict, deque
 from collections.abc import Mapping
-from datetime import datetime
+from datetime import datetime, timedelta
 from datetime import timezone as datetime_timezone
 from operator import attrgetter
 
@@ -1141,8 +1141,12 @@ class Celery:
                         countdown = subtract_datetimes(eta, self.now()).total_seconds()
 
                     if countdown:
-                        if countdown > 0:
-                            routing_key = calculate_routing_key(int(countdown), routing_key)
+                        countdown_s = (
+                            countdown.total_seconds()
+                            if isinstance(countdown, timedelta) else countdown
+                        )
+                        if countdown_s > 0:
+                            routing_key = calculate_routing_key(int(countdown_s), routing_key)
                             exchange = Exchange(
                                 'celery_delayed_27',
                                 type='topic',
@@ -1164,6 +1168,8 @@ class Celery:
                 expires_s = subtract_datetimes(expires, self.now()).total_seconds()
             elif isinstance(expires, str):
                 expires_s = subtract_datetimes(isoparse(expires), self.now()).total_seconds()
+            elif isinstance(expires, timedelta):
+                expires_s = expires.total_seconds()
             else:
                 expires_s = expires
 
