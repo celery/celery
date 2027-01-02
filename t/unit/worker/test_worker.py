@@ -1717,7 +1717,8 @@ class test_WorkController(ConsumerCase):
         pool = components.Pool(w)
         # Starting the pool can mark this process as a spawned pool child,
         # which changes how @app.task binds for every test that follows.
-        with restore_execv_state():
+        with restore_execv_state(), \
+                patch('celery.concurrency.prefork._make_callbacks_marker_dir', return_value=None):
             pool.create(w)
             pool.register_with_event_loop(w, w.hub)
             if sys.platform != 'win32':
